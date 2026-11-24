@@ -69,6 +69,10 @@
   /* 做过的事: every ask in the records, over the conversation until closed */
   #hist { flex: none; width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--muted); cursor: pointer; }
   #hist:hover, body.history #hist { background: var(--card); color: var(--ink); }
+  /* 待办: the count sits in the header; the list drops down from it only when pressed, so the conversation keeps its room. */
+  #todo { flex: none; height: 26px; padding: 0 8px; border: 0; border-radius: 7px; background: none; color: var(--muted); font: inherit; font-weight: 400; white-space: nowrap; cursor: pointer; }
+  #todo.some { color: var(--ink); }
+  #todo:hover, #todo[aria-expanded="true"] { background: var(--card); color: var(--ink); }
   /* 收起: only puts the panel away; the conversation and what is being done stay, and it opens again where it was. */
   #fold { flex: none; width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--muted); cursor: pointer; }
   #fold:hover { background: var(--card); color: var(--ink); }
@@ -108,7 +112,8 @@
   .owner a { color: inherit; }
   .empty { color: var(--muted); margin: auto; text-align: center; font-size: 12px; padding: 0 12px; animation: hello .5s ease; }
   .tip { color: var(--muted); font-size: 12px; text-align: center; padding: 2px 12px 8px; }
-  .held-list { margin: 8px 14px; text-align: left; color: var(--ink); flex-shrink: 0; }
+  .held-list { display: none; position: absolute; top: calc(var(--bar-h) + 6px); left: 10px; right: 10px; z-index: 3; padding: 8px 12px; text-align: left; color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 6px 24px rgba(0, 0, 0, .16); }
+  .held-list.open:not([hidden]) { display: block; }
   .held-list h2 { margin: 0; padding: 4px 0; font-size: 13px; font-weight: 650; }
   .held-list summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 8px 0; }
   .held-scroll { max-height: 220px; overflow-y: auto; padding-right: 6px; }
@@ -277,7 +282,7 @@
 </head>
 <body>
 <section id="card" aria-label="Tako">
-  <header><button id="who" title="换一段对话" type="button">Tako</button><span id="tick"></span><button id="hist" type="button" title="做过的事" aria-label="做过的事"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M8 4.8V8l2.2 1.6" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button id="fold" type="button" title="收起（双击 Tako 或按 esc 也行）" aria-label="收起"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 8h8" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg></button></header>
+  <header><button id="who" title="换一段对话" type="button">Tako</button><span id="tick"></span><button id="todo" type="button" title="待办" aria-expanded="false" hidden>待办</button><button id="hist" type="button" title="做过的事" aria-label="做过的事"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M8 4.8V8l2.2 1.6" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button id="fold" type="button" title="收起（双击 Tako 或按 esc 也行）" aria-label="收起"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 8h8" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg></button></header>
   <section id="history" aria-label="做过的事">
     <div class="hbar"><input id="hq" placeholder="搜做过的事、文件名" aria-label="搜做过的事"></div>
     <div id="hlist"></div>
@@ -336,7 +341,7 @@ window.setWidth = (next) => { width = next; layout(); };
 // The desktop panel (the app says which): held by its header, the app moves the window with the pointer (`movePanel`).
 window.setFloating = (on) => document.body.classList.toggle('floating', on);
 document.querySelector('header').addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || !document.body.classList.contains('floating') || e.target.closest('#hist, #fold')) return;
+  if (e.button !== 0 || !document.body.classList.contains('floating') || e.target.closest('#todo, #hist, #fold')) return;
   e.preventDefault();
   native?.postMessage({ moveStart: true });
 });
@@ -975,7 +980,7 @@ function show(s) {
 }
 const empty = document.createElement('div'), emptyLine = document.createElement('div'), tryLine = document.createElement('div');
 empty.className = 'empty'; emptyLine.textContent = '想让我做什么？直接说。'; tryLine.className = 'try';
-const heldList = $('held-list');
+const heldList = $('held-list'), todo = $('todo');
 empty.append(emptyLine, tryLine);
 let heldItems = [], recentlyPutDown = [], frontChatItems = [], panelChatItems = [], heldRendered = '';
 window.setHeldItems = (items, recent = [], inFront = []) => {
@@ -991,9 +996,9 @@ function renderHeld() {
   const completedOpen = heldList.querySelector('.held-completed')?.open || false;
   heldList.replaceChildren();
   const visible = heldItems.length || recentlyPutDown.length;
-  heldList.hidden = !visible;
-  emptyLine.hidden = !!heldItems.length; tryLine.hidden = !!heldItems.length;
-  if (!visible) return;
+  heldList.hidden = todo.hidden = !visible;
+  todo.textContent = heldItems.length ? `待办 ${heldItems.length}` : '待办'; todo.className = heldItems.length ? 'some' : '';
+  if (!visible) { heldList.className = 'held-list'; return; }
   const title = document.createElement('h2'); title.textContent = `待办 ${heldItems.length}`;
   const scroll = document.createElement('div'); scroll.className = 'held-scroll'; heldList.append(title, scroll);
   function actionButton(item, action, text, css) {
@@ -1649,9 +1654,14 @@ $('q').oninput = () => {
     });
   }, 220);
 };
+// 待办 in the header: a press drops the list down over the conversation; a press anywhere else, or esc, puts it away.
+function showTodos(on) { heldList.classList.toggle('open', on); todo.setAttribute('aria-expanded', on); }
+todo.onclick = () => { hideHistory(); showTodos(!heldList.classList.contains('open')); };
+addEventListener('pointerdown', (e) => { if (!e.target.closest('#todo, #held-list')) showTodos(false); });
 addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || !opened) return;
-  if (document.body.classList.contains('history')) hideHistory(); else window.setOpen(false);
+  if (heldList.classList.contains('open')) showTodos(false);
+  else if (document.body.classList.contains('history')) hideHistory(); else window.setOpen(false);
 });
 layout();
 </script>

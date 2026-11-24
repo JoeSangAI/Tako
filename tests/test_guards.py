@@ -1867,7 +1867,8 @@ class Element {
 }
 const log = new Element(), held = new Element(), parent = new Element(); parent.append(held, log);
 const document = {createElement: () => new Element()};
-const $ = (id) => id === 'log' ? log : held;
+const entry = {};
+const $ = (id) => id === 'log' ? log : id === 'todo' ? entry : held;
 const window = {}, native = null;
 const empty = document.createElement('div'), emptyLine
 ''' + script + r'''

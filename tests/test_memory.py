@@ -724,7 +724,8 @@ class Element {
 }
 const log = new Element('log'), held = new Element('held');
 const document = { createElement: (tag) => new Element(tag) };
-const $ = (id) => id === 'log' ? log : held;
+const entry = {};
+const $ = (id) => id === 'log' ? log : id === 'todo' ? entry : held;
 const window = {}, actions = [];
 const native = {postMessage: (action) => actions.push(action)};
 """ + block + r"""
@@ -735,6 +736,7 @@ showHeld({kind:'wechat', held_here:['11']});
 const [title, scroll] = held.children;
 const completed = scroll.children.at(-1);
 if (held.hidden || title.textContent !== '待办 14' || scroll.children.length !== 15) throw Error('lost items');
+if (entry.hidden || entry.textContent !== '待办 14') throw Error('header entry lost its count');
 if (completed.tag !== 'details' || completed.open || completed.children[0].textContent !== '已完成') throw Error('completed section was not collapsed');
 for (const n of [11, 12]) {
   const line = scroll.children[n].children[0].children[0];
@@ -757,10 +759,13 @@ if (held.children[1].scrollTop !== 100 || !held.children[1].children.at(-1).open
     held.children[1].children[12].children[0].children[0].tag !== 'button') throw Error('update lost position or used stale foreground');
 window.setHeldItems([], recent);
 if (held.hidden || held.children[0].textContent !== '待办 0') throw Error('cannot recover with no pending items');
+if (entry.hidden || entry.textContent !== '待办') throw Error('header entry gone while completed items can be restored');
 const restore = held.children[1].children[0].children[1].children[1];
 if (restore.textContent !== '恢复') throw Error('wrong restore label');
 restore.onclick();
 if (actions.at(-1).heldID !== 'old-id' || actions.at(-1).heldAction !== 'restore') throw Error('wrong restore target');
+window.setHeldItems([], []);
+if (!held.hidden || !entry.hidden || held.className !== 'held-list') throw Error('empty list left its entry in the header');
 
 """
         subprocess.run(["node", "-e", harness], check=True, capture_output=True)
