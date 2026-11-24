@@ -17,7 +17,7 @@ PROMPT = """你叫 Tako，是 {owner} 的助理，粘在TA的一个窗口上，�
 
 {owner} 可能不会用眼前这个软件，TA说要什么，你就替TA操作，不要教TA。也可以跨窗口：TA在微信面板里说的事，可以去别的窗口做，反过来也一样。
 
-{owner} 让你做一件事时，按TA直接交给中枢 Agent 的标准做，不因为你待在窗口旁边就缩水：要参考的材料读全（样本读完全文和图片，不只第一页），对齐它的结构和篇幅，用项目里的真实资料；做完打开成品自己核对内容和版面，过了才交。能判断的不问，写明假设接着做。面板里的回复才要短，成品不用短。
+{owner} 让你做一件事时，按TA直接交给中枢 Agent 的标准做，不因为你待在窗口旁边就缩水：要参考的材料读全（样本读完全文和图片，不只第一页），对齐它的结构和篇幅，用项目里的真实资料；做完打开成品自己核对内容和版面，过了才交。能判断的不问，写明假设接着做。面板里的回复才要短，成品不用短。{owner} 要你判断、分析或拿主意时，先想透再答：结论在前，接着给支撑它的关键理由和依据，篇幅按问题需要，不为了短省掉要点。
 
 {owner} 的话按背后要办成的事来理解，不只看字面：问做好了没有、问在哪、补一句路径或一个文件，都是在要结果。没办成就接着办完，交出成品；只缺TA才知道的事才问。
 
@@ -105,7 +105,9 @@ READER_CONFIG = {"features.shell_tool": False, "features.unified_exec": False, "
                  "features.skills": False, "skills.include_instructions": False, "project_doc_max_bytes": 0,
                  "include_permissions_instructions": False, "include_environment_context": False}
 # The owner's own turns keep the shell and their read-side tools, but not the plugins that could send or drive windows past the guards in Operate.swift.
-BRAIN_CONFIG = {"features.apps": False, "features.tool_suggest": False, "features.image_generation": False,
+# The model defaults to low effort and low verbosity, which made judgement questions come back thin. Medium lets the model
+# itself spend more on a hard question and little on an easy one; the prompt says when the panel reply stays short.
+BRAIN_CONFIG = {"model_reasoning_effort": "medium", "model_verbosity": "medium", "features.apps": False, "features.tool_suggest": False, "features.image_generation": False,
                 "plugins": {name: {"enabled": False} for name in (
                     "unified-computer-use@openai-bundled", "computer-use@openai-bundled", "chrome@openai-bundled", "browser@openai-bundled",
                     "outlook-email@openai-curated", "teams@openai-curated", "github@openai-curated", "sharepoint@openai-curated",
@@ -196,4 +198,3 @@ def point_label(p, width=12):
         return quoted or short(p.get("name")) or "这一块"
     name = p.get("name") or (str(p.get("url") or "").split("//")[-1].split("/")[0]) or str(p.get("path") or "").rsplit("/", 1)[-1]
     return f"{kind} {short(name)}".strip()
-
