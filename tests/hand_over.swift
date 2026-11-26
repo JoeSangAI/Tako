@@ -141,6 +141,26 @@ case "clicks":
         check(view.handPress != nil && goo.mode == .free, "a card press reached the body")
         view.mouseUp(with: mouse(.leftMouseUp, point))
     }
+case "ask":
+    // Something only the owner can do: why, then the thing, both whole; its one action and 打开, no 做完了.
+    goo.place(at: V(720, 475))
+    let why = "要你重新登录才能继续读", thing = "会议记录：命令行工具未登录，需要重新授权，超过一天没有成功读取"
+    host.entrusted.apply(["holding": true, "count": 1, "offer": ["id": "a", "text": why + "\n" + thing, "reason": "transition",
+                                                               "choice": "ask", "action": "去登录"]], frame: nil)
+    advance(1.2)
+    let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+    let needed = ((goo.handLabel.string as? String ?? "") as NSString).boundingRect(
+        with: CGSize(width: goo.handLabel.frame.width, height: 1e4), options: [.usesLineFragmentOrigin], attributes: [.font: font]).height
+    check(goo.handLabel.string as? String == why + "\n" + thing && goo.handLabel.frame.height >= needed, "the words did not fit whole")
+    check(goo.handDone.string as? String == "去登录" && goo.handLater.string as? String == "打开" && !goo.handDone.isHidden,
+          "the ask did not offer its action and 打开")
+    check(goo.handRect.contains(goo.handLabel.frame) && goo.handRect.width <= 300 * goo.handScale + 8, "the ask ran out of its bubble")
+    check(goo.handHit(pointer(at: center(goo.handDoneRect))) == "done" && goo.handHit(pointer(at: center(goo.handLaterRect))) == "later"
+          && goo.handHit(pointer(at: center(goo.handLabel.frame))) == "look", "the ask's targets missed")
+    host.entrusted.apply(["holding": true, "count": 1, "offer": ["id": "b", "text": why + "\n" + thing, "reason": "transition",
+                                                               "choice": "ask", "action": ""]], frame: nil)
+    advance(1.2)
+    check(goo.handDone.isHidden && goo.handDoneRect.isEmpty && goo.handLater.string as? String == "打开", "an ask without an action still showed one")
 case "look":
     goo.place(at: V(720, 475))
     goo.handHome = goo.c
@@ -166,12 +186,12 @@ case "held":
     check(goo.heldDones[1].string as? String == "✓ 做完了" && goo.heldLaters[1].string as? String == "稍后", "the rows did not use the to-do labels")
     check(goo.handHit(pointer(at: badge)) == "held", "the count moved from under the pointer when the list opened")
     let words = center(goo.heldWords[0].frame)
-    check(goo.handHit(pointer(at: words)) == "list", "the list let a press on its words through")
+    check(goo.handHit(pointer(at: words)) == "look:" + goo.heldRows[0].id, "a press on a row's words did not open it")
     click(words)
-    check(goo.heldOpen && sent.isEmpty, "a press on the words closed the list or answered something")
+    check(sent == ["\(goo.heldRows[0].id) look"], "a press on the words did not open that row: \(sent)")
     click(center(goo.heldRows[1].done))
     click(center(goo.heldRows[2].later))
-    check(sent == ["2 done", "3 later"], "a row's button answered for the wrong thing: \(sent)")
+    check(sent.dropFirst() == ["2 done", "3 later"], "a row's button answered for the wrong thing: \(sent)")
     advance(0.2)
     check(goo.heldOpen, "the list closed while the pointer was on it")
     hold(2)
@@ -202,7 +222,7 @@ case "held":
     badge = center(goo.handRect)
     check(goo.handHit(pointer(at: badge)) == "held", "quiet took the count away")
     click(badge)
-    check(!goo.heldOpen && goo.heldWords.allSatisfy(\.isHidden) && sent.count == 2, "the list opened while quiet")
+    check(!goo.heldOpen && goo.heldWords.allSatisfy(\.isHidden) && sent.count == 3, "the list opened while quiet")
     goo.silenced = false
     goo.draw()
     badge = center(goo.handRect)

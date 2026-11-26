@@ -374,7 +374,7 @@ class Entrusted:
         """What the hub says is worth bringing up, in memory like the system's Reminders: gone from there, gone from the hand.
         Something the owner entrusted here is the same record there, so it is carried once, as their own."""
         now = time.time() if now is None else now
-        found = hubs.held_items(outlet, now, set(self.hub.twins.values()))
+        found = hubs.held_items(outlet, now, set(self.hub.twins.values()), hubs.base_of(self.hub.url))
         for identity, item in found.items():
             kept = self.outside.get(identity) or self.ladder.state.get("reminder_pacing", {}).get(identity[2:], {})
             found[identity] = {**{k: kept[k] for k in (*SYSTEM_PACING, "created", "held_since") if k in kept}, **item,
@@ -499,7 +499,7 @@ class Entrusted:
                               and i["id"] not in self.visited and i["id"] not in place_waiting and eligible(i)]
                 reason = "place"
                 if not candidates and not attached and (back or self.completed):
-                    candidates = [i for i in ordinary if i.get("due") is None and (not i.get("from") or i.get("kind") in ("plain", "stalled")) and i["id"] not in place_waiting
+                    candidates = [i for i in ordinary if i.get("due") is None and (not i.get("from") or i.get("kind") in ("plain", "stalled", "ask")) and i["id"] not in place_waiting
                                   and (not i.get("place") or i.get("snoozed") or now - i["created"] >= PLACE_WAIT_SECONDS)
                                   and now - i.get("held_since", i["created"]) > 2
                                   and eligible(i)
@@ -543,6 +543,9 @@ class Entrusted:
             offer = {k: self.offering[k] for k in ("id", "reason", "since")}
             if item.get("kind") == "stalled":
                 offer["choice"] = "stalled"  # 今天做 / 改天 / 不做了, instead of 做完了 / 稍后
+            elif item.get("kind") == "ask":
+                offer["choice"] = "ask"      # its one action (if any) and 打开, instead of 做完了 / 稍后: it ends when the hub says so
+                offer["action"] = (item.get("act") or {}).get("label", "")
             offer.update(soft=soft, text=label[:14] if soft else item.get("offered_text", item["text"]),
                          key=item.get("k", "desktop"), repeat=item.get("deferred", 0))
         return {"holding": self.hand, "count": len(self.shown()), "offer": offer, **({"nudge": True} if nudge else {})}

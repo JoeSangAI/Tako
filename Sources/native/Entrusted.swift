@@ -351,6 +351,7 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
         if let offer = state["offer"] as? [String: Any], let id = offer["id"] as? String {
             placeOffer = offer["reason"] as? String == "place"
             goo.handChoice = offer["choice"] as? String ?? ""
+            goo.handAction = offer["action"] as? String ?? ""
             let soft = offer["soft"] as? Bool ?? false
             let newOffer = id != offerID
             if newOffer {
@@ -381,13 +382,19 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
         // The count is about what it holds: a press opens the list where it is. Talking to it is the body's double click.
         if action == "held" { host.goo.showHeld(!host.goo.heldOpen); return }
         if action == "list" { return }
-        for answer in ["done", "later"] where action.hasPrefix(answer + ":") {
+        for answer in ["done", "later", "look"] where action.hasPrefix(answer + ":") {
             answerTap(String(action.dropFirst(answer.count + 1)), answer)
             return
         }
         guard let id = offerID else { return }
         // Something that has stood still is a question with three answers: 今天做, 改天, 不做了.
         if host.goo.handChoice == "stalled", action == "done" { respondToTap(id, action: "today"); return }
+        // Something only the owner can do: its one action, or 打开 (and its words) for its page. It is put down when it is done there.
+        if host.goo.handChoice == "ask", ["done", "later", "look"].contains(action) {
+            guard respondingToTap.insert(id).inserted else { return }
+            host.lookAtEntrusted(id, act: action == "done") { [weak self] in self?.respondingToTap.remove(id) }
+            return
+        }
         if action == "expand" {
             softHovered = true
             wake()

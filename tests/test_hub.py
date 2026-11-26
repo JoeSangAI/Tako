@@ -226,6 +226,33 @@ class HubScenes(unittest.TestCase):
         self.tick()
         self.assertTrue(self.tick(near=["h:g1"])["nudge"])   # back there later: once more
 
+    def test_what_only_the_owner_can_do_is_said_with_why_and_one_action(self):
+        self.fake.listed.append({"id": "k1", "title": "会议记录停了一天", "origin": "handoff", "open": True, "speak": True,
+                                 "reason": "要你重新登录才能继续读", "link": "/?action=k1", "occasions": [],
+                                 "action": {"label": "去登录", "command": "meeting login"}})
+        self.sync()
+        item = self.hand.get("h:k1")
+        self.assertEqual((item["kind"], item["link"]), ("ask", self.fake.url.split("/api/")[0] + "/?action=k1"))
+        self.assertEqual(item["act"], {"label": "去登录", "command": "meeting login"})
+        self.assertTrue(next(i for i in self.hand.native_state()["items"] if i["id"] == "h:k1")["quiet"])  # a bubble, not a row
+        offer = self.tick(now=self.now + 10, returned=True)["offer"]
+        self.assertEqual((offer["id"], offer["choice"], offer["action"]), ("h:k1", "ask", "去登录"))
+        self.assertEqual(offer["text"], "要你重新登录才能继续读\n会议记录停了一天")   # why first, then the thing: whole
+        self.assertTrue(self.hand.respond("h:k1", "looked"))   # 打开 or its action keeps it: it ends there, not here
+        self.assertEqual(self.hand.get("h:k1")["state"], "held")
+        self.sync(self.now + 20)
+        self.assertEqual(self.fake.responses(), [])            # nothing answered for the owner
+        self.fake.closed.add("k1")                             # done there: put down by itself
+        self.sync(self.now + 30)
+        self.assertIsNone(self.hand.get("h:k1"))
+
+    def test_an_ask_only_ever_opens_a_web_page_or_shows_a_command(self):
+        from hub import held_items
+        outlet = {"items": [{"id": "x", "title": "t", "origin": "handoff", "open": True, "speak": True, "reason": "r",
+                             "link": "file:///etc", "action": {"label": "去", "url": "file:///etc"}, "occasions": []}]}
+        item = held_items(outlet, self.now)["h:x"]
+        self.assertEqual((item["link"], "act" in item), ("", False))
+
     def test_only_a_loopback_hub_is_spoken_to(self):
         from hub import endpoint
         self.assertEqual(endpoint("http://127.0.0.1:8766/api/ontology"), "http://127.0.0.1:8766/api/ontology/reminders")

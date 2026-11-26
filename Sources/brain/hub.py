@@ -153,7 +153,32 @@ class Hub:
         return outlet if isinstance(outlet, dict) and isinstance(outlet.get("items"), list) else None
 
 
-def held_items(outlet, now, twins=()):
+def _ask(entry, base):
+    """What the hub hands over because only the owner can do it: why, the one thing to do, and where the detail is."""
+    link = str(entry.get("link") or "")
+    if base and link.startswith("/"):
+        link = base + link
+    # `act`, not `action`: an item's `action` is the last thing done with it.
+    item = {"kind": "ask", "link": link if link.startswith(("https://", "http://")) else ""}
+    action = entry.get("action")
+    if isinstance(action, dict) and str(action.get("label") or "").strip():
+        if str(action.get("url") or "").startswith(("https://", "http://")):
+            item["act"] = {"label": str(action["label"])[:8], "url": str(action["url"])}
+        elif isinstance(action.get("command"), str) and action["command"].strip() and "\n" not in action["command"]:
+            item["act"] = {"label": str(action["label"])[:8], "command": action["command"].strip()[:300]}
+    return item
+
+
+def base_of(url):
+    """The hub's own address (scheme, host, port), for the links it hands out relative to itself."""
+    try:
+        parts = urlsplit(url or "")
+    except ValueError:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme in ("http", "https") and parts.netloc else ""
+
+
+def held_items(outlet, now, twins=(), base=""):
     """The hub's open things as things in the hand: a clock time rings, a person waits for their chat, a day reached or
     something that stood still waits for a free moment. Only the one that stood still longest is carried."""
     today = datetime.datetime.fromtimestamp(now, ZONE).date()
@@ -172,6 +197,10 @@ def held_items(outlet, now, twins=()):
                 "why": str(entry.get("reason") or ""), "kind": "plain" if entry.get("origin") == "entrusted" else "",
                 "own": entry.get("origin") == "entrusted"}
         if not item["text"]:
+            continue
+        if entry.get("origin") == "handoff":   # only the owner can do it: said with why, one thing to do, and its card
+            item.update(_ask(entry, base))
+            found[item["id"]] = item
             continue
         project = entry.get("project")
         if isinstance(project, dict) and project.get("name"):  # the names a group chat about it would carry
@@ -232,6 +261,8 @@ def line(item, reason, siblings=1):
         if item.get("waiting") is not None:
             return f"等{chat} {item['waiting']} 天了：{text}"
         return f"打开了{chat}的聊天：{text}"
+    if item.get("kind") == "ask":   # two lines: why it needs the owner, then the thing itself
+        return f"{item['why']}\n{text}" if item.get("why") else text
     if item.get("kind") == "stalled":
         return f"停了 {item.get('stalled', 0)} 天：{text}"
     return f"{item['why']}：{text}" if item.get("why") else text

@@ -61,14 +61,25 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
 
     /// Opening a to-do from its title, bubble or notification: the owner pressed it, so the window or chat it belongs to comes up,
     /// with its conversation in the panel; with no window of its own, the conversation opens beside the goo. It stays pending.
-    func lookAtEntrusted(_ id: String, finished: (() -> Void)? = nil) {
-        post(path: "/entrusted/look", body: ["id": id]) { [weak self] data in
+    func lookAtEntrusted(_ id: String, act: Bool = false, finished: (() -> Void)? = nil) {
+        post(path: "/entrusted/look", body: ["id": id, "act": act]) { [weak self] data in
             DispatchQueue.main.async {
                 defer { finished?() }
                 guard let self, let data, let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any], result["ok"] as? Bool == true else { return }
                 self.entrusted.withdrawNotification(id)
                 if self.entrusted.offerID == id { self.entrusted.offerID = nil; self.goo.takeHandBack("seen") }
                 _ = self.attention.takeReturned("entrusted")
+                // Something the hub handed over: its page there, or a command shown in Terminal that runs only on Return.
+                if let link = result["url"] as? String {
+                    if let target = URL(string: link), ["http", "https"].contains(target.scheme ?? "") { NSWorkspace.shared.open(target) }
+                    self.entrusted.poll()
+                    return
+                }
+                if let command = result["run"] as? String {
+                    self.showInTerminal(command)
+                    self.entrusted.poll()
+                    return
+                }
                 let key = result["key"] as? String ?? "", window = result["window"] as? String ?? ""
                 Task { @MainActor in
                     if !window.isEmpty, await self.resolve(window) != nil { self.goTo(window, chat: result["chat"] as? String ?? "", openPanel: true) }
@@ -77,6 +88,18 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
                 self.entrusted.poll()
             }
         }
+    }
+
+    /// A command handed over for the owner: a Terminal window shows it and waits; Return runs it, Control-C does not.
+    /// Nothing runs without that key, so a command never acts on the owner's behalf.
+    func showInTerminal(_ command: String) {
+        let quoted = "'" + command.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let line = "printf '%s\\n\\n' \(quoted); read -p '按回车运行，Control-C 取消 ' _ && eval \(quoted)"
+        let escaped = line.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "tell application \"Terminal\"\nactivate\ndo script \"\(escaped)\"\nend tell"
+        var error: NSDictionary?
+        NSAppleScript(source: script)?.executeAndReturnError(&error)
+        if let error { log("terminal: \(error)") }
     }
 
     func openConversation(_ key: String) {

@@ -179,6 +179,7 @@ final class Goo {
     let handLabel = CATextLayer(), handDone = CATextLayer(), handLater = CATextLayer(), handDrop = CATextLayer()
     var handRect = CGRect.zero, handDoneRect = CGRect.zero, handLaterRect = CGRect.zero, handDropRect = CGRect.zero
     var handChoice = ""      // "stalled": the card asks 今天做 / 改天 / 不做了 instead of 做完了 / 稍后
+    var handAction = ""      // "ask": the label of its one action (may be empty), beside 打开
     var handBurstOrigin = CGPoint.zero
     var happy: Bool { clock < happyUntil }
     var oops: Bool { clock < oopsUntil }

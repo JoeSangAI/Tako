@@ -143,11 +143,21 @@ class Chats:
         step = self.next_step()
         return step["id"] if step.get("id") in ("sources", "memory") else ""
 
-    async def look_entrusted(self, identity):
-        """Find where to open a to-do. Looking keeps it pending and does not call a model."""
+    async def look_entrusted(self, identity, act=False):
+        """Find where to open a to-do. Looking keeps it pending and does not call a model.
+
+        Something the hub handed over opens its own page there; ``act`` is its one action instead: a page to open, or a
+        command the app shows in Terminal and runs only after the owner presses Return. It ends when the hub says so."""
         item = self.entrusted.get(identity)
         if not item or not self.entrusted.respond(identity, "looked"):
             return {"ok": False}
+        if item.get("kind") == "ask":
+            action = item.get("act") or {}
+            if act and action.get("url"):
+                return {"ok": True, "url": action["url"]}
+            if act and action.get("command"):
+                return {"ok": True, "run": action["command"]}
+            return {"ok": True, "url": item.get("link") or ""}
         key = item.get("k", "desktop")
         if not self._chat_of(key):
             back = await asyncio.to_thread(records.conversation, key)

@@ -152,10 +152,14 @@ extension Goo {
             handMeasure = (message, font.pointSize, (message as NSString).size(withAttributes: [.font: font]).width)
         }
         let measured = handMeasure!.width
-        let targetWidth = clamp(measured + 28 * scale, 150 * scale, 205 * scale)
+        // Something only the owner can do is said in full: why on the first line, the thing below, wrapped, never cut.
+        let asked = handChoice == "ask" && !resting && !listed
+        let targetWidth = clamp(measured + 28 * scale, (asked ? 190 : 150) * scale, (asked ? 300 : 205) * scale)
         var width = min((24 * (1 - expanded) + targetWidth / scale * expanded) * scale, screenRect.width - 16)
         let twoLines = measured > targetWidth - 24 * scale
-        var height = (22 + (twoLines ? 58 : 43) * expanded) * scale
+        let askedHeight = asked ? min(ceil((message as NSString).boundingRect(with: CGSize(width: targetWidth - 24 * scale, height: 1e4),
+            options: [.usesLineFragmentOrigin], attributes: [.font: font]).height) + 2 * scale, 76 * scale) : 0
+        var height = (22 + (asked ? askedHeight / scale + 27 : twoLines ? 58 : 43) * expanded) * scale
         // Words stay where they can be read and tapped: the Dock and the menu bar are screen, not room. On the floor by
         // the Dock the bubble used to slide under it.
         let free = self.visible
@@ -208,7 +212,8 @@ extension Goo {
         let labels = resting || !silenced && (soft ? expanded >= 0.48 : expanded > 0.8 && handOffering)
         let buttons = labels && handPhase == "offer" && !soft
         let asking = handChoice == "stalled"
-        handLabel.isHidden = !labels; handDone.isHidden = !buttons; handLater.isHidden = !buttons; handDrop.isHidden = !(buttons && asking)
+        let acting = handChoice == "ask"
+        handLabel.isHidden = !labels; handDone.isHidden = !buttons || (acting && handAction.isEmpty); handLater.isHidden = !buttons; handDrop.isHidden = !(buttons && asking)
         if !(buttons && asking) { handDropRect = .zero }
         handButtons.isHidden = !buttons && !listed
         if handPhase == "offer" && !silenced {
@@ -253,10 +258,15 @@ extension Goo {
                 return
             }
             let compact = resting && !preview
-            let labelHeight = (compact ? 18 : twoLines ? 32 : 18) * scale
+            let labelHeight = compact ? 18 * scale : asked ? askedHeight : (twoLines ? 32 : 18) * scale
             put(handLabel, compact ? String(max(1, heldCount)) : message, 12 * scale, CGRect(x: rect.minX + (compact ? 2 : 12) * scale, y: buttons ? rect.minY + 25 * scale : rect.midY - labelHeight / 2, width: rect.width - (compact ? 4 : 24) * scale, height: labelHeight))
             if buttons {
-                if asking {
+                if acting {
+                    // Its one action, if it has one, then 打开 (its page); no 做完了: it is put down when it is done there.
+                    let opening = CGRect(x: handAction.isEmpty ? rect.midX - 22 * scale : rect.midX + 12 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale)
+                    put(handDone, handAction, 11 * scale, handAction.isEmpty ? .zero : CGRect(x: rect.midX - 66 * scale, y: rect.minY + 5 * scale, width: 66 * scale, height: 17 * scale))
+                    put(handLater, "打开", 11 * scale, opening)
+                } else if asking {
                     put(handDone, "今天做", 11 * scale, CGRect(x: rect.midX - 68 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale))
                     put(handLater, "改天", 11 * scale, CGRect(x: rect.midX - 14 * scale, y: rect.minY + 5 * scale, width: 34 * scale, height: 17 * scale))
                     put(handDrop, "不做了", 11 * scale, CGRect(x: rect.midX + 28 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale))
@@ -265,12 +275,12 @@ extension Goo {
                     put(handDone, "✓ 做完了", 11 * scale, CGRect(x: rect.midX - 50 * scale, y: rect.minY + 5 * scale, width: 62 * scale, height: 17 * scale))
                     put(handLater, "稍后", 11 * scale, CGRect(x: rect.midX + 20 * scale, y: rect.minY + 5 * scale, width: 34 * scale, height: 17 * scale))
                 }
-                handDoneRect = handDone.frame.insetBy(dx: -3 * scale, dy: -2 * scale)
+                handDoneRect = acting && handAction.isEmpty ? .zero : handDone.frame.insetBy(dx: -3 * scale, dy: -2 * scale)
                 handLaterRect = handLater.frame.insetBy(dx: -3 * scale, dy: -2 * scale)
                 let path = CGMutablePath()
                 let hovered = handHit(host.mouse())
                 let primary = handDoneRect.insetBy(dx: hovered == "done" ? -2 * scale : 0, dy: 0)
-                path.addRoundedRect(in: primary, cornerWidth: 8 * scale, cornerHeight: 8 * scale)
+                if !primary.isEmpty { path.addRoundedRect(in: primary, cornerWidth: 8 * scale, cornerHeight: 8 * scale) }
                 path.move(to: CGPoint(x: handLaterRect.minX + 7 * scale, y: handLaterRect.minY + scale))
                 path.addQuadCurve(to: CGPoint(x: handLaterRect.maxX - 7 * scale, y: handLaterRect.minY + scale),
                                   control: CGPoint(x: handLaterRect.midX, y: handLaterRect.minY + (hovered == "later" ? -2 : 2) * scale))

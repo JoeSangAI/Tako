@@ -2073,7 +2073,7 @@ class HandOverScenes(unittest.TestCase):
             built = subprocess.run(["swiftc", "-j", "4", "-module-cache-path", _swift_cache, *sources, str(main), "-o", str(binary)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
-            for scene in ("landing", "wander", "expansion", "repeat", "early", "clicks", "look", "held", "heldroom"):
+            for scene in ("landing", "wander", "expansion", "repeat", "early", "clicks", "ask", "look", "held", "heldroom"):
                 with self.subTest(scene=scene):
                     run = subprocess.run([str(binary), scene], capture_output=True, text=True)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

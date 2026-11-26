@@ -15,13 +15,15 @@ enum HandHit {
     }
 
     /// The open list of what it holds. The count closes it, a row's two buttons answer for that row (`done:id`,
-    /// `later:id`), and the rest of its ink only keeps the press from the window underneath.
+    /// `later:id`), its words open it (`look:id`, as 看看 does on the card), and the rest of its ink only keeps the
+    /// press from the window underneath.
     static func held(at p: CGPoint, list: CGRect, count: CGRect, rows: [(id: String, done: CGRect, later: CGRect)]) -> String? {
         guard list.contains(p) else { return nil }
         if count.contains(p) { return "held" }
         for row in rows {
             if row.done.contains(p) { return "done:" + row.id }
             if row.later.contains(p) { return "later:" + row.id }
+            if p.x < row.done.minX, p.y >= row.done.minY - 2, p.y <= row.done.maxY + 2 { return "look:" + row.id }
         }
         return "list"
     }

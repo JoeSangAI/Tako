@@ -52,12 +52,6 @@ def serve(companion, token, port, agent_token=None):
                 return self.reply({"error": "forbidden"}, code=403)
             query = parse_qs(url.query)
             try:
-                if url.path == "/agent/entrust" and body is not None:
-                    return self.reply(companion.submit(companion.agent_entrust(body)).result(timeout=40))
-                if url.path == "/agent/entrustments":
-                    return self.reply(companion.submit(companion.agent_entrustments(query.get("id", [""])[0])).result(timeout=10))
-                if url.path == "/agent/unentrust" and body is not None:
-                    return self.reply(companion.submit(companion.agent_unentrust(str(body.get("id") or ""), str(body.get("from") or "Agent"))).result(timeout=40))
                 if url.path == "/agent/ask" and body is not None and str(body.get("text", "")).strip():
                     work = companion.agent_ask(str(body["text"]).strip(), str(body.get("window") or "") or None,
                                                [str(f) for f in body.get("files") or []], str(body.get("from") or "Agent")[:40])
@@ -136,7 +130,7 @@ def serve(companion, token, port, agent_token=None):
                 companion.submit(companion.desktop()).result(timeout=10)
                 return self.reply({"ok": True})
             if url.path == "/entrusted/look":
-                return self.reply(companion.submit(companion.look_entrusted(str(body.get("id") or ""))).result(timeout=10))
+                return self.reply(companion.submit(companion.look_entrusted(str(body.get("id") or ""), bool(body.get("act")))).result(timeout=10))
             if url.path == "/entrusted/accept":
                 return self.reply(companion.submit(companion.accept_asked(str(body.get("id") or ""))).result(timeout=40))
             if url.path in ("/ladder/next", "/ladder/seen", "/ladder/sources", "/ladder/memory"):

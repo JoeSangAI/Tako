@@ -2109,32 +2109,10 @@ class Inside(unittest.IsolatedAsyncioTestCase):
             with patch.dict(__import__("hands").CONFIG, {"look_dedup": False}):
                 self.assertEqual(len((await self.tako._look(5, job))["contentItems"]), 2)
 
-    async def test_an_agent_directly_entrusts_and_reads_outcome_without_a_model(self):
-        async def native(command, timeout=30, **args):
-            return {"ok": True, "scheduled": [i["id"] for i in args.get("items", []) if i.get("due")]}
-        self.tako.native = native
-        before = self.tako.runtime
-        item = await self.tako.agent_entrust({"text": "记得看看烤箱", "from": "Agent", "after": {"amount": 5, "unit": "minutes"}})
-        self.assertTrue(item["ok"])
-        self.assertIs(self.tako.runtime, before)
-        self.assertFalse([brain for brain in self.tako.brains.values() if brain.thread], "no thread was started for it")
-        found = (await self.tako.agent_entrustments(item["id"]))["item"]
-        self.assertEqual(found["text"], "记得看看烤箱")
-        self.assertTrue(self.tako.entrusted.respond(item["id"], "later"))
-        self.assertEqual((await self.tako.agent_entrustments(item["id"]))["item"]["outcomes"][-1]["action"], "later")
-        self.assertTrue((await self.tako.agent_unentrust(item["id"]))["ok"])
-        self.assertEqual((await self.tako.agent_entrustments(item["id"]))["item"]["state"], "cancelled")
-
-    async def test_agent_cannot_cancel_owner_or_another_agents_promise(self):
-        await self.tako.desktop()
-        job = self.turns.Job(self.tako.chat, self.tako.events, None)
-        job.owner_words = "提醒我喝水"
-        owner = self.tako.entrusted.change({"quote": "提醒我喝水", "text": "喝水"}, job)
-        self.assertFalse((await self.tako.agent_unentrust(owner["id"], "Agent A"))["ok"])
-        item = await self.tako.agent_entrust({"text": "记得喝水", "from": "Agent A"})
-        self.assertFalse((await self.tako.agent_unentrust(item["id"], "Agent B"))["ok"])
-        self.assertTrue((await self.tako.agent_unentrust(item["id"], "Agent A"))["ok"])
-        self.assertEqual(self.tako.entrusted.items[item["id"]]["by"], "Agent A")
+    async def test_agents_hand_reminders_to_the_hub_not_to_tako(self):
+        """What the owner should hear about goes into their hub; Tako has no second door for it."""
+        for gone in ("agent_entrust", "agent_entrustments", "agent_unentrust"):
+            self.assertFalse(hasattr(self.tako, gone), gone)
 
     async def test_looking_at_a_reminder_marks_it_seen_and_keeps_it(self):
         await self.tako.desktop()
@@ -3929,7 +3907,9 @@ class TheOwnersAgents(Base):
         self.assertTrue(os.access(command, os.X_OK))
         self.assertFalse((self.fake / ".claude/skills").exists(), "nothing goes into an agent's own folder")
         said = subprocess.run([str(command), "--help"], capture_output=True, text=True, env={**os.environ, "TAKO_HOME": str(self.tako.home)}, timeout=20).stdout
-        self.assertIn("tako entrust", said, "the help is how an agent learns when and how")
+        self.assertIn("tako ask", said, "the help is how an agent learns when and how")
+        self.assertIn("ontology_source", said, "and where what the owner should hear about goes instead")
+        self.assertNotIn("tako entrust", said, "there is no second door for reminders")
         self.assertNotIn("agents", self.tako.state()["ladder"], "and nobody is asked")
 
     def test_a_tako_already_there_that_isnt_takos_own_is_left_alone(self):
