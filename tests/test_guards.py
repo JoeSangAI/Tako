@@ -2161,6 +2161,26 @@ print(only.line(locale: "zh-CN", end: "done", at: 2))
         self.assertEqual(speaking.count("host.log("), 4, "only the report and fixed words about the microphone")
 
     @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
+    def test_an_empty_final_keeps_what_was_heard(self):
+        """Seen on the owner's Mac: partials came, the final was empty, and the bubble said it had not heard."""
+        out = _swift_run(["Heard.swift"], r"""
+var h = Heard(); h.start(at: 0)
+h.take("帮我看一下", final: false, at: 0.6)
+h.take("帮我看一下今天的日程", final: false, at: 1.2)
+h.take("", final: true, at: 2.0)
+assert(h.final && h.text == "帮我看一下今天的日程")
+var paused = Heard(); paused.start(at: 0)
+paused.take("提醒我下午三点给", final: false, at: 1.0)
+paused.take("回邮件", final: false, at: 3.0)
+paused.take("", final: true, at: 3.5)
+assert(paused.text == "提醒我下午三点给回邮件")
+var nothing = Heard(); nothing.start(at: 0); nothing.take("", final: true, at: 1)
+assert(nothing.text.isEmpty)
+print("ok")
+""", "tako-heard-empty-")
+        self.assertEqual(out.split("\n")[0], "ok")
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
     def test_words_given_are_drawn_in_the_bubble(self):
         """Not a screenshot: the bubble's own view drawn into memory, with and without words."""
         out = _swift_run(["BubbleLayout.swift"], r"""

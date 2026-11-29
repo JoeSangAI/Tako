@@ -71,6 +71,7 @@ struct Heard {
         if isFinal { final = true } else { partials += 1 }
         if !words.isEmpty, firstWords == nil { firstWords = t }
         if !words.isEmpty, !isFinal, firstPartial == nil { firstPartial = t }
+        if isFinal, words.isEmpty { return }   // on-device dictation can end with nothing (error 1101): what was heard stands
         if !kept.isEmpty, Heard.wholeAgain(words, kept: kept, latest: latest) { kept = "" }   // a result that holds it all again
         else if Heard.startedOver(from: latest, to: words) { kept = text; resets += 1 }
         latest = words
