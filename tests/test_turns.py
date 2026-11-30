@@ -3452,7 +3452,7 @@ class EntrustedThings(Base):
 
     def test_todo_buttons_and_opening_keep_the_same_outcomes(self):
         """做完了 ends the to-do, its text opens it, and 稍后 says when it will return."""
-        item = self.keep(due=(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)).isoformat())
+        item = self.keep(due=(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=5)).isoformat())
         self.assertEqual(self.tick()["offer"]["id"], item["id"])
         later = self.respond(item, "later")
         self.assertEqual(later, {"ok": True, "say": "好，半小时后再说。"})

@@ -1216,6 +1216,12 @@ class EntrustedGuards(unittest.TestCase):
         self.assertEqual(attention.count("Self.idleSeconds()"), 2)
         self.assertIn("CGEventType(rawValue: ~0)!", attention)
 
+    def test_a_locked_screen_is_away_and_unlocking_is_the_return(self):
+        # A lit lock screen kept counting as the owner present for two minutes, so a due promise could be held out to nobody.
+        attention = native("Attention")
+        self.assertRegex(attention, r'"com\.apple\.screenIsLocked"\), object: nil, queue: \.main\) \{ \[weak self\] _ in self\?\.wentAway\(\) \}')
+        self.assertRegex(attention, r'"com\.apple\.screenIsUnlocked"\), object: nil, queue: \.main\) \{ \[weak self\] _ in self\?\.noteInput\(\) \}')
+
     def setUp(self):
         import records
         import settings

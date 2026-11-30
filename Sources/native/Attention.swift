@@ -67,6 +67,10 @@ final class Attention {
             }
         }
         workspace.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.wentAway() }
+        // A locked screen is the owner gone, even while the display stays lit; unlocking is their return.
+        let system = DistributedNotificationCenter.default()
+        system.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in self?.wentAway() }
+        system.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in self?.noteInput() }
         refreshKeepsAwake()
         apply()
         rewatch()
