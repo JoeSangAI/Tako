@@ -1221,12 +1221,14 @@ class EntrustedGuards(unittest.TestCase):
         controller = native("Controller")
         top = controller.split("func menu(dock: Bool = false) -> NSMenu {")[1].split("func settingsMenu(")[0]
         inside = controller.split("func settingsMenu(")[1].split("func outfitMenu()")[0]
-        for title in ("禁言", "藏起来", "做过的事…", "设置"):
+        for title in ("勿扰", "显示在屏幕上", "做过的事…", "设置"):
             self.assertIn(f'title: "{title}"', top)
-        for title in ("右 ⌥ 说话键", "使用提示", "模型设置…", "帮助作者优化"):
+        for title in ("按住右 ⌥ 说话", "显示使用提示", "模型设置…", "发送匿名使用数据"):
             self.assertNotIn(title, top)
             self.assertIn(f'title: "{title}"', inside)
-        self.assertNotIn('title: "隐藏"', controller)
+        self.assertNotIn('title: "隐藏"', controller)   # the Dock's own 隐藏 hides the app; ours says what is true now
+        self.assertIn("shown.state = attention.hidden ? .off : .on", top)
+        self.assertNotIn('"粘回', controller)           # an app's name alone left the owner asking why that app
         self.assertIn("if updater.waiting { menu.addItem(update) }", top)   # a waiting version is never buried
 
     def test_a_locked_screen_is_away_and_unlocking_is_the_return(self):

@@ -627,25 +627,33 @@ final class Controller: NSObject, NSApplicationDelegate {
 
     func menu(dock: Bool = false) -> NSMenu {
         let menu = NSMenu()
-        if dock {
-            let attach = NSMenuItem(title: "贴到当前窗口", action: #selector(attachFrontWindow), keyEquivalent: "")
-            attach.target = self; menu.addItem(attach)
-        }
+        // One line says where it goes, by what it does: onto the window in front (from the Dock), back onto the
+        // window it left (on the body), or off the window it is on. Two lines for this, one of them 粘回 with only an
+        // app's name, left the owner asking why that app.
         let pet = goo.mode == .free || goo.mode == .grabbed
-        let name = appName.isEmpty ? "窗口" : appName
-        let toggle = NSMenuItem(title: pet ? "粘回\(name)" : "从\(name)上扒下来", action: #selector(toggleStick), keyEquivalent: "")
-        toggle.target = self
-        toggle.isEnabled = !pet || target != nil
-        // The shortcut lives here now: a greyed-out line of its own read as a broken setting.
-        toggle.toolTip = "点一下 Tako 就能跟它说话；在任意窗口按 ⌃⌥T，它直接过来。"
-        menu.addItem(toggle)
-        // Three short groups (where it is, whether it may speak, what it did) and one way into everything that is
-        // set once: twelve lines in a row read as a control panel, and 隐藏 sat a few lines above the Dock's own 隐藏.
-        menu.addItem(.separator())
-        let mute = NSMenuItem(title: "禁言", action: #selector(toggleMute), keyEquivalent: "")
-        mute.target = self; mute.state = attention.muted ? .on : .off; menu.addItem(mute)
-        let hide = NSMenuItem(title: "藏起来", action: #selector(toggleHidden), keyEquivalent: "")
-        hide.target = self; hide.state = attention.hidden ? .on : .off; menu.addItem(hide)
+        let name = appName.isEmpty ? "" : "「\(appName)」"
+        let place: NSMenuItem?
+        if !pet { place = NSMenuItem(title: "从\(name)窗口上取下", action: #selector(toggleStick), keyEquivalent: "") }
+        else if dock { place = NSMenuItem(title: "贴到当前窗口", action: #selector(attachFrontWindow), keyEquivalent: "") }
+        else if target != nil { place = NSMenuItem(title: "贴回\(name)窗口", action: #selector(toggleStick), keyEquivalent: "") }
+        else { place = nil }
+        if let place {
+            place.target = self
+            // The shortcut lives here now: a greyed-out line of its own read as a broken setting.
+            place.toolTip = "点一下 Tako 就能跟它说话；在任意窗口按 ⌃⌥T，它直接过来。"
+            menu.addItem(place)
+            menu.addItem(.separator())
+        }
+        // Then whether it may speak up and whether it is on screen, each a tick that reads as what is true now; then
+        // what it did, and one way into everything that is set once. Twelve lines in a row read as a control panel.
+        let mute = NSMenuItem(title: "勿扰", action: #selector(toggleMute), keyEquivalent: "")
+        mute.target = self; mute.state = attention.muted ? .on : .off
+        mute.toolTip = "打开后 Tako 不主动找你；到点的事仍由系统通知提醒。"
+        menu.addItem(mute)
+        let shown = NSMenuItem(title: "显示在屏幕上", action: #selector(toggleHidden), keyEquivalent: "")
+        shown.target = self; shown.state = attention.hidden ? .off : .on
+        shown.toolTip = "关掉后 Tako 不出现在屏幕上，点程序坞图标它就回来。"
+        menu.addItem(shown)
         menu.addItem(.separator())
         let history = NSMenuItem(title: "做过的事…", action: #selector(showHistory), keyEquivalent: "")
         history.target = self
@@ -667,9 +675,9 @@ final class Controller: NSObject, NSApplicationDelegate {
     /// 设置: what is chosen once and left (how to talk to it, how it looks, which model, what goes back to the author).
     func settingsMenu(update: NSMenuItem?) -> NSMenu {
         let sub = NSMenu()
-        let speak = NSMenuItem(title: "右 ⌥ 说话键", action: #selector(toggleSpeaking), keyEquivalent: "")
+        let speak = NSMenuItem(title: "按住右 ⌥ 说话", action: #selector(toggleSpeaking), keyEquivalent: "")
         speak.target = self; speak.state = speaking.enabled ? .on : .off; sub.addItem(speak)
-        let hints = NSMenuItem(title: "使用提示", action: #selector(toggleTeaching), keyEquivalent: "")
+        let hints = NSMenuItem(title: "显示使用提示", action: #selector(toggleTeaching), keyEquivalent: "")
         hints.target = self; hints.state = teaching.enabled ? .on : .off; sub.addItem(hints)
         sub.addItem(outfitMenu())
         sub.addItem(.separator())
@@ -678,7 +686,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         model.toolTip = "用 AI 账号登录，或者换成 API key。"
         sub.addItem(model)
         if let statistics {
-            let item = NSMenuItem(title: "帮助作者优化", action: #selector(toggleStatistics), keyEquivalent: "")
+            let item = NSMenuItem(title: "发送匿名使用数据", action: #selector(toggleStatistics), keyEquivalent: "")
             item.target = self
             item.toolTip = "匿名回传错误、用量和固定词表里的标签，没有你说的话。"
             item.state = statistics ? .on : .off
