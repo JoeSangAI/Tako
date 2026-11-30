@@ -227,7 +227,7 @@ extension Controller {
         }
     }
 
-    /// 换位置… in 做过的事: the owner picks where Tako's folder goes; the panel then asks whether the old one comes along.
+    /// 换位置… in 历史: the owner picks where Tako's folder goes; the panel then asks whether the old one comes along.
     func chooseFolder(from now: String) {
         let before = NSWorkspace.shared.frontmostApplication
         let open = NSOpenPanel()

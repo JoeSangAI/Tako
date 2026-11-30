@@ -130,7 +130,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
 
     @objc func checkForUpdate() { updater.showOrCheck() }
-    /// 做过的事…: every ask in the records and where Tako's folder is, wherever the goo is.
+    /// 历史…: every ask in the records and where Tako's folder is, wherever the goo is.
     @objc func showHistory() {
         openHere()
         web.evaluateJavaScript("showHistory()")
@@ -655,9 +655,9 @@ final class Controller: NSObject, NSApplicationDelegate {
         shown.toolTip = "关掉后 Tako 不出现在屏幕上，点程序坞图标它就回来。"
         menu.addItem(shown)
         menu.addItem(.separator())
-        let history = NSMenuItem(title: "做过的事…", action: #selector(showHistory), keyEquivalent: "")
+        let history = NSMenuItem(title: "历史…", action: #selector(showHistory), keyEquivalent: "")
         history.target = self
-        history.toolTip = "Tako 做过的事，和它的对话记录、产出文件放在哪。"
+        history.toolTip = "Tako 做过的每件事，和它的对话记录、产出文件放在哪。"
         menu.addItem(history)
         let update = NSMenuItem(title: updater.menuTitle, action: #selector(checkForUpdate), keyEquivalent: "")
         update.target = self

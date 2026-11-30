@@ -1221,7 +1221,7 @@ class EntrustedGuards(unittest.TestCase):
         controller = native("Controller")
         top = controller.split("func menu(dock: Bool = false) -> NSMenu {")[1].split("func settingsMenu(")[0]
         inside = controller.split("func settingsMenu(")[1].split("func outfitMenu()")[0]
-        for title in ("勿扰", "显示在屏幕上", "做过的事…", "设置"):
+        for title in ("勿扰", "显示在屏幕上", "历史…", "设置"):
             self.assertIn(f'title: "{title}"', top)
         for title in ("按住右 ⌥ 说话", "显示使用提示", "模型设置…", "发送匿名使用数据"):
             self.assertNotIn(title, top)

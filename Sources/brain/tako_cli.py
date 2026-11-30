@@ -126,7 +126,7 @@ def main():
     stop = sub.add_parser("stop", help="停掉一件事")
     stop.add_argument("id")
     sub.add_parser("windows", help="列出开着的窗口")
-    history = sub.add_parser("history", help="看 Tako 做过的事")
+    history = sub.add_parser("history", help="看 Tako 的历史")
     history.add_argument("--days", type=int, default=7, help="最近几天，默认 7")
     history.add_argument("--find", default="", help="只看说过这些字的")
     args = parser.parse_args()

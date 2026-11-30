@@ -33,7 +33,7 @@ Tako 不需要任何设置就能用。想让它更懂你，在 `~/Library/Applic
 | `conversation_threads_max` | 最多同时留几条对话线程，再多就退订闲得最久的那条 | 6 |
 | `conversation_thread_idle_minutes` | 一段对话多少分钟没动静就退订它的线程，下次从对话记录续上 | 30 |
 | `look_dedup` | 设为 `false` 时，重复看同一窗口仍每次发送完整结果 | 不变的窗口不重复发送 |
-| `output_root` | Tako 的文件夹：`对话记录/` 和 `产出文件/` 放在这里。也可以右键小章鱼 →“做过的事…”→“换位置…”来选 | `~/Desktop/Tako` |
+| `output_root` | Tako 的文件夹：`对话记录/` 和 `产出文件/` 放在这里。也可以右键小章鱼 →“历史…”→“换位置…”来选 | `~/Desktop/Tako` |
 | `background_file` | 背景文件的位置 | `about-me.md` |
 | `extra_instructions` | 追加给模型的说明 | 无 |
 | `keep_codex_log` | 排查问题时设成 `true`：Codex 的完整日志（含窗口截图和文字）留在 `codex-state/`，下次启动清空。查完记得关 | 不留 |

@@ -66,7 +66,7 @@
   #log { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; user-select: text; }
   .note { font-size: 12px; line-height: 1.5; padding-left: 10px; border-left: 2px solid var(--ink); user-select: text; }
   #tick.ear { color: var(--ink); cursor: pointer; }
-  /* 做过的事: every ask in the records, over the conversation until closed */
+  /* 历史: every ask in the records, over the conversation until closed */
   #hist { flex: none; width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--muted); cursor: pointer; }
   #hist:hover, body.history #hist { background: var(--card); color: var(--ink); }
   /* 待办: the count sits in the header; the list drops down from it only when pressed, so the conversation keeps its room. */
@@ -282,9 +282,9 @@
 </head>
 <body>
 <section id="card" aria-label="Tako">
-  <header><button id="who" title="换一段对话" type="button">Tako</button><span id="tick"></span><button id="todo" type="button" title="待办" aria-expanded="false" hidden>待办</button><button id="hist" type="button" title="做过的事" aria-label="做过的事"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M8 4.8V8l2.2 1.6" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button id="fold" type="button" title="收起（双击 Tako 或按 esc 也行）" aria-label="收起"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 8h8" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg></button></header>
-  <section id="history" aria-label="做过的事">
-    <div class="hbar"><input id="hq" placeholder="搜做过的事、文件名" aria-label="搜做过的事"></div>
+  <header><button id="who" title="换一段对话" type="button">Tako</button><span id="tick"></span><button id="todo" type="button" title="待办" aria-expanded="false" hidden>待办</button><button id="hist" type="button" title="历史" aria-label="历史"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M8 4.8V8l2.2 1.6" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></button><button id="fold" type="button" title="收起（双击 Tako 或按 esc 也行）" aria-label="收起"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 8h8" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg></button></header>
+  <section id="history" aria-label="历史">
+    <div class="hbar"><input id="hq" placeholder="搜历史、文件名" aria-label="搜历史"></div>
     <div id="hlist"></div>
     <div id="hask" role="dialog"></div>
     <div id="hfoot"><span id="hroot"></span><button id="hopen" type="button">打开</button><button id="hmove" type="button">换位置…</button></div>
@@ -579,7 +579,7 @@ function stepsBlock(steps) {
 }
 $('tick').onclick = () => { if ($('tick').classList.contains('ear')) api('/listen/stop', {}); };
 
-// ---- 做过的事: what the records in Tako's folder hold, newest first ----
+// ---- 历史: what the records in Tako's folder hold, newest first ----
 let historyRows = [], historyRoot = '', historyToday = '';
 async function loadHistory() {
   try {
@@ -659,10 +659,10 @@ function drawHistory() {
     if (row.day !== day) { day = row.day; const head = document.createElement('div'); head.className = 'day'; head.textContent = dayName(day); out.push(head); }
     out.push(historyRow(row));
   });
-  if (!out.length) { const empty = document.createElement('div'); empty.className = 'empty'; empty.textContent = q ? '没有找到' : '还没有做过的事'; out.push(empty); }
+  if (!out.length) { const empty = document.createElement('div'); empty.className = 'empty'; empty.textContent = q ? '没有找到' : '还没有历史'; out.push(empty); }
   $('hlist').replaceChildren(...out);
 }
-// The owner picked another folder (换位置…, or 做过的事… in the menu): one question, then everything is in one place again.
+// The owner picked another folder (换位置…, or 历史… in the menu): one question, then everything is in one place again.
 window.folderChosen = (path) => {
   if (!document.body.classList.contains('history')) window.showHistory();
   const ask = $('hask');
