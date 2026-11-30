@@ -1216,6 +1216,19 @@ class EntrustedGuards(unittest.TestCase):
         self.assertEqual(attention.count("Self.idleSeconds()"), 2)
         self.assertIn("CGEventType(rawValue: ~0)!", attention)
 
+    def test_the_menu_stays_short_with_settings_one_level_down(self):
+        # Twelve lines in a row read as a control panel, and 隐藏 sat a few lines above the Dock's own 隐藏.
+        controller = native("Controller")
+        top = controller.split("func menu(dock: Bool = false) -> NSMenu {")[1].split("func settingsMenu(")[0]
+        inside = controller.split("func settingsMenu(")[1].split("func outfitMenu()")[0]
+        for title in ("禁言", "藏起来", "做过的事…", "设置"):
+            self.assertIn(f'title: "{title}"', top)
+        for title in ("右 ⌥ 说话键", "使用提示", "模型设置…", "帮助作者优化"):
+            self.assertNotIn(title, top)
+            self.assertIn(f'title: "{title}"', inside)
+        self.assertNotIn('title: "隐藏"', controller)
+        self.assertIn("if updater.waiting { menu.addItem(update) }", top)   # a waiting version is never buried
+
     def test_a_locked_screen_is_away_and_unlocking_is_the_return(self):
         # A lit lock screen kept counting as the owner present for two minutes, so a due promise could be held out to nobody.
         attention = native("Attention")

@@ -28,6 +28,8 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
     var menuTitle: String { latest.map { "更新到 \($0.version)…" } ?? "检查更新…" }
+    /// A newer version is waiting: the menu then shows it at the top level instead of inside 设置.
+    var waiting: Bool { latest != nil }
 
     static func isNewer(_ a: String, than b: String) -> Bool {
         let parts = { (v: String) in v.split(separator: ".").map { Int($0) ?? 0 } }

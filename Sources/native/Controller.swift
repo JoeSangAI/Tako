@@ -639,42 +639,57 @@ final class Controller: NSObject, NSApplicationDelegate {
         // The shortcut lives here now: a greyed-out line of its own read as a broken setting.
         toggle.toolTip = "点一下 Tako 就能跟它说话；在任意窗口按 ⌃⌥T，它直接过来。"
         menu.addItem(toggle)
+        // Three short groups (where it is, whether it may speak, what it did) and one way into everything that is
+        // set once: twelve lines in a row read as a control panel, and 隐藏 sat a few lines above the Dock's own 隐藏.
+        menu.addItem(.separator())
         let mute = NSMenuItem(title: "禁言", action: #selector(toggleMute), keyEquivalent: "")
         mute.target = self; mute.state = attention.muted ? .on : .off; menu.addItem(mute)
-        let hide = NSMenuItem(title: "隐藏", action: #selector(toggleHidden), keyEquivalent: "")
+        let hide = NSMenuItem(title: "藏起来", action: #selector(toggleHidden), keyEquivalent: "")
         hide.target = self; hide.state = attention.hidden ? .on : .off; menu.addItem(hide)
-        let speak = NSMenuItem(title: "右 ⌥ 说话键", action: #selector(toggleSpeaking), keyEquivalent: "")
-        speak.target = self; speak.state = speaking.enabled ? .on : .off; menu.addItem(speak)
-        let hints = NSMenuItem(title: "使用提示", action: #selector(toggleTeaching), keyEquivalent: "")
-        hints.target = self; hints.state = teaching.enabled ? .on : .off; menu.addItem(hints)
-        menu.addItem(outfitMenu())
         menu.addItem(.separator())
         let history = NSMenuItem(title: "做过的事…", action: #selector(showHistory), keyEquivalent: "")
         history.target = self
         history.toolTip = "Tako 做过的事，和它的对话记录、产出文件放在哪。"
         menu.addItem(history)
-        let model = NSMenuItem(title: "模型设置…", action: #selector(chooseModel), keyEquivalent: "")
-        model.target = self
-        model.toolTip = "用 AI 账号登录，或者换成 API key。"
-        menu.addItem(model)
-        if let statistics {
-            let item = NSMenuItem(title: "帮助作者优化", action: #selector(toggleStatistics), keyEquivalent: "")
-            item.target = self
-            item.toolTip = "匿名回传错误、用量和固定词表里的标签，没有你说的话。"
-            item.state = statistics ? .on : .off
-            menu.addItem(item)
-        }
-        let version = NSMenuItem(title: "Tako \(Updater.current)", action: nil, keyEquivalent: "")
-        version.isEnabled = false
-        menu.addItem(version)
         let update = NSMenuItem(title: updater.menuTitle, action: #selector(checkForUpdate), keyEquivalent: "")
         update.target = self
-        menu.addItem(update)
+        if updater.waiting { menu.addItem(update) }   // a version that is waiting is news; checking for one is a setting
+        let settings = NSMenuItem(title: "设置", action: nil, keyEquivalent: "")
+        settings.submenu = settingsMenu(update: updater.waiting ? nil : update)
+        menu.addItem(settings)
         if dock { return menu }   // the Dock adds its own 退出
         let quit = NSMenuItem(title: "退出 Tako", action: #selector(quit), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
         return menu
+    }
+
+    /// 设置: what is chosen once and left (how to talk to it, how it looks, which model, what goes back to the author).
+    func settingsMenu(update: NSMenuItem?) -> NSMenu {
+        let sub = NSMenu()
+        let speak = NSMenuItem(title: "右 ⌥ 说话键", action: #selector(toggleSpeaking), keyEquivalent: "")
+        speak.target = self; speak.state = speaking.enabled ? .on : .off; sub.addItem(speak)
+        let hints = NSMenuItem(title: "使用提示", action: #selector(toggleTeaching), keyEquivalent: "")
+        hints.target = self; hints.state = teaching.enabled ? .on : .off; sub.addItem(hints)
+        sub.addItem(outfitMenu())
+        sub.addItem(.separator())
+        let model = NSMenuItem(title: "模型设置…", action: #selector(chooseModel), keyEquivalent: "")
+        model.target = self
+        model.toolTip = "用 AI 账号登录，或者换成 API key。"
+        sub.addItem(model)
+        if let statistics {
+            let item = NSMenuItem(title: "帮助作者优化", action: #selector(toggleStatistics), keyEquivalent: "")
+            item.target = self
+            item.toolTip = "匿名回传错误、用量和固定词表里的标签，没有你说的话。"
+            item.state = statistics ? .on : .off
+            sub.addItem(item)
+        }
+        sub.addItem(.separator())
+        if let update { sub.addItem(update) }
+        let version = NSMenuItem(title: "Tako \(Updater.current)", action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        sub.addItem(version)
+        return sub
     }
 
     /// 装扮: follow the occasions (nothing chosen means this), wear one hat from the wardrobe, or none at all.
