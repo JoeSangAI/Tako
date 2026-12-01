@@ -90,6 +90,7 @@ class LoginStep(unittest.TestCase):
         self.companion = Companion()
         self.setup = first_run.Setup(self.companion)
         self.setup.adopt = False  # never this Mac's own office logins; `OfficeLogin` turns it on with its stand-ins
+        self.setup.MIRROR = ""  # never the network; `test_a_blocked_installer_falls_back_to_the_mirror` gives it one of files
         self.addCleanup(self.setup.cancel)
 
     def press(self):
@@ -555,6 +556,46 @@ class CodexOnlyWhenNeeded(unittest.TestCase):
         self.assertEqual((seen["step"], seen.get("service")), ("ready", "deepseek"))
         self.until(lambda s: self.companion.submitted, "the brain started")
 
+    def mirror(self, tamper=False):
+        """A registry of files: the version for this chip and its package, as npm lays them out."""
+        import base64, hashlib, io, platform, tarfile
+        folder = self.home / "mirror"
+        folder.mkdir()
+        package = folder / "codex.tgz"
+        with tarfile.open(package, "w:gz") as archive:
+            for name, body in (("package/vendor/aarch64-apple-darwin/bin/codex", CODEX.encode()), ("package/vendor/aarch64-apple-darwin/codex-path/rg", b"#!/bin/sh\n"),
+                               ("package/vendor/aarch64-apple-darwin/codex-resources/voice/lib/big.dylib", b"x"), ("package/README.md", b"readme")):
+                info = tarfile.TarInfo(name)
+                info.size = len(body)
+                archive.addfile(info, io.BytesIO(body))
+        digest = base64.b64encode(hashlib.sha512(package.read_bytes() + (b"!" if tamper else b"")).digest()).decode()
+        arch = "darwin-arm64" if platform.machine() == "arm64" else "darwin-x64"
+        (folder / arch).write_text(json.dumps({"dist": {"tarball": package.as_uri(), "integrity": f"sha512-{digest}"}}))
+        own = self.home / "own-codex"
+        self.addCleanup(setattr, first_run, "OWN_CODEX", first_run.OWN_CODEX)
+        self.addCleanup(setattr, first_run, "RUNTIME", first_run.RUNTIME)
+        first_run.OWN_CODEX, first_run.RUNTIME = own, self.home
+        self.setup.MIRROR = folder.as_uri()
+        return own
+
+    def test_a_blocked_installer_falls_back_to_the_mirror(self):
+        own = self.mirror()
+        self.setup.INSTALL = "exit 1"
+        self.setup.use_key("deepseek", "sk-good")
+        self.until(lambda s: not s["busy"], "the install over")
+        self.assertEqual(sorted(p.name for p in own.iterdir()), ["codex", "rg"], "the program and what it looks for next to it, nothing else")
+        self.assertTrue(os.access(own / "codex", os.X_OK))
+        self.assertFalse(list(self.home.glob("codex*.part")), "nothing half done is left")
+
+    def test_a_package_that_isnt_what_the_registry_says_is_not_kept(self):
+        own = self.mirror(tamper=True)
+        self.setup.INSTALL = "exit 1"
+        self.setup.use_key("deepseek", "sk-good")
+        seen = self.until(lambda s: not s["busy"], "the install over")
+        self.assertIn("没装上", seen["error"])
+        self.assertFalse(own.exists())
+        self.assertFalse(list(self.home.glob("codex*.part")))
+
     def test_a_failed_install_after_a_key_says_so_and_offers_it_again(self):
         self.setup.INSTALL = "exit 1"
         self.setup.use_key("deepseek", "sk-good")
@@ -670,6 +711,31 @@ class OnTheRealServer(unittest.TestCase):
         self.assertEqual(first["key"], "sk-test")
         self.assertNotIn("sk-test", " ".join(first["args"]))
 
+
+
+class AnOfficeAgentStartsOnce(unittest.IsolatedAsyncioTestCase):
+    """Several conversations asking for a thread at the same moment share one start of the agent, not one each, and none finds it half started."""
+
+    async def test_threads_asked_for_together_share_one_start(self):
+        import asyncio
+        home = pathlib.Path(tempfile.mkdtemp(prefix="tk", dir="/tmp"))  # a socket path has to be short
+        self.addCleanup(shutil.rmtree, home, True)
+        agent = home / "agent"
+        agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{ROOT / "tests/fake_acp.py"}" "$@"\n')
+        agent.chmod(agent.stat().st_mode | stat.S_IEXEC)
+        for name, value in (("SOCKET", home / "s.sock"), ("RUNNING", home / "agents.json"), ("SESSIONS", home / "sessions"), ("RUNTIME", home)):
+            self.addCleanup(setattr, office, name, getattr(office, name))
+            setattr(office, name, value)
+        os.environ["FAKE_CODEX_LOG"] = str(home / "log.jsonl")
+        self.addCleanup(os.environ.pop, "FAKE_CODEX_LOG", None)
+        runtime = office.AcpRuntime({**office.AGENTS["workbuddy"], "id": "workbuddy", "cli": str(agent)})
+        await runtime.start()
+        self.addAsyncCleanup(runtime.close)
+        tools = [{"name": "look_at_window", "description": "look", "inputSchema": {"type": "object"}}]
+        threads = await asyncio.gather(*[runtime.start_thread(str(home), dynamic_tools=tools, developer_instructions="Tako") for _ in range(4)])
+        self.assertEqual(len({t["thread"]["id"] for t in threads}), 4)
+        started = [json.loads(line) for line in (home / "log.jsonl").read_text().splitlines() if '"started"' in line]
+        self.assertEqual(len(started), 1, "one process for them all")
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

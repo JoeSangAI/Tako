@@ -3047,6 +3047,30 @@ class AnOfficeAgentAsTheBrain(Base):
         self.tako.ask("还在吗")
         self.answered("好的")
 
+    def test_an_agent_that_goes_away_while_starting_is_started_again_unseen(self):
+        (self.tako.home / "agent_dies_on_start").write_text("1\nsomething broke")
+        self.tako.ask("你好")
+        seen = self.answered("好的")
+        self.assertFalse(seen.get("error"), "the owner never hears of a start that went right the second time")
+        self.assertEqual(len(self.agent("died_on_start")), 1)
+
+    def test_an_agent_that_wont_start_says_which_and_what_to_do(self):
+        (self.tako.home / "agent_dies_on_start").write_text("always\nsomething broke")
+        self.tako.ask("你好")
+        seen = self.tako.until(lambda s: s.get("error"), "the failure said")
+        said = seen["error"]
+        self.assertIn("WorkBuddy 没能启动起来", said)
+        self.assertIn("还没开始做", said, "nothing was done, so nothing is half done")
+        self.assertNotIn("重新连上", said, "saying it again alone would not help")
+        self.assertGreaterEqual(len(self.agent("died_on_start")), 2, "started once more, then said")
+
+    def test_an_agent_that_goes_away_over_its_credits_says_so(self):
+        (self.tako.home / "agent_dies_on_start").write_text("always\nError: insufficient credits")
+        self.tako.ask("你好")
+        seen = self.tako.until(lambda s: s.get("error"), "the failure said")
+        said = seen["error"]
+        self.assertIn("积分", said)
+
     def test_words_during_a_turn_go_together_into_the_next_one(self):
         # ACP can't steer: what is said meanwhile waits right behind the running turn, all of it one turn.
         self.tako.ask(steps({"pause": 1}, {"say": "第一件"}))

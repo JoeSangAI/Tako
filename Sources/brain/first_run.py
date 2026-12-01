@@ -1,19 +1,28 @@
 """What stands between a new install and its first answer: finding a Codex that works, installing or updating it, logging in or giving it a key."""
 from __future__ import annotations
 
+import base64
 import collections
 import contextlib
+import hashlib
+import json
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
+import tarfile
 import threading
 import time
 from pathlib import Path
 
 import office
 import provider
+from settings import RUNTIME
+
+# Codex as npm publishes it, through a mirror that answers in mainland China. Only when OpenAI's installer couldn't get through.
+OWN_CODEX = RUNTIME / "codex"
 
 LOGIN_LINK = re.compile(r"https://auth\.openai\.com/\S+")
 COLOR = re.compile(r"\x1b\[[0-9;]*m")
@@ -26,6 +35,7 @@ class Setup:
     # it fetches Codex itself from GitHub when OpenAI's servers don't answer.
     INSTALL = ('f="$(mktemp)" && { curl -fsSL --max-time 30 https://chatgpt.com/codex/install.sh -o "$f" || '
                'curl -fsSL --max-time 120 https://github.com/openai/codex/releases/latest/download/install.sh -o "$f"; } && sh "$f"; code=$?; rm -f "$f"; exit $code')
+    MIRROR = "https://registry.npmmirror.com/@openai/codex"
     LOGIN_PATIENCE = 600
 
     def __init__(self, companion):
@@ -311,11 +321,24 @@ class Setup:
         return True
 
     def _install(self):
-        if subprocess.run(["/bin/sh", "-c", self.INSTALL], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, env={**os.environ, "CODEX_NON_INTERACTIVE": "1"}).returncode:
-            self.failed = "小帮手没装上，检查网络后再试一次。"
-            self._count("failed.install")
-            return False
-        return True
+        try:
+            # Four minutes: where OpenAI and GitHub crawl (mainland China) the mirror below is quicker than waiting longer.
+            done = not subprocess.run(["/bin/sh", "-c", self.INSTALL], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240,
+                                      env={**os.environ, "CODEX_NON_INTERACTIVE": "1"}).returncode
+        except subprocess.TimeoutExpired:
+            done = False
+        if done:
+            return True
+        if self.MIRROR:
+            try:
+                install_from_mirror(self.MIRROR)
+                self._count("ok.install_mirror")
+                return True
+            except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError):
+                pass
+        self.failed = "小帮手没装上，检查网络后再试一次。"
+        self._count("failed.install")
+        return False
 
     def _run(self, step):
         changed = False
@@ -397,6 +420,45 @@ def codex_on_path(executable):
         os.environ["PATH"] = f"{folder}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
+def install_from_mirror(mirror):
+    """The same Codex npm installs, for this Mac's chip, checked against the registry's own digest before anything is kept. Into Tako's own
+    folder, never the owner's: the program, and the tools it looks for next to it."""
+    arch = "darwin-arm64" if platform.machine() == "arm64" else "darwin-x64"
+    # Through the system's curl, which trusts what this Mac trusts, as `provider._curl` does.
+    fetch = lambda url, *more: subprocess.run(["/usr/bin/curl", "-fsSL", "--retry", "2", *more, url], stdin=subprocess.DEVNULL, capture_output=True, timeout=600, check=True).stdout
+    dist = json.loads(fetch(f"{mirror}/{arch}", "--max-time", "30"))["dist"]
+    kind, _, digest = dist["integrity"].partition("-")
+    if kind != "sha512":
+        raise ValueError("unknown digest")
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    package, staging = RUNTIME / "codex.tgz.part", RUNTIME / "codex.part"
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        fetch(dist["tarball"], "--max-time", "540", "-o", str(package))
+        hashed = hashlib.sha512()
+        with open(package, "rb") as read:
+            while chunk := read.read(1 << 20):
+                hashed.update(chunk)
+        if base64.b64encode(hashed.digest()).decode() != digest:
+            raise ValueError("digest differs")
+        staging.mkdir()
+        with tarfile.open(package) as archive:
+            for member in archive.getmembers():
+                parts = Path(member.name).parts  # package/vendor/<target>/{bin,codex-path}/<file>
+                if member.isfile() and len(parts) == 5 and parts[:2] == ("package", "vendor") and parts[3] in ("bin", "codex-path"):
+                    target = staging / parts[4]
+                    with archive.extractfile(member) as source, open(target, "wb") as out:
+                        shutil.copyfileobj(source, out)
+                    target.chmod(0o755)
+        if not (staging / "codex").exists():
+            raise ValueError("no codex in it")
+        shutil.rmtree(OWN_CODEX, ignore_errors=True)
+        staging.rename(OWN_CODEX)
+    finally:
+        package.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def _installed():
     """Every Codex on this Mac, in the order it would be used: whatever the login shell knows, then the places installers and version managers put it."""
     home = Path.home()
@@ -407,7 +469,9 @@ def _installed():
               *newest_first("Library/Application Support/fnm/node-versions/*/installation/bin/codex"), home / ".volta/bin/codex", home / ".asdf/shims/codex",
               home / "Library/pnpm/codex", home / ".local/share/pnpm/codex", home / ".bun/bin/codex",
               # The ChatGPT desktop app carries its own, and shares the login with it.
-              Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"), home / "Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"]
+              Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"), home / "Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+              # The one Tako put in itself from the mirror, last: any the owner has of their own comes first.
+              OWN_CODEX / "codex"]
     found = [shutil.which("codex"), *(str(path) for path in places if os.access(path, os.X_OK))]
     return list(dict.fromkeys(path for path in found if path))
 

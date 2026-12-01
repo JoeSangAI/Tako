@@ -226,11 +226,18 @@ def plain_failure(exc):
     code = str(getattr(exc, "code", "") or "")
     if isinstance(exc, asyncio.TimeoutError):
         return "这一轮太久没有动静，已停下。可能只做了一半，再说一次我接着看。"
+    agent = office.current()
+    if isinstance(exc, FileNotFoundError) and not agent and Path(str(exc.filename or "")).name == "codex":
+        # Saying it again can't help: there is nothing to connect to until it is installed.
+        return "还差一步：我跟模型说话用的小帮手还没装好，这句还没开始做。点小章鱼打开面板，按提示装好再说一次。"
+    if code in ("agent_wont_start", "agent_missing") and agent:
+        return f"{agent['name']} 没能启动起来，这句还没开始做。打开一次 {agent['app']}，确认它自己能正常对话，再说一次；还不行，在右键菜单“设置”里的“模型设置…”换一个。"
     if code in LOST_ERRORS or isinstance(exc, OSError):
+        if agent:
+            return f"{agent['name']} 刚才断开了，这句可能只做了一半。再说一次，我会重新连上它。"
         return "Tako 刚才掉线了，这句可能只做了一半。再说一次就会重新连上。"
     if code == "threadTooHeavy":
         return "这一轮传不上去：网络太慢，这个对话带的图片又多。我换了一条轻的思路，这个窗口最近说的还记得。可能只做了一半，说“继续”我接着看。"
-    agent = office.current()
     if code in QUOTA_ERRORS:
         if agent:
             return f"{agent['name']} 那边限流或积分不够了。等一会儿再试，还不行就打开 {agent['app']} 看看积分。"

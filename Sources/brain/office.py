@@ -254,6 +254,13 @@ class Agent:
         self.dead, self.capabilities, self.watch = False, {}, None
         self.write_lock = asyncio.Lock()
         self.sessions = set()
+        self.ready = None  # its start, which every thread asked for meanwhile waits on too
+        self.last_said = b""  # the end of what it said on stderr, in memory only, to tell why it went
+
+    def why_gone(self):
+        """Codex's word for why the process went, when its last words say so; else that it went."""
+        kind = failure_info(self.last_said.decode(errors="replace"))
+        return kind if kind != "other" else "runtime_disconnected"
 
     async def start(self):
         SESSIONS.mkdir(parents=True, exist_ok=True)
@@ -276,9 +283,9 @@ class Agent:
         self.capabilities = (result or {}).get("agentCapabilities") or {}
 
     async def _drain(self):
-        # What it says on stderr may name files or people; nothing of it is kept.
-        while await self.process.stderr.read(8192):
-            pass
+        # What it says on stderr may name files or people: only its last lines stay, in memory, to sort a death into a kind; nothing is written.
+        while chunk := await self.process.stderr.read(8192):
+            self.last_said = (self.last_said + chunk)[-4096:]
 
     async def send(self, message):
         if self.dead:
@@ -326,6 +333,9 @@ class Agent:
             pass
         finally:
             self.dead = True
+            if self.drain:  # its last words, so the kind is known
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(self.drain), 1)
             for future in list(self.pending.values()):
                 if not future.done():
                     future.set_exception(RuntimeErrorCode("runtime_disconnected"))
@@ -390,6 +400,7 @@ class AcpRuntime:
         self._workers = set()
         self.server = None
         self.closed, self.failure = True, None
+        self.last_gone = None  # the last process that went away, for why
         self.owner = OWNER
 
     # ---- the same methods as CodexRuntime ----
@@ -408,21 +419,45 @@ class AcpRuntime:
         self.closed = False
         return {}
 
-    async def start_thread(self, cwd, *, sandbox="read-only", approval_policy="on-request", dynamic_tools=None, developer_instructions=None,
-                           model=None, effort=None, config=None, base_instructions=None):
-        tools = bool(dynamic_tools)
+    async def _agent(self, developer_instructions, tools):
+        """The running process for this system prompt, started once however many threads ask for it at the same moment."""
         key = (developer_instructions or "", tools)
         agent = self.agents.get(key)
         if agent is None or agent.dead:
             argv, env, _ = command(self.found, tools=tools)
             argv = [*argv, *(["--system-prompt", developer_instructions] if developer_instructions else [])]
             agent = self.agents[key] = Agent(self, argv, env)
-            try:
-                await agent.start()
-            except BaseException:
+            agent.ready = asyncio.ensure_future(agent.start())
+        try:
+            await asyncio.shield(agent.ready)
+        except BaseException:
+            if self.agents.get(key) is agent:
                 self.agents.pop(key, None)
                 await agent.close()
-                raise
+            raise
+        return agent
+
+    async def start_thread(self, cwd, *, sandbox="read-only", approval_policy="on-request", dynamic_tools=None, developer_instructions=None,
+                           model=None, effort=None, config=None, base_instructions=None):
+        tools = bool(dynamic_tools)
+        for attempt in (1, 2):
+            # Nothing has gone to the model yet: a process that goes away while starting is started once more before anyone hears of it.
+            try:
+                agent = await self._agent(developer_instructions, tools)
+                session = await self._session(agent, dynamic_tools)
+                break
+            except RuntimeErrorCode as exc:
+                if exc.code not in ("runtime_disconnected", "agent_missing") or self.closed:
+                    raise  # not a start that failed, or Tako itself let the agents go (a new login, quitting)
+                if attempt == 2 or exc.code == "agent_missing":
+                    gone = self.last_gone.why_gone() if self.last_gone else "runtime_disconnected"
+                    raise RuntimeErrorCode("agent_wont_start" if gone == "runtime_disconnected" else gone) from exc
+        agent.sessions.add(session)
+        self.session_agent[session] = agent
+        return {"thread": {"id": session}}
+
+    async def _session(self, agent, dynamic_tools):
+        tools = bool(dynamic_tools)
         token = secrets.token_urlsafe(18)
         if tools:  # The agent lists them while the session is still being made.
             self.tools_of[token] = [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]} for t in dynamic_tools] + list(codex_tools.TOOLS)
@@ -434,11 +469,9 @@ class AcpRuntime:
             self.tools_of.pop(token, None)
             raise
         session = result["sessionId"]
-        agent.sessions.add(session)
-        self.session_agent[session] = agent
         if tools:
             self.tokens[token] = session
-        return {"thread": {"id": session}}
+        return session
 
     async def start_turn(self, thread_id, text, *, execution_directory=None, writable=None, images=None, approval_policy="never", network=True):
         agent = self.session_agent.get(thread_id)
@@ -591,10 +624,12 @@ class AcpRuntime:
 
     async def lost(self, agent):
         """The process went away: whoever waits on one of its threads hears so, and a brain without its process starts again."""
+        self.last_gone = agent
         for session in list(agent.sessions):
             self._event_failures[session] = "runtime_disconnected"
             self.turns.pop(session, None)
-        if any(key[1] and value is agent for key, value in self.agents.items()):
+        # Only threads it held are lost with it; one that went while starting had none, and is started again where it was asked for.
+        if agent.sessions and any(key[1] and value is agent for key, value in self.agents.items()):
             self.closed, self.failure = True, "runtime_disconnected"
         await self._wake()
 

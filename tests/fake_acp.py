@@ -12,6 +12,7 @@ in its own text as @@[...steps...]@@, as for `fake_codex.py`; with no steps it s
   {"pause": seconds}             waits
   {"die": true}                  the process goes away
   {"usage": n}                   reports n tokens used
+$FAKE_CODEX_HOME/agent_dies_on_start ("n" or "always", then a line for stderr): it goes away while making a session.
 Everything is written to $FAKE_CODEX_LOG, one JSON object per line.
 """
 import base64
@@ -137,6 +138,18 @@ def handle(message):
         sessions = {"delete": {}, "close": {}} if PLAYS != "workbuddy" else {}
         send({"id": ident, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "sessionCapabilities": sessions, "promptCapabilities": {"image": True}}}})
     elif method == "session/new":
+        dying = os.path.join(HOME, "agent_dies_on_start") if HOME else ""
+        if dying and os.path.exists(dying):
+            # Goes away while a session is being made, this many times more ("always" every time), with these last words on stderr.
+            times, _, last_words = open(dying).read().partition("\n")
+            if times != "always" and int(times) <= 1:
+                os.unlink(dying)
+            elif times != "always":
+                open(dying, "w").write(f"{int(times) - 1}\n{last_words}")
+            note("died_on_start")
+            sys.stderr.write(last_words + "\n")
+            sys.stderr.flush()
+            os._exit(1)
         if HOME and os.path.exists(os.path.join(HOME, "agent_logged_out")):
             return send({"id": ident, "error": {"code": -32000, "message": "Authentication required: Authentication is required."}})
         session = str(uuid.uuid4())
