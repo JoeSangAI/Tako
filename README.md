@@ -160,7 +160,13 @@ curl -fsSL https://raw.githubusercontent.com/JoeSangAI/Tako/main/install.sh | ba
 帮我在这台 Mac 上安装 Tako：运行 curl -fsSL https://raw.githubusercontent.com/JoeSangAI/Tako/main/install.sh | bash ，装好后把最后几行原样告诉我。
 ```
 
-需要能打开 GitHub；用 ChatGPT 登录的还要能打开 ChatGPT，靠代理上网时先打开全局或 TUN 模式。下载约 20 MB，通常一到几分钟。
+打不开 GitHub 时（比如在中国大陆），换这一行，装的是同一个 Tako：
+
+```bash
+curl -fsSL https://8.140.200.18/tako-update/install.sh | bash
+```
+
+装好以后的更新也先走这个国内地址，不用能打开 GitHub。用 ChatGPT 登录的还要能打开 ChatGPT，靠代理上网时先打开全局或 TUN 模式。下载约 20 MB，通常一到几分钟。
 
 第一次打开，Tako 一次只给你一件事，前一件没做完，后一件不出来：
 
@@ -172,7 +178,7 @@ curl -fsSL https://raw.githubusercontent.com/JoeSangAI/Tako/main/install.sh | ba
 2. **给权限。** “辅助功能”和“录屏与系统录音”，一次只问一个，打开后 Tako 才能操作和看见窗口。面板上的按钮直接带你去系统设置里对的那一页，开好了它自己接着往下走，不用回来点。
 3. **双击小章鱼，说一句要它做什么。** 它第一次会自己举起一句话告诉你（比如「双击我，说：一分钟后提醒我喝水。」）。单击只是逗它玩，它会鼓一下、看你一眼；戳个没完它会喷墨跑开。别的用法不预先教：它帮到你之后，最多一天提一样（右 ⌥ 直接说、把它拖到窗口上），不理就不再提。
 
-> 为什么用终端安装：Tako 还没有做 Apple 公证，直接下载的 app 会被系统拦下。安装脚本会校验文件哈希和签名，你也可以先[读一遍脚本](install.sh)。
+> 为什么用终端安装：Tako 还没有做 Apple 公证，直接下载的 app 会被系统拦下。安装脚本会校验文件哈希、签名和签名者，你也可以先[读一遍脚本](install.sh)。
 
 ## 提醒与待办
 

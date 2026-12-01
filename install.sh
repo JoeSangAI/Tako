@@ -1,8 +1,11 @@
 #!/bin/bash
 # Installs the latest Tako. curl -fsSL https://raw.githubusercontent.com/JoeSangAI/Tako/main/install.sh | bash
+# Where GitHub doesn't open (mainland China), the same script from the mirror: curl -fsSL https://8.140.200.18/tako-update/install.sh | bash
 set -euo pipefail
 
-FEED="https://github.com/JoeSangAI/Tako/releases/latest/download/latest.json"
+# The mirror first, GitHub when it doesn't answer. Either only says what to fetch: what is installed must carry Tako's own signature.
+FEEDS=("https://8.140.200.18/tako-update/latest.json" "https://github.com/JoeSangAI/Tako/releases/latest/download/latest.json")
+TEAM="3BVM9N9HS4"
 DEST="${TAKO_INSTALL_DIR:-/Applications}"
 
 say() { printf '\033[1m%s\033[0m\n' "$1"; }
@@ -18,7 +21,11 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 say "正在查找最新版本…"
-curl -fsSL --retry 3 "$FEED" -o "$WORK/latest.json" || stop "连不上 GitHub，检查网络后再试一次。"
+found=""
+for feed in "${FEEDS[@]}"; do
+  curl -fsSL --retry 2 --max-time 30 "$feed" -o "$WORK/latest.json" 2>/dev/null && { found=1; break; }
+done
+[ -n "$found" ] || stop "连不上下载服务器，检查网络后再试一次。"
 field() { plutil -extract "$1" raw -o - "$WORK/latest.json"; }
 VERSION="$(field version)"; ZIP="$(field zip)"; SHA="$(field sha256)"
 
@@ -29,6 +36,8 @@ echo "$SHA  $WORK/Tako.zip" | shasum -a 256 -c - >/dev/null 2>&1 || stop "下载
 ditto -x -k "$WORK/Tako.zip" "$WORK/unpacked"
 xattr -dr com.apple.quarantine "$WORK/unpacked/Tako.app" 2>/dev/null || true
 codesign --verify --strict "$WORK/unpacked/Tako.app" 2>/dev/null || stop "这份安装包的签名不对，没有安装。"
+signed="$(codesign -dv "$WORK/unpacked/Tako.app" 2>&1 || true)"
+[[ $'\n'"$signed"$'\n' == *$'\n'"TeamIdentifier=$TEAM"$'\n'* ]] || stop "这份安装包不是 Tako 作者签的，没有安装。"
 
 if pgrep -x Tako >/dev/null; then
   say "先关掉正在运行的 Tako…"

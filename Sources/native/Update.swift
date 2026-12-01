@@ -8,8 +8,10 @@ import UserNotifications
 /// Nothing is installed unless it carries the same signature as the running app, which is what keeps
 /// the system permissions across updates and keeps anyone else's build out.
 final class Updater: NSObject, UNUserNotificationCenterDelegate {
-    static let feed = ProcessInfo.processInfo.environment["TAKO_UPDATE_FEED"].flatMap(URL.init(string:))
-        ?? URL(string: "https://github.com/JoeSangAI/Tako/releases/latest/download/latest.json")!
+    /// Asked in order, the next only when one doesn't answer: a mirror in mainland China, where GitHub often doesn't open, then GitHub.
+    /// Either one only says what to fetch; what is installed still has to carry this app's own signature.
+    static let feeds: [URL] = ProcessInfo.processInfo.environment["TAKO_UPDATE_FEED"].flatMap(URL.init(string:)).map { [$0] }
+        ?? ["https://8.140.200.18/tako-update/latest.json", "https://github.com/JoeSangAI/Tako/releases/latest/download/latest.json"].compactMap(URL.init(string:))
     static let checkEvery: TimeInterval = 6 * 3600
 
     /// `python` is set on the small package: everything but the Python, usable only where that same Python is already installed.
@@ -56,30 +58,44 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
         if latest != nil { offer(); openPanel() } else { check(quietly: false) }
     }
 
-    func check(quietly: Bool) {
+    /// `current`: a feed already answered that nothing is newer. The next is still asked, in case that one is behind.
+    func check(quietly: Bool, from index: Int = 0, current: Bool = false) {
+        guard index < Updater.feeds.count else {
+            if current {
+                latest = nil
+                if !quietly { show(["state": "current", "version": Updater.current]); openPanel() }
+            } else if !quietly {
+                // A check that fails says nothing unless someone asked; the next one is hours away anyway.
+                show(["state": "unreachable", "version": Updater.current]); openPanel()
+            }
+            return
+        }
         // GitHub caches the "latest" redirect for minutes; a fresh query string asks past it.
-        var parts = URLComponents(url: Updater.feed, resolvingAgainstBaseURL: false)
+        var parts = URLComponents(url: Updater.feeds[index], resolvingAgainstBaseURL: false)
         parts?.queryItems = [URLQueryItem(name: "t", value: "\(Int(Date().timeIntervalSince1970))")]
-        var request = URLRequest(url: parts?.url ?? Updater.feed, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        var request = URLRequest(url: parts?.url ?? Updater.feeds[index], cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("Tako/\(Updater.current)", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
-            DispatchQueue.main.async { self?.heard(data, ok: (response as? HTTPURLResponse)?.statusCode == 200, quietly: quietly) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch self.heard(data, ok: (response as? HTTPURLResponse)?.statusCode == 200, quietly: quietly) {
+                case .offered: break
+                case .current: self.check(quietly: quietly, from: index + 1, current: true)
+                case .nothing: self.check(quietly: quietly, from: index + 1, current: current)
+                }
+            }
         }.resume()
     }
 
-    private func heard(_ data: Data?, ok: Bool, quietly: Bool) {
+    private enum Heard { case offered, current, nothing }
+
+    private func heard(_ data: Data?, ok: Bool, quietly: Bool) -> Heard {
         guard ok, let data, let found = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = found["version"] as? String, let zipText = found["zip"] as? String, let zip = URL(string: zipText),
               Updater.allowed(zip), let sha = found["sha256"] as? String else {
-            // A check that fails says nothing unless someone asked; the next one is hours away anyway.
-            if !quietly { show(["state": "unreachable", "version": Updater.current]); openPanel() }
-            return
+            return .nothing
         }
-        guard Updater.isNewer(version, than: Updater.current) else {
-            latest = nil
-            if !quietly { show(["state": "current", "version": Updater.current]); openPanel() }
-            return
-        }
+        guard Updater.isNewer(version, than: Updater.current) else { return .current }
         var small: Package?
         if let patch = found["patch"] as? [String: Any], let text = patch["zip"] as? String, let url = URL(string: text), Updater.allowed(url),
            let hash = patch["sha256"] as? String, let python = patch["python"] as? String {
@@ -92,6 +108,7 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
         NSApp.dockTile.badgeLabel = "1"
         notifyOnce(version)
         if !quietly { openPanel() }
+        return .offered
     }
 
     private static func allowed(_ url: URL) -> Bool { url.scheme == "https" || url.host == "127.0.0.1" }

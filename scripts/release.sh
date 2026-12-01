@@ -3,12 +3,14 @@
 # Normally runs by itself from .githooks/pre-push: bump VERSION, write the changelog, git push.
 #   scripts/release.sh build              tests, public check, build, zip, latest.json in dist/
 #   scripts/release.sh publish <commit>   waits for the commit on GitHub, then publishes (re-run to finish one that stopped)
+#   scripts/release.sh mirror             puts the released VERSION and install.sh on the mainland mirror (publish ends with it)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="JoeSangAI/Tako"
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 DIST="$ROOT/dist"
+MIRROR_URL="https://8.140.200.18/tako-update"   # the same address `Updater.feeds` asks first
 
 notes() {
   /usr/bin/awk -v v="$VERSION" '$1=="##"{if($2==v){on=1;next}else if(on){exit}} on' "$ROOT/CHANGELOG.md" | sed '/./,$!d'
@@ -141,6 +143,40 @@ PY
     upload "$DIST/Tako.zip" || { tell "Tako $VERSION 的完整安装包没传上，新装的人暂时拿到上一版。重跑 scripts/release.sh publish $COMMIT"; exit 1; }
     upload "$DIST/latest.json" || exit 1
     say "Tako $VERSION complete: the whole app is up too"
+    "$0" mirror || tell "Tako $VERSION 没放到国内镜像上。重跑 scripts/release.sh mirror"
+    ;;
+  mirror)
+    # Mainland China often can't open GitHub: the same release, and the installer, on a server there that installed copies ask first.
+    # Its ssh target (host:folder) is in .local/update-mirror, never in the repo. latest.json goes last, so nobody is sent to a file not there yet.
+    TARGET="${TAKO_UPDATE_MIRROR:-$(tr -d '[:space:]' < "$ROOT/.local/update-mirror" 2>/dev/null || true)}"
+    [ -n "$TARGET" ] || { echo "no .local/update-mirror: nothing mirrored"; exit 0; }
+    HOST="${TARGET%%:*}" FOLDER="${TARGET#*:}"
+    FILES="$(mktemp -d)"
+    trap 'rm -rf "$FILES"' EXIT
+    if [ "$("$ROOT/.build/python/bin/python3" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DIST/latest.json" 2>/dev/null)" = "$VERSION" ]; then
+      cp "$DIST/latest.json" "$DIST/Tako.zip" "$DIST/Tako-update.zip" "$FILES/"
+    else
+      gh release download "v$VERSION" --repo "$REPO" --dir "$FILES" --pattern latest.json --pattern Tako.zip --pattern Tako-update.zip
+    fi
+    "$ROOT/.build/python/bin/python3" - "$FILES" "$MIRROR_URL/v$VERSION" <<'PY'
+import hashlib, json, sys
+files, base = sys.argv[1], sys.argv[2]
+found = json.load(open(f"{files}/latest.json"))
+for name, entry in (("Tako.zip", found), ("Tako-update.zip", found["patch"])):
+    if hashlib.sha256(open(f"{files}/{name}", "rb").read()).hexdigest() != entry["sha256"]:
+        sys.exit(f"{name} is not what latest.json says")
+    entry["zip"] = f"{base}/{name}"
+json.dump(found, open(f"{files}/latest.json", "w"), ensure_ascii=False, indent=1)
+PY
+    ssh -o BatchMode=yes "$HOST" "mkdir -p '$FOLDER/v$VERSION'"
+    scp -q -o BatchMode=yes "$FILES/Tako.zip" "$FILES/Tako-update.zip" "$HOST:$FOLDER/v$VERSION/"
+    scp -q -o BatchMode=yes "$ROOT/install.sh" "$HOST:$FOLDER/install.sh.part"
+    scp -q -o BatchMode=yes "$FILES/latest.json" "$HOST:$FOLDER/latest.json.part"
+    # In place at once, then all but the three newest versions go.
+    ssh -o BatchMode=yes "$HOST" "cd '$FOLDER' && chmod 644 install.sh.part latest.json.part v$VERSION/* && mv install.sh.part install.sh && mv latest.json.part latest.json && ls -d v*/ | sort -V | head -n -3 | xargs -r rm -rf"
+    [ "$(curl -fsSL --max-time 30 "$MIRROR_URL/latest.json" | "$ROOT/.build/python/bin/python3" -c 'import json,sys; print(json.load(sys.stdin)["version"])')" = "$VERSION" ] ||
+      { echo "the mirror doesn't say $VERSION" >&2; exit 1; }
+    echo "$(date '+%H:%M:%S') Tako $VERSION is on the mirror too: $MIRROR_URL/latest.json"
     ;;
   *) sed -n 2,5p "$0"; exit 2 ;;
 esac
