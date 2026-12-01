@@ -1150,6 +1150,25 @@ class AnOfficeAgentsOwnTools(unittest.TestCase):
         self.assertEqual(env["CODEBUDDY_DEFER_TOOL_LOADING"], "false")
         self.assertIn("--setting-sources", argv)
 
+    def test_a_workbuddy_that_ships_only_its_desktop_agent_is_started_the_way_that_agent_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cli = pathlib.Path(folder) / "cli/bin/codebuddy"
+            (cli.parents[1] / "dist").mkdir(parents=True)
+            cli.parent.mkdir()
+            from unittest.mock import patch
+            with patch.object(self.office, "WORKBUDDY_CLI", cli):
+                (cli.parents[1] / "dist/codebuddy-headless.js").write_text("")
+                argv, env, _ = self.office.command({"id": "workbuddy"}, tools=True)
+                self.assertNotIn("--serve", argv, "the agent that answers on stdin by itself is left as it was")
+                self.assertNotIn("CODEBUDDY_FORCE_LITE_WB_BUNDLE", env)
+                (cli.parents[1] / "dist/codebuddy-headless.js").unlink()
+                (cli.parents[1] / "dist/codebuddy-lite-wb.mjs").write_text("")
+                argv, env, _ = self.office.command({"id": "workbuddy"}, tools=True)
+        self.assertLess(argv.index("--serve"), argv.index("--disallowedTools"), "or it would be read as one more tool to refuse")
+        self.assertEqual(env["CODEBUDDY_FORCE_LITE_WB_BUNDLE"], "1")
+        for tool in ("Bash", "LibraryUpload", "ViewImage"):
+            self.assertIn(tool, argv[argv.index("--disallowedTools") + 1:])
+
     def test_qoder_keeps_only_the_search_and_a_throwaway_thread_nothing(self):
         argv, _, _ = self.office.command({"id": "qoder"}, tools=True)
         self.assertEqual(argv[argv.index("--tools") + 1:], ["WebSearch"])

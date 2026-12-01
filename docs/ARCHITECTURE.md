@@ -229,6 +229,7 @@ Chrome 要先打开它的辅助功能才看得到网页里的东西（`askForAcc
 只装了 WorkBuddy、Qoder 或千问办公时，可以用它们自带的命令行智能体，走它们已有的登录和积分，不装 Codex。上面的一切照旧讲 Codex：`office.py` 的 `AcpRuntime` 把线程、一轮、事件和审批请求翻成 ACP（Agent Client Protocol）。
 
 - **只有 Tako 的工具。** 智能体启动时关掉它自己的全部工具（Qoder 用 `--tools`，WorkBuddy 按名字全列进 `--disallowedTools`，因为它的 `--tools` 不起作用），只留网页搜索；它的生图、视频、发消息、命令、写文件都没有，和 `BRAIN_CONFIG` 关掉 Codex 的插件一样。还有漏网的会来请求许可，`AcpRuntime.permission` 只放行 Tako 的工具和网页搜索。每个智能体进程有一个看门的小进程，大脑一走（哪怕被强杀）就结束它：WorkBuddy 的智能体输入关了也不退出。
+- **WorkBuddy 5.11 起只带桌面版那一份智能体。** 它只在自己的本地服务旁边才从标准输入讲 ACP，所以 Tako 用 `--serve` 和 `CODEBUDDY_FORCE_LITE_WB_BUNDLE=1` 启动它（`office.command` 按安装包里有没有旧的那一份来判断）；那个服务只听本机回环，密码是它自己生成的，放在 Tako 给它的文件夹里，Tako 不用它。登录文件的位置没变。
 - **Tako 的工具经 MCP 到它手里。** 每段主人的会话带一个 `tako_mcp.py`，它把调用经本机通道送回大脑，大脑像回答 Codex 一样回答（`Hands._tool`）。一次性线程不带它，智能体也不留任何工具，所以读到的话什么也动不了。
 - **命令和改文件是 Tako 的。** 智能体自己的命令不进沙箱，所以关掉，换成 `codex_tools.py`：同一种沙箱、同样的审批、同样的备份和卡片。
 - **一个提示词一个进程。** ACP 的系统提示是进程级的：所有主人的线程（每段对话的常驻会话和触手）共用一个进程（提示词相同），每段对话就是这个进程里的一个会话，开场白、笔记这些一次性线程按各自的提示词各一个，用完让它删掉会话（Qoder），WorkBuddy 不存会话，在 Tako 自己的文件夹里跑。

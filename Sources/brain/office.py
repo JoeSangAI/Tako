@@ -35,11 +35,12 @@ WORKBUDDY_APP = Path("/Applications/WorkBuddy.app")
 WORKBUDDY_CLI = WORKBUDDY_APP / "Contents/Resources/app.asar.unpacked/cli/bin/codebuddy"
 # The desktop app keeps its login here, and its command-line agent reads it from here too.
 WORKBUDDY_LOGIN = HOME / "Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info"
-# Every tool WorkBuddy's agent has of its own (2.137.1). It has no way to switch them all off, only to refuse them by name; anything
-# newer that isn't named here still asks before it runs, and Tako refuses whatever isn't its own (`AcpRuntime.permission`).
+# Every tool WorkBuddy's agent has of its own (2.137.1, and what 2.176.0 added). It has no way to switch them all off, only to refuse them
+# by name; anything newer that isn't named here still asks before it runs, and Tako refuses whatever isn't its own (`AcpRuntime.permission`).
 WORKBUDDY_TOOLS = ("Agent Read Write Edit Bash Glob Grep PowerShell EnterPlanMode ExitPlanMode TaskCreate TaskGet TaskUpdate TaskList WebFetch "
                    "WebSearch TaskStop TaskOutput Skill AskUserQuestion StructuredOutput ToolSearch DeferExecuteTool SendMessage TeamCreate TeamDelete "
-                   "ImageGen VideoGen WeChatReply WeComReply ListMcpResources ReadMcpResource MessageColleague SpeakInChannel NotebookEdit").split()
+                   "ImageGen VideoGen WeChatReply WeComReply ListMcpResources ReadMcpResource MessageColleague SpeakInChannel NotebookEdit "
+                   "ViewImage LibraryUpload DelegateTool Monitor AudioTranscribe").split()
 
 QODER_APP = Path("/Applications/Qoder CN.app")
 QWENWORK_APP = Path("/Applications/QwenWorkCN.app")
@@ -117,10 +118,15 @@ def command(found, *, tools):
     if found["id"] == "workbuddy":
         # Its own copy of node, as the desktop app runs it; a folder of Tako's own for its records, so nothing lands in the owner's WorkBuddy.
         home = RUNTIME / "workbuddy-agent"
-        argv = [str(WORKBUDDY_APP / "Contents/MacOS/Electron"), str(WORKBUDDY_CLI), "--acp", "--setting-sources", "project", "--no-session-persistence",
-                "--disallowedTools", *[t for t in WORKBUDDY_TOOLS if t not in keep]]
-        # Without this its agent hides tools that come from outside behind a search the model has to know to make.
-        return argv, {"ELECTRON_RUN_AS_NODE": "1", "CODEBUDDY_CONFIG_DIR": str(home), "CODEBUDDY_DEFER_TOOL_LOADING": "false"}, home
+        # WorkBuddy 5.11 ships one build of its agent, the desktop app's own, and that build only speaks ACP on stdin beside its
+        # local server (loopback, behind a password it makes up and keeps in `home`); started the old way it finds nothing to run.
+        desktop_only = (not (WORKBUDDY_CLI.parents[1] / "dist/codebuddy-headless.js").exists()
+                        and (WORKBUDDY_CLI.parents[1] / "dist/codebuddy-lite-wb.mjs").exists())
+        argv = [str(WORKBUDDY_APP / "Contents/MacOS/Electron"), str(WORKBUDDY_CLI), "--acp", *(["--serve"] if desktop_only else []),
+                "--setting-sources", "project", "--no-session-persistence", "--disallowedTools", *[t for t in WORKBUDDY_TOOLS if t not in keep]]
+        # Without the last of these its agent hides tools that come from outside behind a search the model has to know to make.
+        env = {"ELECTRON_RUN_AS_NODE": "1", "CODEBUDDY_CONFIG_DIR": str(home), "CODEBUDDY_DEFER_TOOL_LOADING": "false"}
+        return argv, env | ({"CODEBUDDY_FORCE_LITE_WB_BUNDLE": "1"} if desktop_only else {}), home
     cli = str(_qoder_cli() or QWENWORK_CLI)
     return [cli, "--acp", "--setting-sources", "project", "--tools", *(keep or ("",))], {}, QODER_HOME
 
