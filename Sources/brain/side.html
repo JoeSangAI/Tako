@@ -932,7 +932,10 @@ function show(s) {
     if (!first || seen) { $('log').replaceChildren(empty); seen = 0; s = { ...s, events: [] }; switched = true; }
   }
   onDesktop = s.kind === 'desktop';
-  document.body.classList.toggle('wechat', s.kind === 'wechat');  // only WeChat's chats can be picked from its list; DingTalk follows the chat open in it
+  // Only WeChat's chats can be picked from its list; DingTalk follows the chat open in it. A WeChat chat it could not tell (its window gave no picture
+  // to read the title from) can be picked too: that is the one way left to say which chat this is.
+  const pickable = s.kind === 'wechat' || (!!s.unknown && s.bundle === 'com.tencent.xinWeChat');
+  document.body.classList.toggle('wechat', pickable);
   let opening = s.chat ? s.greeting || '想让我做什么？直接说。' : '把我拖到一个窗口上，我就帮你看那个窗口。';
   if (emptyLine.textContent !== opening) { emptyLine.textContent = opening; empty.style.animation = 'none'; void empty.offsetWidth; empty.style.animation = ''; }
   showTry(s);
@@ -942,7 +945,7 @@ function show(s) {
   document.body.dataset.app = s.app || '';
   document.body.classList.toggle('looking', !!s.looking);
   const appName = s.app || '聊天';
-  setText($('who'), s.looking ? '正在看…' : s.unknown ? `没认出${appName}里开着哪段对话，照常说就行` : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
+  setText($('who'), s.looking ? '正在看…' : s.wechat_lost ? '设置里的微信记录文件夹读不到了，这里先不分聊天' : s.unknown ? (pickable ? '没认出微信里开着哪段对话，点这里选' : `没认出${appName}里开着哪段对话，照常说就行`) : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
   const ear = s.listening !== null && s.listening !== undefined;
   $('tick').classList.toggle('ear', ear);
   $('tick').title = ear ? '点一下不听了' : '';

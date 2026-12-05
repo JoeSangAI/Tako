@@ -151,7 +151,9 @@ extension Controller {
             config.showsCursor = false
             // A WeChat window closed or hidden mid-read never answers; waiting on it left every later read "busy" until a restart.
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
-            guard let image = await Hands.shot(SCContentFilter(desktopIndependentWindow: window), config) else { return nil }
+            let plain = await Hands.shot(SCContentFilter(desktopIndependentWindow: window), config)
+            // WeChat's window can screenshot as one flat colour; the stream still shows it.
+            guard let image = await Hands.seen(window, in: content, source: config.sourceRect, scale: 2, plain: plain) else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
             guard let bytes = image.dataProvider?.data as Data? else { return nil }
             // Data's own hash only looks at its first bytes, which never change here: hash all of it.

@@ -4,6 +4,8 @@
 import ApplicationServices
 import AppKit
 import ScreenCaptureKit
+import CoreMedia
+import CoreImage
 import Vision
 import WebKit
 
@@ -44,7 +46,8 @@ enum Hands {
             config.width = Int(area.width * scale)
             config.height = Int(area.height * scale)
             config.showsCursor = false
-            return await shot(SCContentFilter(desktopIndependentWindow: window), config)
+            let plain = await shot(SCContentFilter(desktopIndependentWindow: window), config)
+            return await seen(window, in: content, source: source ?? CGRect(origin: .zero, size: window.frame.size), scale: scale, plain: plain)
         } catch {
             return nil
         }
@@ -65,6 +68,87 @@ enum Hands {
             SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, _ in answer(image) }
             DispatchQueue.global().asyncAfter(deadline: .now() + 3) { answer(nil) }
         }
+    }
+
+    /// One colour everywhere: what a screenshot of some windows comes back as, with no error.
+    static func flat(_ image: CGImage) -> Bool {
+        guard let data = image.dataProvider?.data as Data?, let first = data.first else { return true }
+        // Alpha and padding repeat one value in any picture, so look at every byte but stop at the first that differs enough.
+        var other: UInt8? = nil
+        for byte in data where byte != first {
+            if let seen = other, seen != byte { return false }
+            other = byte
+        }
+        return true
+    }
+
+    /// The same area through a short stream. A one-off screenshot of WeChat's main window can come back one flat colour,
+    /// at any size and in any pixel format, and nothing reports it; a display stream narrowed to these windows does show it.
+    /// BGRA because the default 4:2:0 frame cannot be made at an odd output size. The first frames show the whole display, so only a
+    /// frame newer than the narrowing counts. `area` is in the display's coordinates.
+    static func streamed(display: SCDisplay, windows: [SCWindow], area: CGRect, scale: CGFloat) async -> CGImage? {
+        final class Frames: NSObject, SCStreamOutput {
+            let context = CIContext()
+            let lock = NSLock()
+            var latest: (CGImage, CMTime)?
+            func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+                guard type == .screen, buffer.isValid,
+                      let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+                      let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
+                      let pixel = CMSampleBufferGetImageBuffer(buffer) else { return }
+                let picture = CIImage(cvPixelBuffer: pixel)
+                guard let image = context.createCGImage(picture, from: picture.extent) else { return }
+                lock.lock()
+                latest = (image, CMSampleBufferGetPresentationTimeStamp(buffer))
+                lock.unlock()
+            }
+            func take() -> (CGImage, CMTime)? {
+                lock.lock()
+                defer { lock.unlock() }
+                let value = latest
+                latest = nil
+                return value
+            }
+        }
+        let config = SCStreamConfiguration()
+        config.sourceRect = area
+        config.width = Int(area.width * scale)
+        config.height = Int(area.height * scale)
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        let frames = Frames()
+        let stream = SCStream(filter: SCContentFilter(display: display, excludingApplications: [], exceptingWindows: []), configuration: config, delegate: nil)
+        do {
+            try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: DispatchQueue(label: "tako.streamed"))
+            try await stream.startCapture()
+            try await Task.sleep(nanoseconds: 50_000_000)
+            try await stream.updateContentFilter(SCContentFilter(display: display, including: windows))
+            let narrowed = CMClockGetTime(CMClockGetHostTimeClock())
+            var result: CGImage?
+            for _ in 0..<20 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                if let (image, at) = frames.take(), CMTimeCompare(at, narrowed) >= 0, !flat(image) {
+                    result = image
+                    break
+                }
+            }
+            try? await stream.stopCapture()
+            return result
+        } catch {
+            try? await stream.stopCapture()
+            return nil
+        }
+    }
+
+    /// A screenshot of this area of an on-screen window, by the stream when the plain one comes back flat.
+    static func seen(_ window: SCWindow, in content: SCShareableContent, source: CGRect, scale: CGFloat, plain: CGImage?) async -> CGImage? {
+        if let plain, !flat(plain) { return plain }
+        guard window.isOnScreen,
+              let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: window.frame.midX, y: window.frame.midY)) }) else { return plain }
+        let area = source.offsetBy(dx: window.frame.minX - display.frame.minX, dy: window.frame.minY - display.frame.minY)
+        return await streamed(display: display, windows: [window], area: area, scale: scale) ?? plain
     }
 
     /// The window as it looks with its own menus and pop-ups, which are separate windows; other apps don't get in the picture.
@@ -92,7 +176,9 @@ enum Hands {
             config.width = Int(area.width * scale)
             config.height = Int(area.height * scale)
             config.showsCursor = false
-            return await shot(SCContentFilter(display: display, including: windows), config)
+            let plain = await shot(SCContentFilter(display: display, including: windows), config)
+            if let plain, !flat(plain) { return plain }
+            return await streamed(display: display, windows: windows, area: config.sourceRect, scale: scale) ?? plain
         } catch {
             return nil
         }

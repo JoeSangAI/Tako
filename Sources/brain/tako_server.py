@@ -46,7 +46,7 @@ from ladder import place_command
 from lecture import Lectures
 from prompts import point_label
 from routes import serve
-from settings import HAS_WECHAT, HAS_WORKBENCH, INBOX, RUNTIME, WECHAT, WORKING, ZONE, app_version, clock, conversation_key, local_today, output_root, set_output_root
+from settings import HAS_WECHAT, HAS_WORKBENCH, INBOX, RUNTIME, WECHAT, WECHAT_LOST, WORKING, ZONE, app_version, clock, conversation_key, local_today, output_root, set_output_root
 
 SAME_THING_SECONDS = 600
 
@@ -234,6 +234,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
                 "kind": self.chat.get("kind", "wechat") if self.chat else "", "app": (self.window or {}).get("app", ""),
                 "greeting": (self.chat or {}).get("greeting", ""),
                 "bundle": (self.window or {}).get("bundle", ""),
+                "wechat_lost": WECHAT_LOST and window.get("bundle") == WECHAT,
                 "held_here": here,
                 "partial": partial, "steps": job.steps if job else [], "busy": busy,
                 "act": job.act if job else "",

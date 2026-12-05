@@ -2546,6 +2546,59 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("整理好了", said(self.tako.events))
         self.assertIn("她说什么" + steps({"say": "她在问时间"}), [e["text"] for e in self.tako.events if e["role"] == "owner"])
 
+    async def test_two_chats_in_one_wechat_window_each_keep_their_own_words(self):
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        said = lambda: [e["text"] for e in self.tako.snapshot()["events"]]
+        await self.tako._ask("帮我想想怎么回" + steps({"say": "就说周五见"}), [])
+        self.tako.looking("com.tencent.xinWeChat")
+        await self.tako.follow_header(["阿花"])
+        self.assertEqual((self.tako.snapshot()["chat"], said()), ("阿花", []), "the same window, another chat: nothing of 小林's shows")
+        self.open = ["阿花"]
+        await self.tako._ask("她要的表在哪" + steps({"say": "在共享盘里"}), [])
+        self.assertEqual(len(said()), 2)
+        self.assertIn("在共享盘里", said())
+        self.tako.looking("com.tencent.xinWeChat")
+        await self.tako.follow_header(["小林"])
+        self.open = ["小林"]
+        self.assertEqual(self.tako.snapshot()["chat"], "小林")
+        self.assertIn("就说周五见", said(), "back in 小林, its own words are there again")
+        self.assertNotIn("在共享盘里", said())
+
+    async def test_chats_picked_by_hand_when_the_header_cannot_be_read_each_keep_their_own_words(self):
+        """WeChat's window gives no picture to read: the owner says which chat it is in the panel, and each chat picked has its own conversation."""
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        said = lambda: [e["text"] for e in self.tako.snapshot()["events"]]
+        self.open = []  # nothing can be read off the window
+        self.tako.looking("com.tencent.xinWeChat")
+        await self.tako.follow_header([])
+        seen = self.tako.snapshot()
+        self.assertTrue(seen["unknown"] and seen["bundle"] == "com.tencent.xinWeChat", "what the panel offers the picker on")
+        await self.tako.attach({"username": "xiaolin", "name": "小林"})
+        await self.tako._ask("帮我想想怎么回" + steps({"say": "就说周五见"}), [])
+        self.tako.looking("com.tencent.xinWeChat")  # a click in WeChat it cannot read: never the chat before
+        await self.tako.follow_header([])
+        self.assertTrue(self.tako.snapshot()["unknown"])
+        self.assertNotIn("就说周五见", said())
+        await self.tako.attach({"username": "ahua", "name": "阿花"})
+        self.assertEqual((self.tako.snapshot()["chat"], said()), ("阿花", []))
+        await self.tako._ask("她要的表在哪" + steps({"say": "在共享盘里"}), [])
+        await self.tako.attach({"username": "xiaolin", "name": "小林"})
+        self.assertIn("就说周五见", said(), "picked again, 小林's own words are there")
+        self.assertNotIn("在共享盘里", said())
+
+    async def test_a_wechat_folder_that_can_no_longer_be_read_is_said_not_passed_off_as_one_chat(self):
+        """The folder in the settings moved: WeChat is one window like any other, and the panel says why."""
+        wechat = {"app": "微信", "bundle": "com.tencent.xinWeChat", "title": "微信", "id": "9"}
+        with patch("chats.HAS_WECHAT", False), patch("tako_server.WECHAT_LOST", True):
+            await self.tako.stick(wechat)
+            self.assertEqual(self.tako.chat["kind"], "window")
+            self.assertTrue(self.tako.snapshot()["wechat_lost"])
+            await self.tako.stick({"app": "稿子", "bundle": "com.apple.iWork.Keynote", "title": "稿子", "id": "3"})
+            self.assertFalse(self.tako.snapshot()["wechat_lost"], "only on WeChat")
+        with patch("chats.HAS_WECHAT", False):
+            await self.tako.stick(wechat)
+            self.assertFalse(self.tako.snapshot()["wechat_lost"], "no folder set is not a folder lost")
+
     async def test_a_read_before_the_brain_heard_where_it_is_stuck_is_not_lost(self):
         await self.switching({"xiaolin": "小林", "ahua": "阿花"})
         self.tako.window = {"app": "稿子", "bundle": "com.apple.iWork.Keynote", "title": "稿子", "id": "3"}

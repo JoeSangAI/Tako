@@ -70,6 +70,9 @@ WORKBENCH = os.environ.get("TAKO_WORKBENCH") or WORKBENCH_SETTING.get("url")  # 
 WORKBENCH_CARDS = configured_path(WORKBENCH_SETTING.get("cards"))
 HAS_WORKBENCH = bool(WORKBENCH and WORKBENCH_CARDS and WORKBENCH_CARDS.is_file())
 HAS_WECHAT = reader.enable(CONFIG.get("wechat_export"))
+# A folder that is set but can no longer be read (moved, or its keys gone): WeChat is one window again, and the panel says why,
+# so chats that used to have their own conversation don't just seem to have run together.
+WECHAT_LOST = bool(CONFIG.get("wechat_export")) and not HAS_WECHAT
 WECHAT = "com.tencent.xinWeChat"
 DINGTALK = "com.alibaba.DingTalkMac"  # read through Accessibility only: no setup, nothing of its own on disk
 POLL_SECONDS = 3         # While a draft waits to be sent. Only looks at file stats; the heavy read waits until this chat really changed.
