@@ -18,7 +18,7 @@ import wechat_reader as reader
 from guards import COUNT_SUFFIX, digits, group_by_members, learned_notes, normalized, one_letter_off, same_chat
 from prompts import LEARN_PROMPT
 from settings import (CONTEXT_MESSAGES, DINGTALK, FULL_READ_SECONDS, HAS_WECHAT, MAX_MESSAGE_CHARS, OWNER, POLL_SECONDS, SENT_SETTLE_SECONDS, VOICE, WECHAT,
-                      clock, note_metric, voice_notes)
+                      clock, local_today, note_metric, voice_notes)
 
 
 GOING_SECONDS = 15   # a tap on a line and the goo landing on that window
@@ -149,6 +149,12 @@ class Chats:
         Something the hub handed over opens its own page there; ``act`` is its one action instead: a page to open, or a
         command the app shows in Terminal and runs only after the owner presses Return. It ends when the hub says so."""
         item = self.entrusted.get(identity)
+        if item and item.get("state") == "held" and item.get("kind") == "draft":
+            if act:
+                return await self.fill_draft(item)
+            # Its words open the hub's page for it, to see why. Nothing is answered by that: back in that chat it comes up again.
+            self.entrusted.put_back(identity, "looked")
+            return {"ok": True, "url": item.get("link") or ""}
         if not item or not self.entrusted.respond(identity, "looked"):
             return {"ok": False}
         if item.get("kind") == "ask":
@@ -179,6 +185,70 @@ class Chats:
         elif key != "desktop" and HAS_WECHAT:
             window, chat = WECHAT, item.get("n", "")
         return {"ok": True, "key": key, "window": window, "chat": chat}
+
+    async def fill_draft(self, item):
+        """填入 on a message the hub wrote for someone: into that person's chat and no other, only while it is the chat open, through
+        the same fill as any draft, so whether it was sent and how it was changed are learned the same way. No model, and nothing is
+        sent. Filled, the thing is the owner's: held, and not said again today. Not filled, it says why in a few words and may come up again."""
+        identity, draft, place = item["id"], item["draft"], item.get("place") or {}
+        names = list(dict.fromkeys(n for n in (draft["to"], *str(place.get("names") or "").split("\n")) if n))
+        self.entrusted.withdraw(identity)  # from the press on it is in the owner's hands: the bubble does not wait for the words to land
+        showing = None
+        window = await self.native("resolve", window=WECHAT)
+        if window.get("ok"):
+            seen = await self.native("titles", timeout=10, window=str(window.get("id") or ""))
+            titles = [str(t) for t in [*(seen.get("lines") or []), *(seen.get("others") or [])]][:12]
+            chat = await asyncio.to_thread(self.open_chat, titles) if titles else None
+            if chat and any(normalized(name) == normalized(chat["name"]) or same_chat(name, chat["name"]) for name in names):
+                showing = chat
+        if not showing:
+            self.entrusted.put_back(identity)
+            return {"ok": True, "filled": False, "say": f"微信现在开着的不是{draft['to']}的聊天，没有填。"}
+        if await self._moved_since(names, draft["at"]):
+            self.entrusted.put_back(identity)
+            return {"ok": True, "filled": False, "say": "这段聊天刚有新消息，这句可能过时了，没有填。"}
+        result = await self.fill(draft["body"], chat=showing["name"])
+        if not result.get("ok"):
+            self.entrusted.put_back(identity)
+            return {"ok": True, "filled": False, "say": "没填进去，下次打开这段聊天再给你。"}
+        # Watched like a draft written in conversation, wherever Tako was when it went in: sent as it was, changed, or not at all.
+        if not showing.get("unreadable") and self.drafts.get(showing["username"], {}).get("text") != draft["body"]:
+            self._remember_draft(draft["body"], {"username": showing["username"], "name": showing["name"]}, filled=True)
+        self.entrusted.respond(identity, "filled")
+        self.hub_soon()
+        return {"ok": True, "filled": True}
+
+    async def _moved_since(self, names, at):
+        """Whether that person's WeChat chat has a message newer than `at`: one time out of WeChat's own chat list, no words and not
+        whose. Only with the reader and while Tako is reading at all; False whenever it can't tell."""
+        if at is None or not (HAS_WECHAT and reader.WXEXPORT and self.watching):
+            return False
+
+        def newest():
+            _, chats = self._candidates(names)
+            if not chats:
+                return 0
+            username, session = self._pick(chats)["username"], self._db_signature(reader.SESSION)
+            known = self.draft_marks.get(username)
+            if not known or known[0] != session:  # read again only when the chat list itself changed
+                mark = reader.session_mark(username)
+                known = self.draft_marks[username] = (session, (mark or [0])[0] or 0)
+            return known[1] / 1000 if known[1] > 1e11 else known[1]
+        with contextlib.suppress(Exception):
+            return await asyncio.to_thread(newest) > at
+        return False
+
+    async def stale_drafts(self, matched):
+        """Of the things whose place is here, the drafts written before that chat last moved: likely out of date, so not brought up."""
+        today, out, stale = local_today(), (self.entrusted.offering or {}).get("id"), []
+        for identity in matched:
+            item = self.entrusted.get(identity) or {}
+            # Only one that could come up now or is out now: one said today already is not looked at again.
+            if item.get("kind") == "draft" and item.get("state") == "held" and (item.get("said_day") != today or identity == out):
+                place = item.get("place") or {}
+                if await self._moved_since([item["draft"]["to"], *str(place.get("names") or "").split("\n")], item["draft"]["at"]):
+                    stale.append(identity)
+        return stale
 
     async def open_recorded_conversation(self, key):
         """Open a recorded conversation in the panel even after the owner went elsewhere."""

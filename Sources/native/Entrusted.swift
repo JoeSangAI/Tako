@@ -33,6 +33,7 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
     private var placeOffer = false
     private var shownOffer: String?, touchedOffer: String?
     private var respondingToTap: Set<String> = []
+    private var fillingID: String?  // the draft being put into a chat's input right now
     let prefix = "tako.entrusted."
 
     init(_ host: Controller) { self.host = host; super.init() }
@@ -348,7 +349,8 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
         }
         // A small group about something it has: no bubble, only a little hop by the count.
         if state["nudge"] as? Bool == true, offerID == nil { goo.kick(40); goo.pop = 0.5; host.wakeLoop() }
-        if let offer = state["offer"] as? [String: Any], let id = offer["id"] as? String {
+        // A look that was already on its way when 填入 was pressed must not hold the same thing out again.
+        if let offer = state["offer"] as? [String: Any], let id = offer["id"] as? String, id != fillingID {
             placeOffer = offer["reason"] as? String == "place"
             goo.handChoice = offer["choice"] as? String ?? ""
             goo.handAction = offer["action"] as? String ?? ""
@@ -393,6 +395,19 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
         if host.goo.handChoice == "ask", ["done", "later", "look"].contains(action) {
             guard respondingToTap.insert(id).inserted else { return }
             host.lookAtEntrusted(id, act: action == "done") { [weak self] in self?.respondingToTap.remove(id) }
+            return
+        }
+        // A message already written for the person whose chat this is: 填入 puts it into that chat's input, and the bubble goes
+        // with the press, not when the words land. 稍后 and its words (the hub's page for it, to see why) are answered as ever.
+        if host.goo.handChoice == "draft", action == "done" {
+            guard host.url != nil, respondingToTap.insert(id).inserted else { return }
+            fillingID = id
+            offerID = nil
+            host.goo.takeHandBack("later")
+            host.lookAtEntrusted(id, act: true) { [weak self] in
+                self?.respondingToTap.remove(id)
+                self?.fillingID = nil
+            }
             return
         }
         if action == "expand" {

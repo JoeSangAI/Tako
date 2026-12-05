@@ -24,7 +24,10 @@ from settings import ZONE
 
 TIMEOUT = 20   # a write to the hub can take several seconds under load; a repeat is the same record
 LATE = 1800          # a clock time missed by more than this (Tako was not running) is no longer rung as "now"
-RESPONSES = {"done": "done", "cancel": "dropped", "later": "later", "today": "later", "ignored": "ignored"}
+# `filled`: the draft the hub wrote went into the chat's input. The to-do is not done by that (the hub says when it is): not again today.
+RESPONSES = {"done": "done", "cancel": "dropped", "later": "later", "today": "later", "filled": "later", "ignored": "ignored"}
+DRAFT_CHARS = 600    # a message written for the owner to send is short; a longer one is not carried as a draft
+DRAFT_PEEK = 22      # how much of it the bubble shows under the reason: one line of the card
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -153,13 +156,35 @@ class Hub:
         return outlet if isinstance(outlet, dict) and isinstance(outlet.get("items"), list) else None
 
 
-def _ask(entry, base):
-    """What the hub hands over because only the owner can do it: why, the one thing to do, and where the detail is."""
+def _link(entry, base):
+    """The hub's page for a thing: a web address, its own when it is given relative to itself; anything else is no link."""
     link = str(entry.get("link") or "")
     if base and link.startswith("/"):
         link = base + link
+    return link if link.startswith(("https://", "http://")) else ""
+
+
+def _draft(entry, names):
+    """A message the hub wrote for the owner to send to the person this to-do waits for: who, the words, and when it was
+    written. Only for someone the to-do's own occasion names; anything else is not a draft, and the to-do is carried without one."""
+    draft = entry.get("draft")
+    if not isinstance(draft, dict) or not isinstance(draft.get("body"), str):
+        return None
+    to, body = str(draft.get("to") or "").strip(), draft["body"].strip()
+    if not body or len(body) > DRAFT_CHARS or to not in names:
+        return None
+    try:
+        at = datetime.datetime.fromisoformat(str(draft.get("at")).replace("Z", "+00:00"))
+        at = (at if at.tzinfo else at.replace(tzinfo=ZONE)).timestamp()
+    except ValueError:
+        at = None
+    return {"to": to, "body": body, "at": at}
+
+
+def _ask(entry, base):
+    """What the hub hands over because only the owner can do it: why, the one thing to do, and where the detail is."""
     # `act`, not `action`: an item's `action` is the last thing done with it.
-    item = {"kind": "ask", "link": link if link.startswith(("https://", "http://")) else ""}
+    item = {"kind": "ask", "link": _link(entry, base)}
     action = entry.get("action")
     if isinstance(action, dict) and str(action.get("label") or "").strip():
         if str(action.get("url") or "").startswith(("https://", "http://")):
@@ -235,6 +260,9 @@ def held_items(outlet, now, twins=(), base=""):
                         item["waiting"] = occasion["days"]
             elif kind == "state" and occasion.get("state") == "stalled" and isinstance(occasion.get("days"), int):
                 item["stalled"] = occasion["days"]
+        # Written for that person already: offered in their chat and nowhere else, with the words ready to go into its input.
+        if "place" in item and item["due"] is None and (draft := _draft(entry, item["place"]["names"].split("\n"))):
+            item.update(kind="draft", draft=draft, link=_link(entry, base), place={**item["place"], "chat": draft["to"]})
         if item["due"] is None and "place" not in item and not item["kind"]:
             if "stalled" not in item:
                 continue  # a day not reached yet, and nobody to see about it: not for today
@@ -255,6 +283,10 @@ def line(item, reason, siblings=1):
     # The card holds two short lines: the reason first, in a few words, then the thing itself.
     if reason == "due":
         return f"到点了：{text}"
+    if item.get("kind") == "draft" and reason == "place" and chat:   # why now, then how the message written for them begins
+        body = " ".join(item["draft"]["body"].split())
+        peek = body if len(body) <= DRAFT_PEEK else body[:DRAFT_PEEK - 1].rstrip(" ，。、；：？！,.;:?!") + "…"
+        return f"等{chat} {item['waiting']} 天了\n{peek}" if item.get("waiting") else f"给{chat}拟了一句\n{peek}"
     if reason in ("place", "meeting") and chat:
         if siblings > 1:
             return f"打开了{chat}的聊天，有 {siblings} 件：{text}"

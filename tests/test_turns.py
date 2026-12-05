@@ -2380,6 +2380,148 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         await self.tako._confirm({"username": "xiaolin", "name": "小林"})
         return prompts
 
+    # ---- a message the hub wrote for someone: 填入 puts it into that person's chat, through the same fill as any draft ----
+
+    async def drafted(self, at=None):
+        """WeChat showing whatever `self.open` names, and the hub's draft for 小林 held out in that chat. The app's side is played here: what it was asked is kept."""
+        import hub as hubs
+        from entrusted import Entrusted
+        from ladder import Ladder
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        isolated = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.home)))
+        self.enterContext(patch("records.folder", return_value=isolated))   # these scenes share one home: only this one's things are held
+        self.tako.entrusted = Entrusted(Ladder(isolated / "ladder.json"))
+        self.tako.entrusted.hub = hubs.Hub("http://127.0.0.1:9/api/ontology", isolated)   # never spoken to here: what would go is read from its outbox
+        self.tako.drafts.clear()
+        self.asked = []
+        plain = self.tako.native
+
+        async def native(command, timeout=30, **args):
+            self.asked.append((command, args))
+            if command == "resolve":
+                return {"ok": True, "id": 9, "app": "微信", "bundle": self.server.WECHAT, "stuck": True}
+            if command == "fill":
+                return {"ok": True, "message": "已填入，没有发送，等 用户 自己发。"}
+            return await plain(command, timeout, **args)
+        self.tako.native = native
+        self.now = time.time()
+        written = datetime.datetime.fromtimestamp(self.now - 3600 if at is None else at, __import__("settings").ZONE).isoformat(timespec="seconds")
+        entry = {"id": "w1", "title": "等小林发样稿", "origin": "ledger", "open": True, "speak": True, "link": "/?action=w1",
+                 "occasions": [{"type": "person", "why": "waiting", "days": 4, "people": [{"id": "p1", "name": "小林", "aliases": []}]}],
+                 "draft": {"to": "小林", "body": "小林，样稿这两天方便发我看一眼吗？", "at": written}}
+        self.tako.entrusted.from_hub({"items": [entry]}, self.now)
+        offer = self.tako.entrusted.tick({"matched": ["h:w1"], "fullscreen": False}, self.now)["offer"]
+        self.assertEqual((offer["choice"], offer["action"], offer["text"]), ("draft", "填入", "等小林 4 天了\n小林，样稿这两天方便发我看一眼吗？"))
+        return self.tako.entrusted
+
+    def fills(self):
+        return [args for command, args in self.asked if command == "fill"]
+
+    async def test_a_draft_from_the_hub_goes_into_that_chat_and_is_watched_like_any_draft(self):
+        hand = await self.drafted()
+        done = await self.tako.look_entrusted("h:w1", act=True)
+        self.assertEqual(done, {"ok": True, "filled": True})
+        self.assertEqual([(f["text"], f["files"]) for f in self.fills()], [("小林，样稿这两天方便发我看一眼吗？", [])])
+        self.assertNotIn("openChat", [command for command, _ in self.asked], "already in that chat: nothing is searched or clicked for it")
+        draft = self.tako.drafts["xiaolin"]   # the same record a draft written in conversation gets: sent as is, changed, or not at all
+        self.assertEqual((draft["text"], draft["filled"], draft["sent"]), ("小林，样稿这两天方便发我看一眼吗？", True, []))
+        item = hand.get("h:w1")
+        self.assertEqual((item["state"], item["action"]), ("held", "filled"))   # not done: sending a line does not finish the to-do
+        self.assertIsNone(hand.offering)
+        self.assertIsNone(hand.tick({"matched": ["h:w1"], "fullscreen": False}, self.now + 5)["offer"])   # withdrawn, and not again today
+        self.assertEqual([(b["id"], b["response"]) for b in hand.hub.outbox if b["op"] == "respond"], [("w1", "later")])
+        self.assertEqual(self.tako.events, [], "nothing is said in the panel, and no model was asked")
+
+    async def test_a_draft_put_in_while_tako_is_on_the_desktop_is_watched_too(self):
+        hand = await self.drafted()
+        await self.tako.desktop()   # not stuck to WeChat: the bubble came up beside it, and the press is the same press
+        self.assertEqual(await self.tako.look_entrusted("h:w1", act=True), {"ok": True, "filled": True})
+        self.assertEqual(len(self.fills()), 1)
+        self.assertEqual((self.tako.drafts["xiaolin"]["text"], self.tako.drafts["xiaolin"]["filled"]), ("小林，样稿这两天方便发我看一眼吗？", True))
+        self.assertEqual(hand.get("h:w1")["action"], "filled")
+
+    async def test_a_draft_sent_after_it_was_put_in_asks_nothing_more(self):
+        hand = await self.drafted()
+        chats = __import__("chats")
+        self.addCleanup(setattr, chats, "SENT_SETTLE_SECONDS", chats.SENT_SETTLE_SECONDS)
+        chats.SENT_SETTLE_SECONDS = 0
+        learned = []
+        self.tako._learn = lambda draft, sent: learned.append((draft, sent)) or asyncio.sleep(0)
+        await self.tako.look_entrusted("h:w1", act=True)
+        self.tako._saw_sent(self.tako.drafts["xiaolin"], [self.row(7, "小林，样稿今天方便发我看一眼吗？", is_me=True, at=int(time.time()))])
+        self.tako._settle_drafts()
+        await asyncio.sleep(0)
+        self.assertNotIn("xiaolin", self.tako.drafts)
+        self.assertEqual(learned, [("小林，样稿这两天方便发我看一眼吗？", "小林，样稿今天方便发我看一眼吗？")], "what they changed is learned from, as with any draft")
+        self.assertEqual(hand.get("h:w1")["state"], "held")
+        self.assertIsNone(hand.offering)
+        self.assertEqual(self.tako.events, [])
+
+    async def test_a_draft_is_not_put_into_another_chat(self):
+        hand = await self.drafted()
+        self.open = ["阿花"]   # they moved on before the press landed
+        answer = await self.tako.look_entrusted("h:w1", act=True)
+        self.assertEqual(answer, {"ok": True, "filled": False, "say": "微信现在开着的不是小林的聊天，没有填。"})
+        self.assertEqual(self.fills(), [])
+        self.assertNotIn("openChat", [command for command, _ in self.asked], "nor is that chat opened for them")
+        self.assertEqual(self.tako.drafts, {})
+        self.assertEqual([b for b in hand.hub.outbox if b["op"] == "respond"], [], "nothing was answered")
+        self.assertIsNone(hand.offering)
+        self.assertIsNone(hand.tick({"matched": [], "fullscreen": False}, self.now + 5)["offer"])
+        self.open = ["小林"]
+        self.assertEqual(hand.tick({"matched": ["h:w1"], "fullscreen": False}, self.now + 60)["offer"]["id"], "h:w1", "back in that chat it comes up again")
+        self.open = None       # the header can't be read at all: not guessed
+        self.assertFalse((await self.tako.look_entrusted("h:w1", act=True))["filled"])
+        self.assertEqual(self.fills(), [])
+
+    async def test_a_draft_that_could_not_go_in_says_so_and_comes_back(self):
+        hand = await self.drafted()
+        inner = self.tako.native
+
+        async def native(command, timeout=30, **args):
+            if command == "fill":
+                self.asked.append((command, args))
+                return {"ok": False, "error": "没有辅助功能权限，填不进去"}
+            return await inner(command, timeout, **args)
+        self.tako.native = native
+        answer = await self.tako.look_entrusted("h:w1", act=True)
+        self.assertEqual((answer["ok"], answer["filled"], answer["say"]), (True, False, "没填进去，下次打开这段聊天再给你。"))
+        self.assertEqual(self.tako.drafts, {})
+        self.assertEqual([b for b in hand.hub.outbox if b["op"] == "respond"], [])
+        self.assertNotEqual(hand.get("h:w1").get("said_day"), time.strftime("%Y-%m-%d"))
+
+    async def test_the_words_of_a_draft_open_the_hubs_page_and_keep_it(self):
+        hand = await self.drafted()
+        looked = await self.tako.look_entrusted("h:w1")
+        self.assertEqual(looked, {"ok": True, "url": "http://127.0.0.1:9/?action=w1"})
+        self.assertEqual(self.fills(), [])
+        self.assertEqual([b for b in hand.hub.outbox if b["op"] == "respond"], [])
+        hand.tick({"matched": [], "fullscreen": False}, self.now + 5)
+        self.assertEqual(hand.tick({"matched": ["h:w1"], "fullscreen": False}, self.now + 60)["offer"]["id"], "h:w1")
+
+    async def test_a_draft_older_than_the_chats_newest_message_is_not_offered(self):
+        hand = await self.drafted()
+        reader = __import__("wechat_reader")
+        self.addCleanup(setattr, reader, "session_mark", reader.session_mark)
+        newest, reads = [int(self.now - 7200)], []
+        reader.session_mark = lambda username: reads.append(username) or (newest[0], newest[0], 5)
+        stamp = [1]
+        self.tako._db_signature = lambda shard: (stamp[0],)
+        self.assertEqual(await self.tako.stale_drafts(["h:w1"]), [], "the chat last moved before the draft was written")
+        self.assertEqual(await self.tako.stale_drafts(["h:w1"]), [])
+        self.assertEqual(reads, ["xiaolin"], "the chat list is read again only when it changed, and only one time out of it")
+        newest[0], stamp[0] = int(self.now - 60), 2   # a message there after the draft was written
+        self.assertEqual(await self.tako.stale_drafts(["h:w1"]), ["h:w1"])
+        self.assertIsNone(hand.tick({"matched": ["h:w1"], "stale": ["h:w1"], "fullscreen": False}, self.now + 5)["offer"], "taken back: the hub judges it again")
+        hand.withdraw("h:w1")
+        answer = await self.tako.look_entrusted("h:w1", act=True)   # a press that was already on its way
+        self.assertEqual((answer["filled"], self.fills()), (False, []))
+        self.tako.watching = False                    # peeled off, it reads nothing: it cannot tell, so it says nothing of it
+        self.assertEqual(await self.tako.stale_drafts(["h:w1"]), [])
+        self.tako.watching = True
+        self.tako.entrusted.get("h:w1")["draft"]["at"] = None
+        self.assertEqual(await self.tako.stale_drafts(["h:w1"]), [])
+
     async def test_quick_clicks_on_several_chats_the_last_one_wins(self):
         await self.switching({"xiaolin": "小林", "ahua": "阿花", "laozhou": "老周", "dawei": "大伟"})
         run = "app-run"

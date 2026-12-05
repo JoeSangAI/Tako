@@ -69,6 +69,12 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
                 self.entrusted.withdrawNotification(id)
                 if self.entrusted.offerID == id { self.entrusted.offerID = nil; self.goo.takeHandBack("seen") }
                 _ = self.attention.takeReturned("entrusted")
+                // A draft for the chat's input: in, there is nothing to open or say. Not in, the bubble says why in a few words and goes.
+                if result["filled"] != nil {
+                    if let line = result["say"] as? String, !line.isEmpty { self.goo.sayThenTuck(line) }
+                    self.entrusted.poll()
+                    return
+                }
                 // Something the hub handed over: its page there, or a command shown in Terminal that runs only on Return.
                 if let link = result["url"] as? String {
                     if let target = URL(string: link), ["http", "https"].contains(target.scheme ?? "") { NSWorkspace.shared.open(target) }

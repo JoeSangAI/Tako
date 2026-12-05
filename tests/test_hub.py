@@ -246,6 +246,125 @@ class HubScenes(unittest.TestCase):
         self.sync(self.now + 30)
         self.assertIsNone(self.hand.get("h:k1"))
 
+    # ---- a message the hub already wrote for someone: offered in their chat, put into its input on a press ----
+
+    def drafted(self, identity="w1", body="林青，上周说的样稿这两天方便发我看一眼吗？不急，周五前就行。", days=4, **draft):
+        person = {"type": "person", "why": "waiting", "days": days, "people": [{"id": "p1", "name": "林青", "aliases": ["青姐"]}]}
+        written = datetime.datetime.fromtimestamp(self.now - 3600, self.settings.ZONE).isoformat(timespec="seconds")
+        self.listed(identity, "等林青发样稿", person, link=f"/?action={identity}", draft={"to": "林青", "body": body, "at": written, **draft})
+        self.sync()
+        return self.hand.get("h:" + identity)
+
+    def test_a_draft_from_the_hub_is_offered_in_that_persons_chat_with_how_it_begins(self):
+        item = self.drafted()
+        self.assertEqual((item["kind"], item["place"]["chat"], item["place"]["names"]), ("draft", "林青", "林青\n青姐"))
+        self.assertEqual(item["link"], self.fake.url.split("/api/")[0] + "/?action=w1")
+        self.assertEqual(item["draft"]["body"], "林青，上周说的样稿这两天方便发我看一眼吗？不急，周五前就行。")
+        self.assertAlmostEqual(item["draft"]["at"], self.now - 3600, delta=2)
+        self.assertTrue(next(i for i in self.hand.native_state()["items"] if i["id"] == "h:w1")["quiet"])  # a bubble, never a row
+        # Only in that chat: not on coming back to the desktop, not before a meeting with them.
+        self.assertIsNone(self.tick(now=self.now + 10, returned=True)["offer"])
+        self.hand.calendar = [{"id": "m1", "title": "和林青过样稿", "start": self.now + 500, "attendees": ["林青"]}]
+        self.assertIsNone(self.tick(now=self.now + 20)["offer"])
+        self.hand.calendar = []
+        offer = self.tick(now=self.now + 30, matched=["h:w1"])["offer"]
+        self.assertEqual((offer["id"], offer["reason"], offer["choice"], offer["action"]), ("h:w1", "place", "draft", "填入"))
+        self.assertEqual(offer["text"], "等林青 4 天了\n林青，上周说的样稿这两天方便发我看一眼吗…")   # why now, then the message itself
+        self.assertNotIn("等林青发样稿", offer["text"])                                  # not the to-do's title
+        self.assertTrue(self.hand.respond("h:w1", "later"))
+        self.assertEqual(self.hand.later_line("h:w1"), "好，今天不再提。")
+        self.sync()
+        self.assertEqual(self.fake.responses(), [("w1", "later")])
+
+    def test_a_draft_without_days_waited_says_it_wrote_a_line(self):
+        from hub import held_items, line
+        entry = {"id": "w2", "title": "问林青排期", "origin": "ledger", "open": True, "speak": True,
+                 "occasions": [{"type": "person", "why": "concerns", "people": [{"id": "p1", "name": "林青", "aliases": []}]}],
+                 "draft": {"to": "林青", "body": "周三能定吗？", "at": "2026-01-05T09:00:00+08:00"}}
+        item = held_items({"items": [entry]}, self.now)["h:w2"]
+        self.assertEqual(line(item, "place"), "给林青拟了一句\n周三能定吗？")
+        self.assertEqual(item["link"], "")   # no page given: its words open nothing
+
+    def test_a_draft_put_in_is_kept_and_not_said_again_today(self):
+        self.drafted()
+        self.assertEqual(self.tick(now=self.now + 30, matched=["h:w1"])["offer"]["choice"], "draft")
+        self.hand.withdraw("h:w1")                               # the press: out of the hand before the words land
+        self.assertIsNone(self.tick(now=self.now + 31, matched=["h:w1"])["offer"])
+        self.assertTrue(self.hand.respond("h:w1", "filled"))
+        self.assertEqual(self.hand.get("h:w1")["state"], "held")  # sending a line does not finish the to-do: the hub says when
+        self.sync(self.now + 40)
+        self.assertEqual(self.fake.responses(), [("w1", "later")])
+        self.assertEqual(self.fake.posts[-1]["occasion"], {"type": "person", "reason": "place"})
+        self.hand.visited.clear()
+        self.assertIsNone(self.tick(now=self.now + 7200, matched=["h:w1"])["offer"])
+        tomorrow = self.now + 86400
+        self.fake.listed[0]["last_response"] = {"at": datetime.datetime.fromtimestamp(self.now + 40, self.settings.ZONE).isoformat()}
+        self.sync(tomorrow)
+        self.hand.visited.clear()
+        self.assertEqual(self.tick(now=tomorrow, matched=["h:w1"])["offer"]["id"], "h:w1")   # still open there: another day
+        item = self.keep_plain()
+        self.assertFalse(self.hand.respond(item["id"], "filled"))   # only a draft can be put in
+
+    def keep_plain(self):
+        return self.hand.change({"action": "keep", "quote": "见到林青提醒我样稿的事", "text": "样稿的事"}, self.job)
+
+    def test_a_draft_that_did_not_go_in_or_was_only_looked_into_comes_up_again_in_that_chat(self):
+        self.drafted()
+        self.assertIsNotNone(self.tick(now=self.now + 30, matched=["h:w1"])["offer"])
+        self.assertTrue(self.hand.put_back("h:w1"))
+        self.assertIsNone(self.tick(now=self.now + 31, matched=["h:w1"])["offer"])   # not twice in the same visit
+        self.assertIsNone(self.tick(now=self.now + 32)["offer"])                    # they left that chat
+        self.assertEqual(self.tick(now=self.now + 60, matched=["h:w1"])["offer"]["id"], "h:w1")   # back there: once more, today
+        self.sync(self.now + 61)
+        self.assertEqual(self.fake.responses(), [])   # nothing was answered for the owner
+
+    def test_a_draft_written_before_the_chat_last_moved_is_not_offered(self):
+        self.drafted()
+        self.assertIsNone(self.tick(now=self.now + 30, matched=["h:w1"], stale=["h:w1"])["offer"])
+        self.assertEqual(self.tick(now=self.now + 31, matched=["h:w1"])["offer"]["id"], "h:w1")
+        self.assertIsNone(self.tick(now=self.now + 32, matched=["h:w1"], stale=["h:w1"])["offer"])   # a message came while it was out: taken back
+        self.sync(self.now + 33)
+        self.assertEqual(self.fake.responses(), [])   # the hub judges it again; nothing is answered here
+
+    def test_a_draft_comes_first_and_alone_and_the_rest_are_said_after(self):
+        person = {"type": "person", "why": "concerns", "people": [{"id": "p1", "name": "林青", "aliases": ["青姐"]}]}
+        self.listed("a1", "核对报价", person)
+        self.drafted()
+        offer = self.tick(now=self.now + 30, matched=["h:a1", "h:w1"])["offer"]
+        self.assertEqual((offer["id"], offer["text"].split("\n")[0]), ("h:w1", "等林青 4 天了"))
+        self.assertTrue(self.hand.respond("h:w1", "filled"))
+        offer = self.tick(now=self.now + 40, matched=["h:a1", "h:w1"])["offer"]
+        self.assertEqual((offer["id"], offer["text"], offer.get("choice")), ("h:a1", "打开了林青的聊天：核对报价", None))
+
+    def test_a_draft_for_someone_else_or_too_long_is_not_a_draft(self):
+        from hub import DRAFT_CHARS
+        self.assertEqual(self.drafted("x1", to="周岚")["kind"], "")                     # not who this to-do waits for
+        self.assertEqual(self.drafted("x2", body="长" * (DRAFT_CHARS + 1))["kind"], "")  # never cut short: carried without it
+        self.assertEqual(self.drafted("x3", body="  ")["kind"], "")
+        self.assertNotIn("draft", self.hand.get("h:x1"))
+        self.assertIsNone(self.drafted("x4", at="not a time")["draft"]["at"])           # no time: still a draft, only never judged out of date
+        at = datetime.datetime.fromtimestamp(self.now + 60, self.settings.ZONE).isoformat(timespec="seconds")
+        self.fake.listed[-1]["occasions"].append({"type": "time", "at": at, "kind": "appointment", "due": False})
+        self.sync()
+        self.assertEqual(self.hand.get("h:x4")["kind"], "")                             # with a clock time it rings, as before
+
+    def test_a_draft_offered_and_put_in_is_counted_without_its_words(self):
+        import settings
+        self.drafted()
+        before = len(settings.METRICS.read_text().splitlines()) if settings.METRICS.exists() else 0
+        self.tick(now=self.now + 30, matched=["h:w1"])
+        self.assertTrue(self.hand.respond("h:w1", "filled"))
+        lines = settings.METRICS.read_text().splitlines()[before:]
+        rows = [json.loads(row) for row in lines]
+        offer, answer = (next(r for r in rows if r["kind"] == kind) for kind in ("offer", "answer"))
+        self.assertEqual((offer["source"], offer["reason"], offer["what"]), ("hub", "place", "draft"))
+        self.assertEqual((answer["action"], answer["what"], answer["source"]), ("filled", "draft", "hub"))
+        self.assertIn("after", answer)
+        words = ("offer", "answer", "hub", "place", "draft", "filled")
+        self.assertTrue(all(not isinstance(v, str) or v in words for r in rows for v in r.values()))
+        for private in ("林青", "样稿", "青姐", "w1"):
+            self.assertNotIn(private, "\n".join(lines))
+
     def test_an_ask_only_ever_opens_a_web_page_or_shows_a_command(self):
         from hub import held_items
         outlet = {"items": [{"id": "x", "title": "t", "origin": "handoff", "open": True, "speak": True, "reason": "r",

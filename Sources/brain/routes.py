@@ -130,7 +130,8 @@ def serve(companion, token, port, agent_token=None):
                 companion.submit(companion.desktop()).result(timeout=10)
                 return self.reply({"ok": True})
             if url.path == "/entrusted/look":
-                return self.reply(companion.submit(companion.look_entrusted(str(body.get("id") or ""), bool(body.get("act")))).result(timeout=10))
+                # A draft's 填入 waits for the owner's hand to settle before the words go in, like the panel's own button.
+                return self.reply(companion.submit(companion.look_entrusted(str(body.get("id") or ""), bool(body.get("act")))).result(timeout=40 if body.get("act") else 10))
             if url.path == "/entrusted/accept":
                 return self.reply(companion.submit(companion.accept_asked(str(body.get("id") or ""))).result(timeout=40))
             if url.path in ("/ladder/next", "/ladder/seen", "/ladder/sources", "/ladder/memory"):
@@ -149,7 +150,8 @@ def serve(companion, token, port, agent_token=None):
                         return {"ok": ok, **({"say": companion.entrusted.later_line(identity, action)} if ok and action in ("later", "today") else {})}
                     if url.path == "/entrusted/tick":
                         # An answer still showing in the speaking bubble (`replying`) comes first, like a job: the promise waits for it to go.
-                        return companion.entrusted.tick({**body, "near": [*(body.get("near") or []), *companion.near_in_group()], "busy": bool(body.get("replying")) or any(j.status in ("thinking", "working") for j in companion.active)})
+                        return companion.entrusted.tick({**body, "near": [*(body.get("near") or []), *companion.near_in_group()], "stale": await companion.stale_drafts(body.get("matched") or []),
+                                                         "busy": bool(body.get("replying")) or any(j.status in ("thinking", "working") for j in companion.active)})
                     return companion.entrusted.native_state()
                 return self.reply(companion.submit(hand_over()).result(timeout=10))
             points = [p for p in body.get("points") or [] if isinstance(p, dict)][:20]

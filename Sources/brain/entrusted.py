@@ -15,6 +15,7 @@ import uuid
 import hub as hubs
 import records
 import ladder as rungs
+import settings
 from settings import ZONE
 
 RELATIVE = re.compile(r"(?:\d+(?:\.\d+)?|[零一二两三四五六七八九十百半几]+)\s*(?:个)?(?:秒|分钟|分|小时|钟头)\s*(?:以?后|之后)|\bin\s+\d+(?:\.\d+)?\s+(?:seconds?|minutes?|hours?)\b", re.I)
@@ -37,6 +38,8 @@ SYSTEM_PACING = ("deferred", "deferred_at", "ignored_streak", "place_shown_at", 
 HUB_DAILY = 3  # things from the hub brought up unasked in a day; the rest wait in the list
 PLACE_WAIT_SECONDS = 4 * 3600  # Prefer a relevant place first; a morning promise can still surface that afternoon.
 PLACE_REPEAT_SECONDS = 30 * 60
+MEASURED = ("offered", "done", "looked", "later", "today", "filled", "ignored", "cancel")  # what metrics.jsonl counts of a thing brought up
+REASONS = ("due", "place", "transition", "meeting", "elsewhere")
 HOURS = {1: "一", 2: "两", 4: "四", 8: "八", 16: "十六"}
 
 
@@ -136,12 +139,26 @@ class Entrusted:
         self.ladder._save()
         return reply
 
+    def _measure(self, item, action, reason):
+        """How a thing brought up was met, as numbers and fixed words only: never its text, its chat or who it concerns."""
+        if action not in MEASURED:
+            return
+        fields = {"kind": "offer" if action == "offered" else "answer", "source": item.get("from") or "own",
+                  "reason": reason if reason in REASONS else "",
+                  "what": item.get("kind") if item.get("kind") in ("stalled", "ask", "draft") else "timed" if item.get("due") is not None else "plain"}
+        if action != "offered":
+            fields["action"] = action
+            if item.get("action") == "offered":  # answered while it was out, and how long it had been out
+                fields["after"] = max(0, int(time.time() - item.get("at", time.time())))
+        settings.note_metric(**fields)
+
     def append(self, item, action, **changes):
+        self._measure(item, action, changes.get("reason", ""))
         if item.get("from"):  # the owner's own Reminders, or their hub's to-dos: kept where they live, never written down here
             next_item = {**item, **changes, "action": action, "at": time.time()}
             if self.hub and item["from"] == "hub":
                 self.hub.responded(item, action, changes.get("reason", ""), next_item["at"])
-            if action in ("done", "looked", "later", "ignored"):
+            if action in ("done", "looked", "later", "filled", "ignored"):
                 next_item["outcomes"] = [*item.get("outcomes", []), {"action": action, "at": next_item["at"]}][-8:]
             identity = item["id"][2:]
             pacing = self.ladder.state.setdefault("reminder_pacing", {})
@@ -149,7 +166,7 @@ class Entrusted:
                 pacing.pop(identity, None)
                 if item["from"] == "reminders":
                     self.ladder.dismiss(identity)
-            elif action in ("looked", "later", "today", "ignored", "offered"):
+            elif action in ("looked", "later", "today", "filled", "ignored", "offered"):
                 self._save_reminder_pacing(next_item)
             self.outside[item["id"]] = next_item
             return next_item
@@ -415,7 +432,11 @@ class Entrusted:
             self.append(item, "looked", due=None, snoozed=True, held_since=time.time(), reason=reason,
                         deferred_at=time.time(), ignored_streak=0, place_shown_at=None)
             self.completed = False
-        elif action in ("later", "today"):
+        elif action in ("later", "today", "filled"):
+            # `filled`: its draft is in the chat's input now, the owner's to send or not. Like 稍后 it stays held and is not
+            # said again today; sending a line does not finish the to-do, and the hub says when it is done.
+            if action == "filled" and item.get("kind") != "draft":
+                return False
             if item.get("from") == "hub":
                 item = {**item, "said_day": datetime.datetime.fromtimestamp(time.time(), ZONE).date().isoformat()}
             self.append(item, action, due=None, snoozed=True, held_since=time.time(), reason=reason,
@@ -432,9 +453,28 @@ class Entrusted:
             self.offering = None
         return True
 
+    def withdraw(self, identity):
+        """Taken from the hand without an answer: the press that puts a draft in is already under way."""
+        if (self.offering or {}).get("id") == identity:
+            self.offering = None
+
+    def put_back(self, identity, action=""):
+        """A draft that was looked into, or pressed and did not go in: nothing was answered, so it may come up again the next
+        time that chat is opened, today included."""
+        item = self.outside.get(identity)
+        if not item or item.get("state") != "held":
+            return False
+        if action:
+            self._measure(item, action, item.get("reason", ""))
+        self.outside[identity] = {k: v for k, v in item.items() if k not in ("said_day", "place_shown_at")}
+        self._save_reminder_pacing(self.outside[identity])
+        self.withdraw(identity)
+        return True
+
     def tick(self, context, now=None):
         now = time.time() if now is None else now
         matched = set(context.get("matched") or [])
+        stale = set(context.get("stale") or [])  # drafts written before that chat last moved: the hub judges those again
         self.visited.intersection_update(matched)
         muted = bool(context.get("muted"))
         quiet = bool(context.get("fullscreen")) or muted
@@ -468,7 +508,7 @@ class Entrusted:
             else:
                 offer.pop("typing_since", None)
             typing_long = now - offer.get("typing_since", now) >= 10
-            if typing_long or blocked or left or not item or item.get("state") != "held" or (offer.get("soft") and due):
+            if typing_long or blocked or left or not item or item.get("state") != "held" or (offer.get("soft") and due) or offer["id"] in stale:
                 if typing_long and offer.get("soft"):
                     self.visited.add(offer["id"])
                 self.offering = None
@@ -484,10 +524,11 @@ class Entrusted:
                 offer["counted"] = True
         if not self.offering and not blocked and (not due or not context.get("typing")):
             candidates, reason, line = due, "due", None
-            ordinary = [i for i in self.pending() if int(i.get("ignored_streak", 0)) < 3 and fresh(i)] if not due and ordinary_allowed else []
+            ordinary = [i for i in self.pending() if int(i.get("ignored_streak", 0)) < 3 and fresh(i) and i["id"] not in stale] if not due and ordinary_allowed else []
             if self.ladder.state.get("hub_deliveries", {}).get(today, 0) >= HUB_DAILY:
                 ordinary = [i for i in ordinary if i.get("from") != "hub"]
-            if not candidates and ordinary and not context.get("typing") and (meeting := rungs.meeting_line(self.calendar, ordinary, now, self.meetings_said)):
+            # A draft is for that person's chat only: a meeting with them is no place to put it.
+            if not candidates and ordinary and not context.get("typing") and (meeting := rungs.meeting_line(self.calendar, [i for i in ordinary if i.get("kind") != "draft"], now, self.meetings_said)):
                 key, item, line = meeting
                 self.meetings_said.add(key)
                 candidates, reason = [item], "meeting"
@@ -511,7 +552,9 @@ class Entrusted:
                 repeat = int(item.get("deferred", 0))
                 if item.get("from") == "hub" and reason != "meeting":
                     chat = (item.get("place") or {}).get("chat")
-                    together = [i for i in ordinary if i.get("from") == "hub" and (i.get("place") or {}).get("chat") == chat] if reason == "place" and chat else [item]
+                    if reason == "place":  # the one with its words already written comes first, by itself; the rest are said together after
+                        item = next((i for i in candidates if i.get("kind") == "draft"), item)
+                    together = [i for i in ordinary if i.get("from") == "hub" and i.get("kind") != "draft" and (i.get("place") or {}).get("chat") == chat] if reason == "place" and chat and item.get("kind") != "draft" else [item]
                     line = hubs.line(item, reason, len(together))
                     for other in together:  # said together: the others wait in the list, not in a bubble each
                         if other["id"] != item["id"]:
@@ -546,6 +589,9 @@ class Entrusted:
             elif item.get("kind") == "ask":
                 offer["choice"] = "ask"      # its one action (if any) and 打开, instead of 做完了 / 稍后: it ends when the hub says so
                 offer["action"] = (item.get("act") or {}).get("label", "")
+            elif item.get("kind") == "draft":
+                offer["choice"] = "draft"    # 填入 / 稍后, instead of 做完了 / 稍后: its words go into that chat's input, and the hub says when it is done
+                offer["action"] = "填入"
             offer.update(soft=soft, text=label[:14] if soft else item.get("offered_text", item["text"]),
                          key=item.get("k", "desktop"), repeat=item.get("deferred", 0))
         return {"holding": self.hand, "count": len(self.shown()), "offer": offer, **({"nudge": True} if nudge else {})}

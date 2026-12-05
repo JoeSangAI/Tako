@@ -161,6 +161,23 @@ case "ask":
                                                                "choice": "ask", "action": ""]], frame: nil)
     advance(1.2)
     check(goo.handDone.isHidden && goo.handDoneRect.isEmpty && goo.handLater.string as? String == "打开", "an ask without an action still showed one")
+case "draft":
+    // A message written for the person whose chat is open: why now, then how it begins; 填入 and 稍后, no 做完了.
+    goo.place(at: V(720, 475))
+    let reason = "等林青 4 天了", start = "林青，上周说的样稿这两天方便发我看一眼吗…"
+    host.entrusted.apply(["holding": true, "count": 1, "offer": ["id": "d", "text": reason + "\n" + start, "reason": "place",
+                                                               "choice": "draft", "action": "填入"]], frame: nil)
+    advance(1.2)
+    let face = NSFont.systemFont(ofSize: 12, weight: .medium)
+    let tall = ((goo.handLabel.string as? String ?? "") as NSString).boundingRect(
+        with: CGSize(width: goo.handLabel.frame.width, height: 1e4), options: [.usesLineFragmentOrigin], attributes: [.font: face]).height
+    check(goo.handLabel.string as? String == reason + "\n" + start && goo.handLabel.frame.height >= tall, "the two lines did not fit whole")
+    check(goo.handDone.string as? String == "填入" && goo.handLater.string as? String == "稍后" && !goo.handDone.isHidden && goo.handDrop.isHidden,
+          "the draft did not offer 填入 and 稍后")
+    check(goo.handRect.contains(goo.handLabel.frame) && goo.handRect.width <= 300 * goo.handScale + 8, "the draft ran out of its bubble")
+    check(!goo.handDoneRect.intersects(goo.handLaterRect) && goo.handLabel.frame.minY >= goo.handDoneRect.maxY - 4, "the buttons ran into each other or the words")
+    check(goo.handHit(pointer(at: center(goo.handDoneRect))) == "done" && goo.handHit(pointer(at: center(goo.handLaterRect))) == "later"
+          && goo.handHit(pointer(at: center(goo.handLabel.frame))) == "look", "the draft's targets missed")
 case "look":
     goo.place(at: V(720, 475))
     goo.handHome = goo.c

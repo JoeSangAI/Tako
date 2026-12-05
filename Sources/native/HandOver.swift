@@ -153,7 +153,8 @@ extension Goo {
         }
         let measured = handMeasure!.width
         // Something only the owner can do is said in full: why on the first line, the thing below, wrapped, never cut.
-        let asked = handChoice == "ask" && !resting && !listed
+        // A message written for someone reads the same way: why now, then how it begins.
+        let asked = (handChoice == "ask" || handChoice == "draft") && !resting && !listed
         let targetWidth = clamp(measured + 28 * scale, (asked ? 190 : 150) * scale, (asked ? 300 : 205) * scale)
         var width = min((24 * (1 - expanded) + targetWidth / scale * expanded) * scale, screenRect.width - 16)
         let twoLines = measured > targetWidth - 24 * scale
@@ -266,6 +267,10 @@ extension Goo {
                     let opening = CGRect(x: handAction.isEmpty ? rect.midX - 22 * scale : rect.midX + 12 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale)
                     put(handDone, handAction, 11 * scale, handAction.isEmpty ? .zero : CGRect(x: rect.midX - 66 * scale, y: rect.minY + 5 * scale, width: 66 * scale, height: 17 * scale))
                     put(handLater, "打开", 11 * scale, opening)
+                } else if handChoice == "draft" {
+                    // Its words go into the chat's input (never sent), or 稍后; no 做完了: sending a line does not finish the thing.
+                    put(handDone, handAction, 11 * scale, CGRect(x: rect.midX - 50 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale))
+                    put(handLater, "稍后", 11 * scale, CGRect(x: rect.midX + 12 * scale, y: rect.minY + 5 * scale, width: 34 * scale, height: 17 * scale))
                 } else if asking {
                     put(handDone, "今天做", 11 * scale, CGRect(x: rect.midX - 68 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale))
                     put(handLater, "改天", 11 * scale, CGRect(x: rect.midX - 14 * scale, y: rect.minY + 5 * scale, width: 34 * scale, height: 17 * scale))

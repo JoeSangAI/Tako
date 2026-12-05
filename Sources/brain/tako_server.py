@@ -117,6 +117,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         self.members, self.members_stamp = None, None  # every group's members, read when a small group may concern something held (`near_in_group`)
         self.groups, self.groups_stamp = None, None  # groups nobody named, by their members: what WeChat titles them with (`_unnamed_groups`)
         self.sessions, self.sessions_stamp = None, None  # WeChat's own chat list and when each moved (`_sessions`)
+        self.draft_marks = {}  # chat -> (the chat list as it was on disk, that chat's newest message time): whether a draft the hub wrote is still current (`_moved_since`)
         self.refreshing = set()  # which of those two is being read again in the background
         self.window = None     # the window it is stuck to: app, bundle, title, id
         self.active = []       # every job under way, in the order they started

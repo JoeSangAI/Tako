@@ -1859,6 +1859,23 @@ if (say.value !== '写了一半') throw Error('the half-typed box was lost');
         body = next(self.records.folder().glob("*.md")).read_text()
         self.assertIn("> 打开：开会时间到了", body)
 
+    def test_how_a_thing_brought_up_was_met_is_counted_without_its_words(self):
+        """Whether Tako speaks up at the right moment can only be told from how it was met: counted as numbers and fixed words."""
+        import json, settings
+        item = self.keep(place={"app": "Keynote"})
+        before = len(settings.METRICS.read_text().splitlines()) if settings.METRICS.exists() else 0
+        self.hand.tick(self.context(matched=[item["id"]]), now=item["at"])
+        self.assertTrue(self.hand.respond(item["id"], "looked"))
+        lines = settings.METRICS.read_text().splitlines()[before:]
+        rows = [json.loads(line) for line in lines]
+        offer, answer = [r for r in rows if r["kind"] == "offer"][-1], [r for r in rows if r["kind"] == "answer"][-1]
+        self.assertEqual((offer["source"], offer["reason"], offer["what"]), ("own", "place", "plain"))
+        self.assertEqual((answer["action"], answer["source"]), ("looked", "own"))
+        self.assertIn("after", answer, "answered while it was out")
+        self.assertTrue(all(not isinstance(v, str) or v in ("offer", "answer", "own", "place", "plain", "looked") for r in (offer, answer) for v in r.values()))
+        self.assertNotIn("开会时间到了", "\n".join(lines))
+        self.assertNotIn("Keynote", "\n".join(lines))
+
     def test_later_says_the_real_wait_before_it_goes_in(self):
         from entrusted import later_line, wait_after
         self.assertEqual([later_line(wait_after(n)) for n in (1, 2, 3, 4, 5, 6, 7, 9)],
@@ -2113,7 +2130,7 @@ class HandOverScenes(unittest.TestCase):
             built = subprocess.run(["swiftc", "-j", "4", "-module-cache-path", _swift_cache, *sources, str(main), "-o", str(binary)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
-            for scene in ("landing", "wander", "expansion", "repeat", "early", "clicks", "ask", "look", "held", "heldroom"):
+            for scene in ("landing", "wander", "expansion", "repeat", "early", "clicks", "ask", "draft", "look", "held", "heldroom"):
                 with self.subTest(scene=scene):
                     run = subprocess.run([str(binary), scene], capture_output=True, text=True)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

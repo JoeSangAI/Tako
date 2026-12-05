@@ -178,8 +178,8 @@ final class Goo {
     let handArmEdge = CAShapeLayer()
     let handLabel = CATextLayer(), handDone = CATextLayer(), handLater = CATextLayer(), handDrop = CATextLayer()
     var handRect = CGRect.zero, handDoneRect = CGRect.zero, handLaterRect = CGRect.zero, handDropRect = CGRect.zero
-    var handChoice = ""      // "stalled": the card asks 今天做 / 改天 / 不做了 instead of 做完了 / 稍后
-    var handAction = ""      // "ask": the label of its one action (may be empty), beside 打开
+    var handChoice = ""      // "stalled": the card asks 今天做 / 改天 / 不做了 instead of 做完了 / 稍后; "draft": 填入 / 稍后
+    var handAction = ""      // "ask": the label of its one action (may be empty), beside 打开; "draft": the label of putting it in
     var handBurstOrigin = CGPoint.zero
     var happy: Bool { clock < happyUntil }
     var oops: Bool { clock < oopsUntil }
