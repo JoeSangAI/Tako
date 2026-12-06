@@ -2607,6 +2607,78 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         self.assertIn("没认出来，别猜是谁", prompts[-1], "the model is told plainly, and told not to guess")
         self.assertTrue(self.tako.snapshot()["unknown"], "the panel says so in a sentence")
 
+    async def test_a_word_goes_to_the_chat_the_panel_showed_whatever_is_read_after(self):
+        prompts = await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        self.tako.add("owner", "先做个初稿")
+        self.tako.looking("com.tencent.xinWeChat")  # a click inside 小林's window while the panel still shows 小林
+        await self.tako.follow_header(["识字样本，乱码！"], settled=False)  # half drawn: let go
+        self.open = None  # and a read taken now would find nothing
+        before = self.reads
+        await self.tako._ask("封面再改改", [], shown="xiaolin")
+        self.assertEqual((self.tako.chat["name"], bool(self.tako.chat.get("unknown"))), ("小林", False))
+        self.assertEqual(self.reads, before, "nothing read again after the press")
+        self.assertIn("封面再改改", [e["text"] for e in self.tako.events if e["role"] == "owner"])
+        await self.tako.follow_header(["小林"])  # the round settles on the same chat: nothing changes
+        self.assertEqual(self.tako.chat["name"], "小林")
+        self.assertTrue(any("微信对话：小林" in prompt for prompt in prompts), "the model is told which chat, not that it could not tell")
+
+    async def test_a_word_goes_to_the_chat_shown_even_if_another_was_confirmed_since(self):
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        self.tako.looking("com.tencent.xinWeChat")
+        await self.tako.follow_header(["阿花"])  # confirmed after the panel last drew 小林
+        await self.tako._ask("这句是对小林说的", [], shown="xiaolin")
+        self.assertEqual(self.tako.chat["name"], "小林", "what the owner saw when they pressed send")
+        self.assertIn("这句是对小林说的", [e["text"] for e in self.tako.events if e["role"] == "owner"])
+
+    async def test_a_word_with_no_chat_shown_waits_for_the_header_then_says_so(self):
+        chats, settings = __import__("chats"), __import__("settings")
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        self.tako.looking("com.tencent.xinWeChat")  # the panel shows 正在看…: no chat sent along
+        self.tako.loop.call_later(0.2, lambda: self.tako._later(self.tako.follow_header(["阿花"])))
+        await self.tako._ask("帮我回她", [], shown="")
+        self.assertEqual(self.tako.chat["name"], "阿花", "the click's own answer, once it came")
+        self.addCleanup(setattr, chats, "LOOKING_SECONDS", chats.LOOKING_SECONDS)
+        chats.LOOKING_SECONDS = 0.1
+        self.tako.looking("com.tencent.xinWeChat")  # and a click never answered
+        await self.tako._ask("这是谁", [], shown="")
+        self.assertTrue(self.tako.chat.get("unknown"))
+        self.assertIn("没认出这是哪段对话", [e["text"] for e in self.tako.events if e["role"] == "note"][-1], "said in the panel, not quietly")
+        counted = [json.loads(line) for line in settings.METRICS.read_text().splitlines() if '"chat_unknown"' in line]
+        self.assertTrue(counted and counted[-1]["app"] == "wechat", "counted, so the rate can be watched")
+
+    async def test_every_way_back_from_the_history_has_somewhere_to_go(self):
+        records, settings = __import__("records"), __import__("settings")
+        rows = [{"key": key, "where": where, "day": "2026-12-06", "asked": "", "files": [], "replies": []} for key, where in
+                (("window:com.tencent.xinWeChat:24217", "微信"), ("window:com.apple.iWork.Keynote:88", "方案.key"), ("dingtalk:项目群", "项目群"),
+                 ("wxid_x", "小林"), ("desktop", "你"), ("", "旧的"))]
+        self.addCleanup(setattr, records, "history", records.history)
+        records.history = lambda: [dict(row) for row in rows]
+        got = [(row.get("window"), row.get("chat")) for row in self.tako.history()["rows"]]
+        self.assertEqual(got, [(settings.WECHAT, ""), ("88", ""), (settings.DINGTALK, ""), (settings.WECHAT, "小林"), (None, None), (None, None)],
+                         "a chat app's window by the app, which outlives the window; DingTalk to DingTalk; nothing to go to, no button")
+
+    async def test_after_a_jobs_own_conversation_the_header_brings_the_chat_back(self):
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        wechat = dict(self.tako.window)
+        unknown = self.tako._unknown_here()  # a job that ran as the window's own, finished and shown
+        await self.tako.attach(unknown, greet_here=False)
+        await self.tako.stick(wechat)  # back on WeChat, which still shows 小林
+        await self.tako.follow_header(["小林"])  # read again with no click
+        self.assertEqual(self.tako.snapshot()["chat"], "小林", "not swallowed as the same title read again")
+        await self.tako.pick({"username": "ahua", "name": "阿花"})  # picked by hand in the panel
+        await self.tako.follow_header(["小林"])  # a scroll redraws the strip
+        self.assertEqual(self.tako.snapshot()["chat"], "阿花", "a chat the owner picked stays until they click in WeChat")
+        self.tako.looking("com.tencent.xinWeChat")
+        await self.tako.follow_header(["小林"])
+        self.assertEqual(self.tako.snapshot()["chat"], "小林")
+
+    async def test_a_word_typed_with_tako_in_front_goes_to_the_chat_shown(self):
+        prompts = await self.switching({"xiaolin": "小林"})
+        self.open = None  # the owner is typing in the panel: WeChat is not in front, and a read now finds nothing
+        await self.tako._ask("接着改", [], shown="xiaolin")
+        self.assertEqual((self.tako.chat["name"], bool(self.tako.chat.get("unknown"))), ("小林", False))
+        self.assertIn("微信对话：小林", prompts[-1])
+
     async def test_a_click_never_answered_ends_as_a_chat_it_could_not_tell(self):
         chats = __import__("chats")
         await self.switching({"xiaolin": "小林"})
@@ -3015,6 +3087,27 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         asked, _ = await self.owners_request("item/commandExecution/requestApproval", command="rm -rf ~/Desktop/旧稿")
         card = next(iter(self.tako.pending.values()))
         self.assertEqual(card["reason"], "删除文件")
+        self.tako.decide(card["id"], False)
+        self.assertEqual(await asked, {"decision": "decline"})
+
+    async def test_clearing_its_own_scratch_needs_no_card(self):
+        work = self.home / "work" / "今天" / "窗口"
+        (work / "rr").mkdir(parents=True)
+        job = self.turns.Job(None, [], None)
+        job.writable = [str(work), str(self.home / "产出")]
+        self.tako.on_thread["the-brain"] = job
+        decision = await self.tako.on_server_request("item/commandExecution/requestApproval",
+                                                     {"threadId": "the-brain", "command": "rm -rf rr; mkdir rr", "cwd": str(work)})
+        self.assertEqual(decision, {"decision": "acceptForSession"})
+        self.assertEqual(self.tako.pending, {})
+        asked = asyncio.create_task(self.tako.on_server_request("item/commandExecution/requestApproval",
+                                                                {"threadId": "the-brain", "command": "rm -rf ../x", "cwd": str(work)}))
+        for _ in range(100):
+            if self.tako.pending:
+                break
+            await asyncio.sleep(0.01)
+        card = next(iter(self.tako.pending.values()))
+        self.assertEqual(card["reason"], "删除文件", "out of its folder it still asks")
         self.tako.decide(card["id"], False)
         self.assertEqual(await asked, {"decision": "decline"})
 

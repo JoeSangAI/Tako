@@ -67,7 +67,8 @@ class Hands:
                 why = LATE if late else str(params.get("reason") or "")[:200]
             else:
                 text = plain_command(params.get("command")) or "运行命令"
-                why = lasting_command(params.get("command") or text) or (LATE if self._late(job, [], params.get("command") or text) else "")
+                # The turn's scratch folder comes first in job.writable: clearing its own renders there asks nobody.
+                why = lasting_command(params.get("command") or text, job.writable[0] if job.writable else None, params.get("cwd")) or (LATE if self._late(job, [], params.get("command") or text) else "")
                 if not why:
                     note_metric(kind="approval", by="itself", what="command")
                     # Writing over a file with > or tee: what was there is backed up first, and the next time asks again so it gets its own.

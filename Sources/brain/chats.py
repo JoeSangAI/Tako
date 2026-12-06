@@ -511,7 +511,8 @@ class Chats:
             if chat is None:
                 return
         # The same title read again without a click (a scroll redraws the strip) leaves a conversation the owner picked in the panel where it is.
-        if how == "header" and not was_looking and chat["username"] == self.last_header:
+        # Only that one: whatever else the panel came to show since (a job's own conversation, the window's) goes back to the chat WeChat shows.
+        if how == "header" and not was_looking and chat["username"] == self.last_header and (self.chat or {}).get("username") == self.picked:
             return
         self.last_header = chat["username"]
         if (self.chat or {}).get("username") != chat["username"]:
@@ -633,6 +634,27 @@ class Chats:
         if self.window and str(self.window.get("id") or "") == self.going["window"] and not chat_app(self.window.get("bundle")):
             await self.stick(self.window)
 
+    async def chat_shown(self, shown):
+        """Before a word from the panel is taken: the chat it belongs to is the one the panel showed when the owner pressed send (`shown`, its key), as they saw it,
+        and nothing read again after the press can make it another. With no chat settled there yet, a click a moment ago is still being read: its answer, which the
+        panel then shows, decides. Still none: the word goes on as the window's, counted here and said in a line in the panel by the caller (`_ask`), never quietly.
+        True when it is a chat it could not tell."""
+        if not chat_app((self.window or {}).get("bundle")):
+            return False
+        chat = self._chat_of(shown) if shown else None
+        if chat and not chat.get("unknown") and chat.get("kind") not in ("window", "desktop"):
+            if (self.chat or {}).get("username") != shown:
+                await self.attach(chat)
+            return False
+        while self.looking_since and time.monotonic() - self.looking_since < LOOKING_SECONDS:
+            await asyncio.sleep(0.05)
+        if self.looking_since or self.chat is None:
+            await self._confirm(None, "asked")
+        unknown = bool(self.chat and self.chat.get("unknown"))
+        if unknown:
+            note_metric(kind="chat_unknown", app=chat_app(self.window.get("bundle")))
+        return unknown
+
     async def settle_chat(self):
         """Before a word in a chat app is taken: which chat is open now, read again then and there, so a chat clicked a moment ago is never the chat before. Nothing read leaves a chat already confirmed where it is; with none confirmed, it is one it could not tell, said plainly."""
         app = chat_app((self.window or {}).get("bundle"))
@@ -669,6 +691,11 @@ class Chats:
     def _park(self):
         if self.chat:
             self.saved[self.chat["username"]] = {"events": self.events, "chat": self.chat}
+
+    async def pick(self, chat):
+        """The owner picked a chat in the panel: it stays until a click in the chat app says otherwise, whatever the same header reads meanwhile (`_confirm`)."""
+        self.picked = chat["username"]
+        await self.attach(chat)
 
     async def attach(self, chat, greet_here=True):
         """Bind to one conversation. Nothing is read until the owner speaks."""

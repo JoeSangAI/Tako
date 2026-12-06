@@ -920,6 +920,8 @@ function placeholder(s) {
   const isDeck = /Powerpoint|Keynote|wpsoffice/i.test(s.bundle);
   return s.kind === 'window' ? (isDeck ? '让 Tako 看看或改这份文件…' : '问 Tako 这个窗口…') : '跟 Tako 说…';
 }
+// The chat the panel shows right now: a word sent goes to exactly this one (`Chats.chat_shown`), never to one read again after the press.
+let shownKey = '';
 let doingSince = null, desktopOldest = Infinity, desktopLoading = false, desktopDone = false, onDesktop = false;
 function show(s) {
   let switched = false;
@@ -946,6 +948,7 @@ function show(s) {
   document.body.classList.toggle('looking', !!s.looking);
   const appName = s.app || '聊天';
   setText($('who'), s.looking ? '正在看…' : s.wechat_lost ? '设置里的微信记录文件夹读不到了，这里先不分聊天' : s.unknown ? (pickable ? '没认出微信里开着哪段对话，点这里选' : `没认出${appName}里开着哪段对话，照常说就行`) : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
+  shownKey = s.looking ? '' : s.key || '';
   const ear = s.listening !== null && s.listening !== undefined;
   $('tick').classList.toggle('ear', ear);
   $('tick').title = ear ? '点一下不听了' : '';
@@ -1614,7 +1617,7 @@ $('f').onsubmit = async (e) => {
   grow();
   showError('');
   try {
-    await api('/ask', { text, files, points: pointed });
+    await api('/ask', { text, files, points: pointed, key: shownKey });
     learn('ask');
     mayOweRing(text, pointed);
   } catch {

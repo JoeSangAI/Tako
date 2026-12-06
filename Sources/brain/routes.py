@@ -157,7 +157,7 @@ def serve(companion, token, port, agent_token=None):
             points = [p for p in body.get("points") or [] if isinstance(p, dict)][:20]
             if url.path == "/ask" and (str(body.get("text", "")).strip() or body.get("files") or points):
                 companion.ask(str(body.get("text", "")).strip() or ("看看这些文件。" if body.get("files") else "看看我指的这些。"),
-                              [str(f) for f in body.get("files") or []], points)
+                              [str(f) for f in body.get("files") or []], points, body["key"] if isinstance(body.get("key"), str) else None)
                 return self.reply({"ok": True})
             if url.path == "/stop":
                 companion.submit(companion.stop())
@@ -263,7 +263,7 @@ def serve(companion, token, port, agent_token=None):
                 return self.reply({**companion.open_now(), "ms": int((time.monotonic() - began) * 1000)})
             if url.path == "/attach" and body.get("username") and HAS_WECHAT:
                 chat = {"username": str(body["username"]), "name": str(body.get("name", ""))}
-                companion.submit(companion.attach(chat))
+                companion.submit(companion.pick(chat))
                 return self.reply({"ok": True})
             self.reply({"error": "bad_request"}, code=400)
 

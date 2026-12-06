@@ -5,10 +5,11 @@ import difflib
 import hashlib
 import os
 import re
+import shlex
 import unicodedata
 from pathlib import Path
 
-from settings import OWNER
+from settings import OWN_HOSTS, OWNER
 
 # Apps with a real scripting interface, by bundle id. Scripts run inside the app, nowhere else.
 SCRIPTABLE = {"com.microsoft.Powerpoint": "Microsoft PowerPoint", "com.microsoft.Excel": "Microsoft Excel",
@@ -230,15 +231,19 @@ def risky_script(script):
 
 # A command at the start of a line or after a pipe, ;, &&, $( or a wrapper like sudo, xargs, env: the word itself as an argument doesn't count.
 AT_COMMAND = r"(?:^|[;&|(`\n]\s*|\s-\w*c\s+['\"]\s*|\b(?:sudo|xargs|exec|env|time|nohup|command)\s+(?:-\S+\s+|\S+=\S*\s+)*|\s-exec(?:dir)?\s+)"
+DELETING = r"(?:rm|rmdir|unlink)\b"  # except what only clears the turn's own scratch (scratch_only_deletes)
+SSH = r"ssh\b"  # except to a machine the owner declared their own (own_host_ssh)
 LASTING = [
-    (r"(?:rm|rmdir|unlink|srm|shred|trash)\b", "删除文件"),
+    (DELETING, "删除文件"),
+    (r"(?:srm|shred|trash)\b", "删除文件"),
     (r"git\s+(?:\S+\s+)*?(?:push|reset\s+--hard|clean\s+-\w*f|branch\s+-D|filter-branch|checkout\s+--\s)", "推送或改写 git"),
     (r"(?:sudo|su|doas)\b", "管理员权限"),
     (r"(?:kill|pkill|killall)\b", "结束进程"),
     (r"(?:launchctl|crontab|systemsetup|networksetup|scutil|pfctl|tccutil|csrutil|spctl|nvram|pmset|diskutil|dd|mkfs\S*|security|profiles)\b", "改这台 Mac 的设置"),
     (r"defaults\s+(?:-\S+\s+)*(?:write|delete|import)\b", "改这台 Mac 的设置"),
     (r"(?:shutdown|reboot|halt)\b", "关机或重启"),
-    (r"(?:scp|sftp|rsync|ssh|ftp|mail|sendmail|mutt|gh|lark-cli)\b", "发到别处"),
+    (r"(?:scp|sftp|rsync|ftp|mail|sendmail|mutt|gh|lark-cli)\b", "发到别处"),
+    (SSH, "发到别处"),
     (r"(?:osascript|automator|shortcuts\s+run)\b", "操作别的应用"),
 ]
 UPLOADING = re.compile(r"\b(?:curl|wget)\b[^\n|;]*?\s(?:-d\b|--data\S*|-F\b|--form\b|-T\b|--upload-file|-X\s*['\"]?(?:POST|PUT|PATCH|DELETE)|--request\s+['\"]?(?:POST|PUT|PATCH|DELETE)|--json\b)", re.I)
@@ -261,12 +266,123 @@ def overwritten_paths(command, cwd=""):
     return paths
 
 
-def lasting_command(command):
-    """Why a command that left the sandbox has to wait for the owner: it deletes, sends something off this Mac, or changes the Mac itself. None: they would have said yes, so it just runs."""
+SEPARATORS = {";", "&", "&&", "|", "||", "|&"}
+
+
+def _segments(text):
+    """A command cut into its simple commands: (name, arguments, the separator before, the one after). None when it can't be read for sure:
+    substitutions, subshells and here-documents run what the words don't show."""
+    if re.search(r"[`()]|<<", text):
+        return None
+    try:
+        lexer = shlex.shlex(text.replace("\n", ";"), posix=True, punctuation_chars=";&|<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    found, segment, before = [], [], ";"
+    for token in [*tokens, ";"]:
+        if token not in SEPARATORS:
+            segment.append(token)
+            continue
+        found.append((segment[0] if segment else "", segment[1:], before, token))
+        segment, before = [], token
+    return found
+
+
+def _run_further_in(args, names):
+    """Whether one of these commands sits among another's arguments: something else runs it (xargs rm, -exec rm, zsh -c 'ssh …'), which isn't read here."""
+    return any(re.search(rf"(?:^|[\s/])(?:{names})(?:$|\s)", arg, re.I) for arg in args)
+
+
+def _in_scratch(word, here, scratch):
+    """Whether a path in a command provably stays inside the scratch folder. A wildcard may only be in its last part, which counts by what comes before it."""
+    if not word or any(mark in word for mark in "~$`\;&|<>") or ".." in word.split("/") or not (here or word.startswith("/")):
+        return False
+    fixed, *wild = re.split(r"[*?\[{]", word, maxsplit=1)
+    if wild and "/" in wild[0]:
+        return False
+    path = os.path.join(here or "/", fixed + ("x" if wild else ""))
+    # A link counts as where it points, so one leading out of the folder still asks.
+    real = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)) if wild else os.path.realpath(path)
+    return real == scratch or real.startswith(scratch + "/")
+
+
+def scratch_only_deletes(text, scratch, cwd=None):
+    """Whether every rm, rmdir or unlink in a command only clears the turn's own scratch folder: run in it, or after a `cd` into it, on paths that
+    stay inside. Rebuilding a deck deletes last round's renders each time, and that is no more lasting than writing them was. Anything that can't
+    be read for sure (substitutions, subshells, a wrapper in front, a `cd` that leaves or may not run) doesn't count, so it still asks."""
+    segments = _segments(text) if scratch else None
+    if segments is None:
+        return False
+    scratch = os.path.realpath(scratch)
+    here = os.path.realpath(cwd) if cwd and _in_scratch(os.path.realpath(cwd), None, scratch) else None
+    deleted = False
+    for name, args, before, after in segments:
+        if _run_further_in(args, "rm|rmdir|unlink"):
+            return False
+        if name == "cd":
+            # Only a cd that surely runs, in this shell, moves: after && or || it may not, before &, | or || the next step may run where it was.
+            target = args[0] if len(args) == 1 and before == ";" and after in (";", "&&") else ""
+            moved = os.path.realpath(os.path.join(here or "/", target)) if _in_scratch(target, here, scratch) else None
+            here = moved if moved and os.path.isdir(moved) else None
+        elif name in ("pushd", "popd"):
+            here = None
+        elif name.lower() in ("rm", "rmdir", "unlink"):  # this Mac's disk ignores case: RM runs rm too
+            targets = [arg for arg in args if not arg.startswith("-")]
+            if "--" in args or not targets or not all(_in_scratch(target, here, scratch) for target in targets):
+                return False
+            deleted = True
+    return deleted
+
+
+# ssh options that take a value. Jumps, proxies, other config files and forwarded ports (-J -W -F -L -R -D) reach further than the host: they ask.
+SSH_VALUED, SSH_FURTHER = set("BbcEeIilmOopQSw"), set("JWFLRD")
+
+
+def own_host_ssh(text, own_hosts):
+    """Whether every ssh in a command only goes to a machine the owner declared their own (`own_hosts` in config.json): running a job on their
+    own box hands nothing to anyone else. Only the host named as it is matches; a host from a variable, a proxy, or a remote command that would
+    itself wait for the owner still asks, and so do scp, rsync and the rest."""
+    segments = _segments(text) if own_hosts else None
+    if segments is None:
+        return False
+    sent = False
+    for name, args, _, _ in segments:
+        if _run_further_in(args, "ssh"):
+            return False
+        if name.lower() != "ssh":
+            continue
+        host, remote, value_next = None, [], False
+        for arg in args:
+            if value_next:
+                value_next = False
+                if re.search(r"proxy|localcommand", arg, re.I):
+                    return False
+            elif host is None and arg.startswith("-") and len(arg) > 1:
+                if set(arg[1:]) & SSH_FURTHER or re.search(r"proxy|localcommand", arg, re.I):
+                    return False
+                valued = next((at for at, letter in enumerate(arg[1:]) if letter in SSH_VALUED), None)
+                value_next = valued == len(arg) - 2  # -p22 carries its value, -p 22 takes the next word
+            elif host is None:
+                host = arg.rpartition("@")[2]
+            else:
+                remote.append(arg)
+        if host not in own_hosts or lasting_command(" ".join(remote), own_hosts=own_hosts):
+            return False
+        sent = True
+    return sent
+
+
+def lasting_command(command, scratch=None, cwd=None, own_hosts=OWN_HOSTS):
+    """Why a command that left the sandbox has to wait for the owner: it deletes, sends something off this Mac, or changes the Mac itself. None: they would have said yes, so it just runs.
+    `scratch` is the turn's own scratch folder and `cwd` where the command runs: deleting only in there is the turn tidying its own work.
+    `own_hosts` are the machines the owner declared their own: ssh to one of them is working on their own box."""
     # Codex may hand the command over as its argument list: each argument is read as its own line, so none hides behind a quote.
     text = "\n".join(map(str, command)) if isinstance(command, (list, tuple)) else plain_command(command)
+    excused = {DELETING: lambda: scratch_only_deletes(text, scratch, cwd), SSH: lambda: own_host_ssh(text, own_hosts)}
     for pattern, why in LASTING:
-        if re.search(AT_COMMAND + pattern, text, re.I):
+        if re.search(AT_COMMAND + pattern, text, re.I) and not (pattern in excused and excused[pattern]()):
             return why
     if re.search(r"\bfind\b[^\n|;]*\s-delete\b", text):
         return "删除文件"

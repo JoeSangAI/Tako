@@ -36,6 +36,7 @@ Tako 不需要任何设置就能用。想让它更懂你，在 `~/Library/Applic
 | `output_root` | Tako 的文件夹：`对话记录/` 和 `产出文件/` 放在这里。也可以右键小章鱼 →“历史…”→“换位置…”来选 | `~/Desktop/Tako` |
 | `background_file` | 背景文件的位置 | `about-me.md` |
 | `extra_instructions` | 追加给模型的说明 | 无 |
+| `own_hosts` | 你自己的机器，写 ssh 用的名字，比如 `["home-box"]`。Tako ssh 到这些机器干活不再弹卡片问你；scp、rsync、ssh 到别的机器照旧问 | 空：ssh 都问 |
 | `keep_codex_log` | 排查问题时设成 `true`：Codex 的完整日志（含窗口截图和文字）留在 `codex-state/`，下次启动清空。查完记得关 | 不留 |
 
 ## 可选的本地接入

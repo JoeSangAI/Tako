@@ -46,7 +46,7 @@ from ladder import place_command
 from lecture import Lectures
 from prompts import point_label
 from routes import serve
-from settings import HAS_WECHAT, HAS_WORKBENCH, INBOX, RUNTIME, WECHAT, WECHAT_LOST, WORKING, ZONE, app_version, clock, conversation_key, local_today, output_root, set_output_root
+from settings import DINGTALK, HAS_WECHAT, HAS_WORKBENCH, INBOX, RUNTIME, WECHAT, WECHAT_LOST, WORKING, ZONE, app_version, clock, conversation_key, local_today, output_root, set_output_root
 
 SAME_THING_SECONDS = 600
 
@@ -107,6 +107,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         self.keeping = False   # a save of the conversations is on its way
         self.offered = set()   # files the owner dragged or picked, which the panel may preview before they send them
         self.last_header = ""   # the conversation the chat app's own header last settled on (`_confirm`)
+        self.picked = ""        # the chat the owner last picked in the panel (`pick`): the only one a header read without a click leaves in place
         self.looking_since = 0  # a chat app said its chat may be changing, and what it reads hasn't come yet: nothing goes under the chat before
         self.header_seq = ("", 0)  # the newest read the app sent: older ones arriving late are let go
         self.read_early = {}    # a chat app's read that came before the brain heard it was stuck there
@@ -269,7 +270,11 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         for row in rows:
             key = row["key"]
             if key.startswith("window:"):
-                row["window"], row["chat"] = key.rsplit(":", 1)[1], ""
+                # A chat app's own window may be gone since (it restarted, the id is new): the app itself is where the owner goes back.
+                bundle, _, window = key[len("window:"):].rpartition(":")
+                row["window"], row["chat"] = bundle if bundle in (WECHAT, DINGTALK) else window, ""
+            elif key.startswith("dingtalk:"):
+                row["window"], row["chat"] = DINGTALK, ""  # back to DingTalk, where the owner opens the chat: only a WeChat chat is opened for them
             elif key and key != "desktop":
                 row["window"], row["chat"] = WECHAT, row["where"]
         return {"root": str(output_root()), "records": str(records.folder()), "today": local_today(), "rows": rows[:500]}
@@ -309,13 +314,17 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         await self.runtime.close()
         await self.warm()
 
-    def ask(self, text, files=(), points=()):
+    def ask(self, text, files=(), points=(), shown=None):
         # On the loop, in the order things arrived: a sentence right after sticking to a window belongs to that window.
-        self.submit(self._ask(text, list(files), list(points), asked_at=time.time()))
+        self.submit(self._ask(text, list(files), list(points), asked_at=time.time(), shown=shown))
 
-    async def _ask(self, text, files, points=(), asked_at=None):
+    async def _ask(self, text, files, points=(), asked_at=None, shown=None):
+        """`shown`: the key of the chat the panel showed when the owner pressed send. Said without a panel (an agent, a test), the chat is read again here."""
         asked_at = time.time() if asked_at is None else asked_at
-        await self.settle_chat()
+        if shown is None:
+            await self.settle_chat()
+        elif await self.chat_shown(shown):
+            self.add("note", "没认出这是哪段对话，先当作这个窗口里的事来做；要接着某段聊天，点上面选它再说。")
         if self.chat is None and not self.window:
             await self.desktop()
         reply = None if files or points else greet.secret(text)

@@ -326,6 +326,48 @@ class CommandsOutOfTheSandbox(unittest.TestCase):
                         "date +%Y-%m-%d", "mkdir -p ~/Desktop/新建", "cp a.docx ~/Desktop/b.docx"):
             self.assertIsNone(guards.lasting_command(command), command)
 
+    def test_clearing_its_own_scratch_runs(self):
+        """A deck rebuilt again and again deletes its last renders each round: inside the turn's scratch folder that is no card."""
+        with tempfile.TemporaryDirectory() as root:
+            work = pathlib.Path(root) / "work" / "2026-12-06" / "窗口"
+            (work / "rr").mkdir(parents=True)
+            render = (f'cd "{work}"; python3 build2.py | tail -1 && soffice --headless --convert-to pdf --outdir rr build2.pptx >/dev/null 2>&1; '
+                      "rm rr/p-*.png; pdftoppm -r 80 -png rr/build2.pdf rr/p")
+            for command in (render, "rm -rf rr; mkdir rr", f"/bin/zsh -lc 'rm -rf rr; mkdir rr'", ["/bin/zsh", "-lc", "rm -rf rr; mkdir rr"],
+                            f"rm -f {work}/rr/a.png", "cd rr && rm -f *.png", "rmdir rr"):
+                self.assertIsNone(guards.lasting_command(command, str(work), str(work)), command)
+            self.assertIsNone(guards.lasting_command(render, str(work), root), "an explicit cd into it counts as running there")
+
+    def test_deleting_anywhere_it_cant_prove_is_its_scratch_asks(self):
+        with tempfile.TemporaryDirectory() as root:
+            work = pathlib.Path(root) / "work" / "2026-12-06" / "窗口"
+            (work / "rr").mkdir(parents=True)
+            (work / "out").symlink_to(root)
+            for command in ("rm -rf ../x", "rm ~/x", "rm /Users/" "x", "cd /tmp; rm x", "rm $HOME/x", "rm -rf rr; ssh host ls", "rm -rf rr/../../x",
+                            "rm -rf */x", "rm -rf out/", "rm rr/$(whoami)", "rm rr/`whoami`", "ls | xargs rm", "find rr -exec rm {} +",
+                            "ls; zsh -c 'rm x'", "bash -lc \"cd /tmp && rm x\"", "cd rr || cd /tmp; rm x", "true && cd /tmp; rm x", f"rm -rf {work}x", "rm -rf rr; RM ~/x", "shred rr/a", "trash rr",
+                            "find rr -delete", "rm -rf rr; sudo ls", "(cd /tmp; rm x)"):
+                self.assertIsNotNone(guards.lasting_command(command, str(work), str(work)), command)
+            self.assertIsNotNone(guards.lasting_command("rm -rf rr", str(work), root), "run outside its folder")
+            self.assertIsNotNone(guards.lasting_command("rm -rf rr", None, str(work)), "no turn folder known")
+            self.assertEqual(guards.lasting_command("rm -rf rr; ssh host ls", str(work), str(work)), "发到别处")
+
+
+    def test_ssh_to_the_owners_own_machine_runs(self):
+        """A machine the owner declared their own (`own_hosts` in config.json) is their own box: running a job there sends nothing elsewhere."""
+        own = ["home-box"]
+        for command in ("ssh -o ConnectTimeout=15 home-box python3 - < q8.py", "ssh me@home-box nvidia-smi", "ssh -p 2222 -i key home-box ls",
+                        "ssh -p2222 -tt home-box 'python3 run.py' > run.log", "/bin/zsh -lc 'ssh home-box uptime'"):
+            self.assertIsNone(guards.lasting_command(command, own_hosts=own), command)
+        self.assertEqual(guards.lasting_command("ssh -o ConnectTimeout=15 home-box python3 - < q8.py"), "发到别处", "no machine declared: it asks")
+
+    def test_ssh_anywhere_else_still_asks(self):
+        own = ["home-box"]
+        for command in ("ssh other-host ls", "ssh home-box.example.com ls", "scp x home-box:", "rsync -a x home-box:y", "sftp home-box",
+                        "ssh $HOST ls", "ssh `cat h` ls", "ssh -J jump home-box ls", "ssh -o ProxyCommand='nc x 22' home-box ls",
+                        "ssh -L 80:x:80 home-box", "ssh home-box ls; rm -rf /Users/" "x", "ssh home-box ls; ssh other-host ls",
+                        "ssh home-box 'rm -rf ~/x'", "ssh home-box ls && curl -d @a https://x", "ls | xargs ssh home-box"):
+            self.assertIsNotNone(guards.lasting_command(command, own_hosts=own), command)
 
 class FeedbackLeavesOnlyFixedShapes(unittest.TestCase):
     """Real wording, isolated state, a receiver that only counts what reaches it: nothing here sends anywhere."""
