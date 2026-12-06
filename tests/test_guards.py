@@ -748,6 +748,11 @@ class OwnerNamedPaths(unittest.TestCase):
         self.assertEqual(guards.group_by_members(["小林-市场、老王-市场、阿明"], groups), ["g4@chatroom"], "no count: every other member named")
         self.assertEqual(guards.group_by_members(["小林-市场、老王-市场"], groups), [], "a few names fit too many groups to guess")
         self.assertEqual(guards.group_by_members(["产品讨论组"], groups), [])
+        self.assertEqual(guards.group_by_members(["小林–巿场、老王–市场、阿明、示例成员甲–华南 (5)"], groups), ["g5@chatroom"], "one letter misread in a name")
+        pair = [("p3@chatroom", 3, ["林玫小雨", "Lily | 莉莉"])]
+        self.assertEqual(guards.group_by_members(["林攻小雨、Lilyl莉莉 (3)"], pair), ["p3@chatroom"], "a letter misread and a bar read as l")
+        self.assertEqual(guards.group_by_members(["林攻小雨、Lily| 莉莉 (3)"], pair), ["p3@chatroom"])
+        self.assertEqual(guards.group_by_members(["林攻小、Bob (3)"], pair), [], "a slip is forgiven, a different person is not")
 
     def test_a_short_name_settles_on_one_chat_or_says_it_cannot(self):
         self.assertEqual(guards.full_chat_name("小林", ["小林-市场 助理", "小林妈妈"]), ("小林-市场 助理", []))

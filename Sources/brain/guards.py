@@ -56,6 +56,16 @@ def same_chat(want, line):
     return bool(start) and whole.startswith(start) and len(whole) > len(start) and not whole[len(start)].isalnum() and "、" not in whole
 
 
+def _shown_in(name, title):
+    """Whether a member's name is in a title read off the screen: as it is, or, from three letters on, with one letter misread, dropped or added
+    (玫 read as 攻, the bar in "Lily | 莉莉" read as an l), since one slip in reading must not make a known group a stranger."""
+    if name in title:
+        return True
+    if len(name) < 3:
+        return False
+    return any(one_letter_off(name, title[i:i + size]) for size in (len(name) - 1, len(name), len(name) + 1) for i in range(len(title) - size + 1))
+
+
 def group_by_members(titles, groups):
     """Which unnamed groups a title made of their members' names is: WeChat shows such a group as the others' names joined, and the head count.
     `groups` is (username, members counted, the other members' names). The best-covered ones, or [] when no group's names make up most of the title."""
@@ -68,7 +78,7 @@ def group_by_members(titles, groups):
         for room, counted, people in groups:
             if count and int(count.group(1)) != counted:
                 continue
-            shown = [key for key in {normalized(person) for person in people} if key and key in want]
+            shown = [key for key in {normalized(person) for person in people} if key and _shown_in(key, want)]
             covered = sum(map(len, shown))
             # Without the head count a few names fit many groups: then every other member has to be there.
             enough = len(shown) >= min(2, len(people)) if count else len(shown) == len({normalized(person) for person in people})
