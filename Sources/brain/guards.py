@@ -297,7 +297,7 @@ def _run_further_in(args, names):
 
 def _in_scratch(word, here, scratch):
     """Whether a path in a command provably stays inside the scratch folder. A wildcard may only be in its last part, which counts by what comes before it."""
-    if not word or any(mark in word for mark in "~$`\;&|<>") or ".." in word.split("/") or not (here or word.startswith("/")):
+    if not word or any(mark in word for mark in r"~$`\;&|<>") or ".." in word.split("/") or not (here or word.startswith("/")):
         return False
     fixed, *wild = re.split(r"[*?\[{]", word, maxsplit=1)
     if wild and "/" in wild[0]:

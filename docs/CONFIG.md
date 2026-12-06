@@ -48,6 +48,17 @@ Tako 不需要任何设置就能用。想让它更懂你，在 `~/Library/Applic
 | `workbench` | 外部事项服务：`url`、`cards` |
 | `wechat_export` | 兼容 wxexport 的本地微信读取目录，你要自己准备好它，Tako 不提取密钥。接上后你开口时 Tako 能直接读对话记录，不用看截图，还能从你改过的草稿里学写法。来新消息时它不读也不说话 |
 | `calls` | 别人怎么称呼你：反馈发给作者之前，这些称呼会被拦下 |
+| `read_only_tools` | 可选的本机只读工具服务（stdio MCP），见下 |
+
+### 本机只读工具服务
+
+你本机已有只用来查资料的 MCP 服务时，可以登记给 Tako 的大脑用。每一项必须写 `"read_only": true`，名字只用字母、数字、`-`、`_`，不能叫 `tako`；格式不对的那一项直接忽略，不影响其他设置。
+
+```json
+{"read_only_tools": {"notes": {"read_only": true, "command": "/usr/local/bin/python3", "args": ["~/tools/notes_mcp.py"], "about": "查我自己的笔记索引"}}}
+```
+
+`env`（字符串对字符串）可选，`about` 会写进提示词，告诉模型这个服务查什么。只有你自己交代的事用得到它们，开场白、听课笔记这类一次性线程用不到。这些服务只能查，Tako 现有的守卫和审批卡一条不少；请只登记真正只读的服务。用 Codex 当大脑时它们和你 Codex 里已有的 MCP 并列，用 ACP 大脑时随每个会话一起启动。
 
 ## 本体来源
 

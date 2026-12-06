@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import pwd
+import re
 import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -65,6 +66,25 @@ LIGHT_MODEL = CONFIG.get("light_model") or MODEL  # Throwaway threads: greetings
 # Machines the owner says are their own, by the name their ssh uses: ssh to one is working on their own box, not sending elsewhere (guards.own_host_ssh).
 OWN_HOSTS = frozenset(host for host in CONFIG["own_hosts"] if isinstance(host, str) and host) if isinstance(CONFIG.get("own_hosts"), list) else frozenset()
 # Tako's own folder: the conversations in 对话记录/, what it made in 产出文件/ (records.py). A test home keeps its own, so a test never writes on the real Desktop.
+
+
+def read_only_tools(found):
+    """Local MCP services the owner lists under `read_only_tools` for looking things up, each marked `"read_only": true` by them.
+    The owner's own threads get them beside Tako's tools; throwaway threads never do. Anything not plainly well formed is left out."""
+    servers = {}
+    for name, spec in (found.items() if isinstance(found, dict) else ()):
+        if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name) and name != "tako" and isinstance(spec, dict)
+                and spec.get("read_only") is True and isinstance(spec.get("command"), str) and spec["command"].strip()):
+            continue
+        args, env, about = spec.get("args", []), spec.get("env", {}), spec.get("about", "")
+        if not (isinstance(args, list) and all(isinstance(a, str) for a in args) and isinstance(env, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()) and isinstance(about, str)):
+            continue
+        servers[name] = {"command": str(Path(spec["command"]).expanduser()), "args": list(args), "env": dict(env), "about": about.strip()[:300]}
+    return servers
+
+
+READ_ONLY_TOOLS = read_only_tools(CONFIG.get("read_only_tools"))
 OUTPUT_ROOT = configured_path(CONFIG.get("output_root")) or (RUNTIME / "Tako" if os.environ.get("TAKO_HOME") else Path.home() / "Desktop" / "Tako")
 BACKGROUND = configured_path(CONFIG.get("background_file")) or RUNTIME / "about-me.md"
 WORKBENCH_SETTING = CONFIG.get("workbench") if isinstance(CONFIG.get("workbench"), dict) else {}

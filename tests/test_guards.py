@@ -1168,6 +1168,51 @@ class WhatTheGooActsOut(unittest.TestCase):
         self.assertIn("native?.postMessage({ act })", page)
 
 
+class ReadOnlyToolsTheOwnerAdds(unittest.TestCase):
+    """Local lookups the owner lists in config.json reach only their own threads, and only when plainly marked read-only."""
+
+    SPEC = {"lookup": {"read_only": True, "command": "~/bin/lookup", "args": ["--stdio"], "env": {"MODE": "ro"}, "about": "查索引"}}
+
+    def test_nothing_is_added_by_default(self):
+        import office, prompts, settings
+        self.assertEqual(settings.READ_ONLY_TOOLS, {}, "the test owner has none")
+        self.assertEqual(settings.read_only_tools(None), {})
+        self.assertFalse([key for key in prompts.BRAIN_CONFIG if key.startswith("mcp_servers")], "the owner's Codex keeps exactly what it had")
+        self.assertEqual(office.acp_servers(), [])
+        self.assertEqual(prompts.READ_ONLY_RULE, "")
+        self.assertEqual(prompts.READER_CONFIG["mcp_servers"], {}, "a throwaway thread has no tools at all")
+
+    def test_a_listed_lookup_joins_the_owners_threads(self):
+        import office, prompts, settings
+        from unittest.mock import patch
+        found = settings.read_only_tools(self.SPEC)
+        self.assertEqual(found["lookup"]["command"], str(pathlib.Path("~/bin/lookup").expanduser()))
+        self.assertEqual(prompts.codex_servers(found), {"mcp_servers.lookup": {"command": found["lookup"]["command"], "args": ["--stdio"], "env": {"MODE": "ro"}}},
+                         "a dotted key: added beside the owner's own servers, never replacing them")
+        self.assertEqual(office.acp_servers(found), [{"name": "lookup", "command": found["lookup"]["command"], "args": ["--stdio"], "env": [{"name": "MODE", "value": "ro"}]}])
+        with patch.object(office, "READ_ONLY_TOOLS", found):
+            claude = {**office.AGENTS["claude"], "id": "claude", "model": "sonnet"}
+            self.assertIn("mcp__lookup", office.session_meta(claude, "x", tools=True)["_meta"]["claudeCode"]["options"]["allowedTools"])
+            self.assertEqual(office.session_meta(claude, "x", tools=False)["_meta"]["claudeCode"]["options"]["allowedTools"], [], "throwaway threads get nothing")
+            options = [{"optionId": "o", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}]
+            runtime = office.AcpRuntime({"id": "workbuddy", "name": "WorkBuddy"})
+            ask = lambda tool: runtime.permission({"toolCall": {"title": tool, "_meta": {"codebuddy.ai/toolName": tool}}, "options": options})["outcome"]["optionId"]
+            self.assertEqual(ask("mcp__lookup__find"), "o")
+            self.assertEqual(ask("mcp__lookups__find"), "r", "only the server the owner named")
+            self.assertEqual(ask("Bash"), "r")
+
+    def test_anything_not_plainly_well_formed_is_left_out(self):
+        import settings
+        good = {"read_only": True, "command": "/bin/lookup"}
+        bad = {"unmarked": {"command": "/bin/lookup"}, "said_false": {**good, "read_only": False}, "said_yes": {**good, "read_only": "yes"},
+               "tako": good, "has space": good, "x" * 41: good, "no_command": {"read_only": True}, "blank": {**good, "command": "  "},
+               "args_text": {**good, "args": "--stdio"}, "args_numbers": {**good, "args": [1]}, "env_list": {**good, "env": ["A=1"]},
+               "env_number": {**good, "env": {"A": 1}}, "about_list": {**good, "about": ["x"]}, "not_a_dict": "/bin/lookup"}
+        self.assertEqual(settings.read_only_tools({**bad, "fine": good}), {"fine": {"command": "/bin/lookup", "args": [], "env": {}, "about": ""}})
+        for broken in ([good], "lookup", 3, True):
+            self.assertEqual(settings.read_only_tools(broken), {})
+
+
 class AnOfficeAgentsOwnTools(unittest.TestCase):
     """With WorkBuddy or Qoder as the brain, only Tako's tools run: the agent's own are refused, and Codex's two are Tako's, sandboxed."""
 

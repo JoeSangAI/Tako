@@ -27,7 +27,7 @@ from pathlib import Path
 import brain
 import codex_tools
 from codex_runtime import RuntimeErrorCode
-from settings import CONFIG, HERE, OWNER, RUNTIME
+from settings import CONFIG, HERE, OWNER, READ_ONLY_TOOLS, RUNTIME
 
 SESSIONS = RUNTIME / "office-sessions"  # The folder every session runs in, so the agent's own record of them can be found and cleared.
 HOME = Path.home()
@@ -180,7 +180,7 @@ def session_meta(found, system, tools):
     if not dialect:
         return {}
     keep = list(KEPT) if tools else []
-    options = {"tools": keep, "allowedTools": keep + (["mcp__tako"] if tools else []), "settingSources": [], "extraArgs": {"strict-mcp-config": None},
+    options = {"tools": keep, "allowedTools": keep + (["mcp__tako", *(f"mcp__{name}" for name in READ_ONLY_TOOLS)] if tools else []), "settingSources": [], "extraArgs": {"strict-mcp-config": None},
                **({"model": found["model"] if tools else found.get("light_model") or found["model"]} if found.get("model") else {})}
     return {"_meta": {dialect: {"options": options}, **({"systemPrompt": system} if system else {})}}
 
@@ -314,7 +314,18 @@ def _tool_name(update):
 
 
 def ours(name):
-    return name.startswith("mcp__tako__") or "(tako" in name or name in KEPT
+    return name.startswith("mcp__tako__") or "(tako" in name or name in KEPT or bool(looked_up(name))
+
+
+def looked_up(name):
+    """Which of the owner's read-only lookups (`read_only_tools`) a tool belongs to, or ''."""
+    return next((server for server in READ_ONLY_TOOLS if name.startswith(f"mcp__{server}__") or f"({server})" in name), "")
+
+
+def acp_servers(tools=READ_ONLY_TOOLS):
+    """The owner's read-only lookups as ACP stdio servers, beside Tako's own."""
+    return [{"name": name, "command": spec["command"], "args": spec["args"], "env": [{"name": k, "value": v} for k, v in spec["env"].items()]}
+            for name, spec in tools.items()]
 
 
 def _environment(changes):
@@ -543,7 +554,7 @@ class AcpRuntime:
         if tools:  # The agent lists them while the session is still being made.
             self.tools_of[token] = [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]} for t in dynamic_tools] + list(codex_tools.TOOLS)
         servers = [{"name": "tako", "command": sys.executable, "args": ["-I", str(HERE / "tako_mcp.py")],
-                    "env": [{"name": "TAKO_TOOLS_SOCKET", "value": str(SOCKET)}, {"name": "TAKO_TOOLS_TOKEN", "value": token}]}] if tools else []
+                    "env": [{"name": "TAKO_TOOLS_SOCKET", "value": str(SOCKET)}, {"name": "TAKO_TOOLS_TOKEN", "value": token}]}, *acp_servers()] if tools else []
         try:
             result = await agent.request("session/new", {"cwd": sessions_folder(), "mcpServers": servers,
                                                           **session_meta(self.found, agent.system, agent.tools)}, timeout=120)
@@ -700,6 +711,9 @@ class AcpRuntime:
             if name in KEPT or "search" in str(update.get("kind") or "").lower():
                 query = (update.get("rawInput") or {}).get("query") or update.get("title") or ""
                 self.emit(thread, "item/started", turnId=turn["id"], item={"type": "webSearch", "id": update.get("toolCallId"), "query": str(query)})
+            elif looked_up(name):  # a lookup of the owner's shows as Codex shows an MCP call
+                self.emit(thread, "item/started", turnId=turn["id"], item={"type": "mcpToolCall", "id": update.get("toolCallId"),
+                                                                           "server": looked_up(name), "tool": name.split("__")[-1]})
         elif kind == "usage_update" and update.get("used"):
             if isinstance(update.get("cost"), dict) and update["cost"].get("amount") is not None:
                 turn["cost"] = update["cost"]["amount"]  # what the same turn would cost on the API, the only measure Claude Code gives
