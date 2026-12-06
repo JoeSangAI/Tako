@@ -217,7 +217,7 @@ Chrome 要先打开它的辅助功能才看得到网页里的东西（`askForAcc
 | `codex_runtime.py` | 和 Codex 的连接；给它单独建状态库，日志不留行（`fresh_codex_state`） | 协议 |
 | `codex_tools.py` | Codex 自带的命令（`shell`）和改文件（`apply_patch`），给没有 Codex 的大脑用：同一种 macOS 沙箱，出沙箱和沙箱外改文件都变成 Codex 那样的审批，交给 `Hands.on_server_request` | 命令、改文件的规矩 |
 | `tako_mcp.py` | 办公智能体每段会话启动的 MCP 服务器，只用标准库；列工具和调用都经一个只有主人能开的本机通道回到大脑，带这段会话的令牌 | 工具怎么到智能体手里 |
-| `office.py` | 办公智能体当大脑：这台 Mac 上有哪些（WorkBuddy、Qoder、千问办公）、怎么启动（关掉它们自己的工具）、登录还能不能用（只读磁盘，不花钱）；`AcpRuntime` 和 `CodexRuntime` 方法一样，里面讲 ACP，会话就是线程，它自己的工具请求一律拒绝；`brain_runtime` 决定用哪一个 | 加一个办公智能体 |
+| `office.py` | 办公智能体当大脑：这台 Mac 上有哪些（WorkBuddy、Qoder、千问办公）、怎么启动（关掉它们自己的工具）、登录还能不能用（只读磁盘，不花钱）；`AcpRuntime` 和 `CodexRuntime` 方法一样，里面讲 ACP，会话就是线程，它自己的工具请求一律拒绝；`brain_runtime` 决定用哪一个；主人自己在 `office.json` 写上的 Claude Code（ACP 适配器，每段会话带工具、模型和系统提示）也在这里，不进面板 | 加一个办公智能体；换大脑前跑 `docs/BASELINE.md` |
 | `provider.py` | 主人自带的 key：DeepSeek、通义千问、Kimi、智谱的地址、模型和拿 key 的页面，或任何讲 Responses 的地址（中转站，`custom`），存在 `provider.json`（600），作为 `-c` 设置和一个环境变量交给 Codex；所有模型走同一套 Tako，不为某个模型加提示词或规则 | 换模型服务商 |
 | `settings.py` | 这台 Mac 的配置和路径，其他文件都从这里取 | 新增一项配置 |
 | `side.html` | 面板网页，每隔一会儿拉 `/state` 并画出来 | 面板界面 |

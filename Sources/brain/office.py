@@ -16,6 +16,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -51,6 +52,26 @@ QODER_HOME = HOME / ".qoder-cn"  # Qoder CN and 千问办公 share this login.
 # messaging and shells stay off, as Codex's do (`prompts.BRAIN_CONFIG`).
 KEPT = ("WebSearch",)
 
+# Claude Code through its ACP adapter (`claude-agent-acp`), on the Claude login of this Mac's own `claude` command. Only for an owner who
+# names it in office.json or config.json themselves: it is never found, offered or picked by itself, because Anthropic lets no other
+# app offer a Claude login (code.claude.com/docs/en/legal-and-compliance). The adapter reads Claude Code's own records under ~/.claude.
+CLAUDE_HOME = HOME / ".claude"
+# The adapter and its version are named here only: `python3 office.py install-claude` puts it in Tako's own folder, without the copy of
+# `claude` it would bring (the one this Mac has is used), and its path below holds no version, so a newer one needs no other change.
+CLAUDE_ACP_PACKAGE = "@agentclientprotocol/claude-agent-acp@0.115.0"
+CLAUDE_ACP_FOLDER = RUNTIME / "claude-agent"
+CLAUDE_ACP = CLAUDE_ACP_FOLDER / "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+# A tier, not a version: Claude Code takes "sonnet" or "opus" to mean the newest of each. office.json's `model` changes it, a full name too.
+CLAUDE_MODEL = "sonnet"
+# What would put the turn on another account or bill than the owner's own `claude` login: a key, a relay, or the variables a Claude Code
+# that started this Tako passes down to what it runs.
+CLAUDE_UNSET = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE")
+
+
+def _claude_env():
+    """What the adapter and `claude` run with, taken away from this process's: a key, a relay, and anything a Claude Code above set."""
+    return {name: None for name in os.environ if name in CLAUDE_UNSET or name.startswith("CLAUDE_CODE_")} | {name: None for name in CLAUDE_UNSET}
+
 
 def sessions_folder():
     """Its real name: the agent finds a session again only by the folder it was made in, and /var and /private/var are one folder by two names."""
@@ -68,10 +89,26 @@ def _qoder_cli():
     return _newest((QODER_HOME / "bin/qoderclicn").glob("qoderclicn-*")) or (QWENWORK_CLI if os.access(QWENWORK_CLI, os.X_OK) else None)
 
 
+def _claude_cli():
+    """The `claude` command whose login the adapter uses: one on the PATH or in its usual places, else the copy the Claude app keeps."""
+    found = shutil.which("claude") or next((str(p) for p in (HOME / ".local/bin/claude", HOME / ".claude/local/claude", Path("/opt/homebrew/bin/claude"),
+                                                                Path("/usr/local/bin/claude")) if os.access(p, os.X_OK)), None)
+    if found:
+        return found
+    kept = [p for p in (HOME / "Library/Application Support/Claude/claude-code").glob("*/*/claude.app/Contents/MacOS/claude") if os.access(p, os.X_OK)]
+    return str(max(kept, key=lambda p: [int(n) for n in re.findall(r"\d+", p.parents[4].name)] or [0])) if kept else None
+
+
+def _node():
+    return shutil.which("node") or next((p for p in ("/opt/homebrew/bin/node", "/usr/local/bin/node") if os.access(p, os.X_OK)), None)
+
+
 AGENTS = {
     "workbuddy": {"name": "WorkBuddy", "app": "WorkBuddy"},
     "qoder": {"name": "Qoder", "app": "Qoder CN"},
     "qwenwork": {"name": "千问办公", "app": "千问办公"},
+    # Takes its tools, system prompt and model with each session, in its own dialect of ACP's `_meta`; never in `installed()`: see CLAUDE_HOME.
+    "claude": {"name": "Claude", "app": "Claude Code", "model": CLAUDE_MODEL, "per_session": "claudeCode"},
 }
 
 
@@ -97,7 +134,10 @@ def current():
         found = CONFIG.get("office") if isinstance(CONFIG.get("office"), dict) else None
     if not found or found.get("agent") not in AGENTS:
         return None
-    return {**AGENTS[found["agent"]], "id": found["agent"], **({"cli": found["cli"]} if found.get("cli") else {})}
+    # An agent that takes a model takes the owner's own (a tier such as "sonnet", or a full name); the others are on the model their own app is set to.
+    known = AGENTS[found["agent"]]
+    model = {"model": str(found.get("model") or known["model"])} if "model" in known else {}
+    return {**known, "id": found["agent"], **model, **({"cli": found["cli"]} if found.get("cli") else {})}
 
 
 def save(agent):
@@ -115,6 +155,11 @@ def command(found, *, tools):
     keep = KEPT if tools else ()
     if found.get("cli"):  # A stand-in: told which agent it plays, nothing else.
         return [found["cli"], "--acp", "--plays", found["id"], *(["--keep", *keep] if keep else [])], {}, RUNTIME / "office-agent"
+    if found["id"] == "claude":
+        # Its tools, model and system prompt go with each session (`session_meta`); here only which `claude` to run, on its own login.
+        env = _claude_env() | {"CLAUDE_CODE_EXECUTABLE": _claude_cli() or "claude", "CLAUDE_AGENT_ACP_PROTOCOL": "v1"}
+        # `--acp` means nothing to it; it is how Tako's watcher and `end_agents` know an agent of Tako's own.
+        return [_node() or "node", str(CLAUDE_ACP), "--acp"], env, CLAUDE_HOME
     if found["id"] == "workbuddy":
         # Its own copy of node, as the desktop app runs it; a folder of Tako's own for its records, so nothing lands in the owner's WorkBuddy.
         home = RUNTIME / "workbuddy-agent"
@@ -131,10 +176,34 @@ def command(found, *, tools):
     return [cli, "--acp", "--setting-sources", "project", "--tools", *(keep or ("",))], {}, QODER_HOME
 
 
+def session_meta(found, system, tools):
+    """What a session is made with beyond ACP's own fields, for an agent that takes its tools, settings, model and system prompt per session (the
+    Agent SDK's options, under the agent's own key): none of its own tools but the web search, none of the owner's own settings, hooks, plugins
+    or instructions for it, and only Tako's MCP server."""
+    dialect = found.get("per_session")
+    if not dialect:
+        return {}
+    keep = list(KEPT) if tools else []
+    options = {"tools": keep, "allowedTools": keep + (["mcp__tako"] if tools else []), "settingSources": [], "extraArgs": {"strict-mcp-config": None},
+               **({"model": found["model"]} if found.get("model") else {})}
+    return {"_meta": {dialect: {"options": options}, **({"systemPrompt": system} if system else {})}}
+
+
 def problem(found):
     """What stands between this agent and a first answer, in the owner's words, or ''. Read from disk: nothing is sent anywhere."""
     if found.get("cli"):
         return "" if os.access(found["cli"], os.X_OK) else f"找不到 {found['name']}。"
+    if found["id"] == "claude":
+        cli = _claude_cli()
+        if not (cli and _node() and CLAUDE_ACP.exists()):
+            return "这台 Mac 上没找到 Claude Code 和它的 ACP 适配器。"
+        try:
+            said = subprocess.run([cli, "auth", "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+                                  env=_environment(_claude_env())).stdout
+            logged_in = json.loads(said).get("loggedIn")
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            return ""  # No answer is no evidence of a missing login; the first turn will say.
+        return "" if logged_in else "Claude Code 还没登录。在终端里运行 claude auth login 登录一次，再点一次。"
     if found["id"] == "workbuddy":
         if "workbuddy" not in installed():
             return "这台 Mac 上没找到 WorkBuddy。装好并登录后再选它。"
@@ -161,6 +230,8 @@ def stale_login(found):
     """The agent turned a turn away for its login. What to do about it, in one sentence."""
     if found["id"] == "workbuddy":
         return "WorkBuddy 的登录要刷新了：打开一次 WorkBuddy，它会自己刷新，然后再说一次。"
+    if found["id"] == "claude":
+        return "Claude Code 的登录过期了：在终端里运行 claude auth login 重新登录，然后再说一次。"
     return f"{found['name']} 的登录过期了：打开 {found['app']} 重新登录，然后再说一次。"
 
 
@@ -206,7 +277,7 @@ def end_agents():
                 command = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout
             except (OSError, subprocess.SubprocessError):
                 continue
-            if "--acp" in command and ("--setting-sources" in command or "--plays" in command):
+            if "--acp" in command and ("--setting-sources" in command or "--plays" in command or str(CLAUDE_ACP_FOLDER) in command):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(int(pid), 9)
     with contextlib.suppress(OSError):
@@ -250,6 +321,11 @@ def ours(name):
     return name.startswith("mcp__tako__") or "(tako" in name or name in KEPT
 
 
+def _environment(changes):
+    """This process's environment with the agent's own changes: a None takes a variable away."""
+    return {k: v for k, v in {**os.environ, **changes}.items() if v is not None}
+
+
 class Agent:
     """One running copy of the agent, with one system prompt. JSON-RPC over its stdin and stdout, one message a line."""
 
@@ -261,6 +337,7 @@ class Agent:
         self.write_lock = asyncio.Lock()
         self.sessions = set()
         self.ready = None  # its start, which every thread asked for meanwhile waits on too
+        self.system, self.tools = None, False  # the system prompt and tools of its sessions, for an agent that takes them per session
         self.last_said = b""  # the end of what it said on stderr, in memory only, to tell why it went
 
     def why_gone(self):
@@ -273,7 +350,7 @@ class Agent:
         try:
             self.process = await asyncio.create_subprocess_exec(*self.argv, cwd=sessions_folder(), stdin=asyncio.subprocess.PIPE,
                                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                                                                limit=32 * 1024 * 1024, env={**os.environ, **self.env}, start_new_session=True)
+                                                                limit=32 * 1024 * 1024, env=_environment(self.env), start_new_session=True)
         except OSError as exc:
             raise RuntimeErrorCode("agent_missing") from exc
         _remember(self.process.pid, True)
@@ -431,8 +508,10 @@ class AcpRuntime:
         agent = self.agents.get(key)
         if agent is None or agent.dead:
             argv, env, _ = command(self.found, tools=tools)
-            argv = [*argv, *(["--system-prompt", developer_instructions] if developer_instructions else [])]
+            per_session = bool(self.found.get("per_session"))
+            argv = [*argv, *(["--system-prompt", developer_instructions] if developer_instructions and not per_session else [])]
             agent = self.agents[key] = Agent(self, argv, env)
+            agent.system, agent.tools = developer_instructions, tools
             agent.ready = asyncio.ensure_future(agent.start())
         try:
             await asyncio.shield(agent.ready)
@@ -470,7 +549,8 @@ class AcpRuntime:
         servers = [{"name": "tako", "command": sys.executable, "args": ["-I", str(HERE / "tako_mcp.py")],
                     "env": [{"name": "TAKO_TOOLS_SOCKET", "value": str(SOCKET)}, {"name": "TAKO_TOOLS_TOKEN", "value": token}]}] if tools else []
         try:
-            result = await agent.request("session/new", {"cwd": sessions_folder(), "mcpServers": servers}, timeout=120)
+            result = await agent.request("session/new", {"cwd": sessions_folder(), "mcpServers": servers,
+                                                          **session_meta(self.found, agent.system, agent.tools)}, timeout=120)
         except BaseException:
             self.tools_of.pop(token, None)
             raise
@@ -505,6 +585,15 @@ class AcpRuntime:
             result = await agent.request("session/prompt", {"sessionId": thread, "prompt": prompt}, timeout=None)
             stop = (result or {}).get("stopReason")
             said = (self.turns.get(thread) or {}).get("text", "")
+            spent = (result or {}).get("usage")
+            if isinstance(spent, dict) and spent.get("totalTokens"):
+                # What the turn spent, as Codex reports it; `used` from the last update is how full the context is now.
+                cost = (self.turns.get(thread) or {}).get("cost")
+                self.emit(thread, "thread/tokenUsage/updated", turnId=turn, tokenUsage={
+                    "last": {"inputTokens": (self.turns.get(thread) or {}).get("used") or spent.get("inputTokens"),
+                             "cachedInputTokens": spent.get("cachedReadTokens"), "outputTokens": spent.get("outputTokens")},
+                    "total": {"totalTokens": spent["totalTokens"]}, **({"costUsd": cost} if cost is not None else {}),
+                    **({"limits": (self.turns.get(thread) or {})["limits"]} if (self.turns.get(thread) or {}).get("limits") else {})})
             if stop == "cancelled":
                 status = "interrupted"
             elif stop == "refusal" and not said.strip():
@@ -616,6 +705,12 @@ class AcpRuntime:
                 query = (update.get("rawInput") or {}).get("query") or update.get("title") or ""
                 self.emit(thread, "item/started", turnId=turn["id"], item={"type": "webSearch", "id": update.get("toolCallId"), "query": str(query)})
         elif kind == "usage_update" and update.get("used"):
+            if isinstance(update.get("cost"), dict) and update["cost"].get("amount") is not None:
+                turn["cost"] = update["cost"]["amount"]  # what the same turn would cost on the API, the only measure Claude Code gives
+            turn["used"] = update["used"]
+            windows = ((update.get("_meta") or {}).get("_claude/rateLimit") or {}).get("unifiedWindows") or {}
+            if windows:  # how much of the plan's own limits is used, as Claude Code is told it: numbers only
+                turn["limits"] = {name: (value or {}).get("utilization") for name, value in windows.items() if isinstance(value, dict)}
             self.emit(thread, "thread/tokenUsage/updated", turnId=turn["id"], tokenUsage={"last": {"inputTokens": update["used"]}, "total": {"totalTokens": update["used"]}})
 
     def permission(self, params):
@@ -708,6 +803,13 @@ class AcpRuntime:
             writer.close()
 
 
+def install_claude():
+    """For an owner who wants Claude Code as the brain on this Mac: the adapter, in Tako's own folder. Nothing else is installed."""
+    CLAUDE_ACP_FOLDER.mkdir(parents=True, exist_ok=True)
+    npm = shutil.which("npm") or "/opt/homebrew/bin/npm"
+    subprocess.run([npm, "install", "--prefix", str(CLAUDE_ACP_FOLDER), "--omit=optional", "--no-fund", "--no-audit", CLAUDE_ACP_PACKAGE], check=True)
+
+
 def brain_runtime(on_request):
     """Codex, unless the owner chose an office agent as the brain."""
     found = current()
@@ -716,3 +818,7 @@ def brain_runtime(on_request):
     from first_run import find_codex
     from codex_runtime import CodexRuntime
     return CodexRuntime(find_codex() or "codex", on_request=on_request)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["install-claude"]:
+    install_claude()

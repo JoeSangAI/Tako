@@ -363,7 +363,7 @@ class Hands:
         return result
 
     async def _tool(self, name, args, job):
-        job.call_waiting = None
+        job.call_waiting, job.calls_came = None, job.calls_came + 1
         job.tools_running += 1
         job.status = "working"
         try:

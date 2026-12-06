@@ -3058,6 +3058,19 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["text"] for e in events], ["一条要点", "下课"], "notes stay where the class was asked for")
         self.assertEqual(self.tako.events, [])
 
+    async def test_a_long_tool_heard_before_its_announcement_is_not_taken_for_a_call_that_never_came(self):
+        """An office agent says it is calling a tool and calls it in the same breath; a fill that takes minutes must not end the agent."""
+        job = self.turns.Job(None, [], None)
+
+        async def slow(name, args, job):
+            return {"success": True, "contentItems": [{"type": "inputText", "text": "排着"}]}
+        self.tako._run_tool = slow
+        await self.tako._tool("fill_input", {"text": "草稿", "chat": "某人"}, job)
+        self.tako._note_step(job, {"type": "dynamicToolCall", "tool": "fill_input", "arguments": {"chat": "某人"}})
+        self.assertIsNone(job.call_waiting, "the call came: nothing is waiting")
+        self.tako._note_step(job, {"type": "dynamicToolCall", "tool": "look_at_window", "arguments": {}})
+        self.assertIsNotNone(job.call_waiting, "one said and not yet come is still watched")
+
     async def test_a_slow_file_doesnt_stop_everything_else(self):
         folder = self.outputs.make_output_dir(self.window)
         source, copy = self.home / "原.pptx", folder / "副本.pptx"
@@ -3349,6 +3362,40 @@ class QoderAsTheBrain(Base):
         seen = self.tako.until(lambda s: s.get("error"), "the reason")
         self.assertIn("Qoder", seen["error"])
         self.assertIn("登录", seen["error"])
+
+
+class ClaudeAsTheBrain(Base):
+    """Claude Code through its ACP adapter, only because the owner named it: its own tools, settings and plugins off, the model picked per session."""
+    config = {"office": {"agent": "claude", "cli": "{home}/bin/agent"}}
+
+    def news(self):
+        return [row for row in self.tako.codex("request") if row.get("agent") and row["method"] == "session/new"]
+
+    def test_tools_model_and_prompt_go_with_each_session(self):
+        self.tako.ask("你好")
+        self.tako.until(lambda s: "好的" in "".join(self.tako.said(s)), "an answer")
+        self.assertFalse([row for row in self.tako.codex("started") if row.get("agent") and "--system-prompt" in row["args"]], "the prompt goes with the session")
+        brains = [row["params"] for row in self.news() if row["params"]["mcpServers"]]
+        self.assertTrue(brains, "the owner's turn has Tako's tools")
+        options = brains[0]["_meta"]["claudeCode"]["options"]
+        self.assertEqual(options["tools"], ["WebSearch"], "of Claude Code's own tools only the web search")
+        self.assertEqual(options["settingSources"], [], "none of the owner's Claude settings, hooks or plugins")
+        self.assertIn("mcp__tako", options["allowedTools"])
+        self.assertEqual(options["model"], "sonnet")
+        self.assertIn("Tako", brains[0]["_meta"]["systemPrompt"])
+        for row in self.news():
+            if not row["params"]["mcpServers"]:
+                self.assertEqual(row["params"]["_meta"]["claudeCode"]["options"]["tools"], [], "a throwaway thread has no tools at all")
+
+    def test_what_a_turn_spent_is_counted(self):
+        self.tako.ask(steps({"spend": [5000, 0.042]}, {"say": "算好了"}))
+        self.tako.until(lambda s: "算好了" in "".join(self.tako.said(s)), "an answer")
+        metrics = self.tako.home / "metrics.jsonl"
+        turns = lambda: [json.loads(line) for line in metrics.read_text().splitlines() if '"turn"' in line] if metrics.exists() else []
+        self.tako.until(lambda s: turns(), "a metric line")
+        line = turns()[-1]
+        self.assertEqual((line["model"], line["input"], line["cached"], line["output"], line["total"], line["cost_usd"]), ("sonnet", 5000, 5000, 200, 5300, 0.042))
+        self.assertEqual((line["limit_five_hour"], line["limit_seven_day"]), (0.05, 0.6), "how much of the plan's limits is used")
 
 
 DINGTALK = "com.alibaba.DingTalkMac"

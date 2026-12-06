@@ -1175,6 +1175,46 @@ class AnOfficeAgentsOwnTools(unittest.TestCase):
         argv, _, _ = self.office.command({"id": "qoder"}, tools=False)
         self.assertEqual(argv[argv.index("--tools") + 1:], [""])
 
+    def test_claude_is_only_ever_the_owners_own_choice_on_their_own_login(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            claude = pathlib.Path(folder, "claude")
+            claude.write_text("#!/bin/sh\n")
+            claude.chmod(0o755)
+            with patch.object(self.office.shutil, "which", lambda name: str(claude) if name == "claude" else None):
+                self.assertNotIn("claude", self.office.installed(), "never found, offered or picked by itself: Anthropic lets no other app offer a Claude login")
+                argv, env, _ = self.office.command({"id": "claude", "model": "sonnet"}, tools=True)
+        self.assertTrue(argv[1].endswith("claude-agent-acp/dist/index.js"))
+        self.assertIn("--acp", argv, "so Tako's watcher ends it when Tako goes")
+        self.assertEqual(env["CLAUDE_CODE_EXECUTABLE"], str(claude))
+        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"):
+            self.assertIsNone(env[name], "not a key or a relay: the owner's own login")
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x", "HOME": os.environ.get("HOME", "")}):
+            self.assertNotIn("ANTHROPIC_API_KEY", self.office._environment(env))
+        meta = self.office.session_meta({**self.office.AGENTS["claude"], "id": "claude", "model": "opus"}, "你是 Tako", tools=False)["_meta"]
+        self.assertEqual((meta["claudeCode"]["options"]["tools"], meta["claudeCode"]["options"]["allowedTools"]), ([], []))
+        self.assertEqual(meta["claudeCode"]["options"]["model"], "opus")
+        self.assertEqual(self.office.session_meta({**self.office.AGENTS["qoder"], "id": "qoder"}, "x", tools=True), {}, "the others take theirs on the command line")
+
+    def test_a_newer_claude_or_model_needs_no_change_here(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            kept = pathlib.Path(folder, "Library/Application Support/Claude/claude-code")
+            for version in ("2.1.335", "2.1.40", "2.10.2"):
+                cli = kept / version / "abc123/claude.app/Contents/MacOS/claude"
+                cli.parent.mkdir(parents=True)
+                cli.write_text("#!/bin/sh\n")
+                cli.chmod(0o755)
+            with patch.object(self.office, "HOME", pathlib.Path(folder)), patch.object(self.office.shutil, "which", lambda name: None):
+                self.assertIn("/2.10.2/", self.office._claude_cli(), "the newest the Claude app keeps, whatever it is called")
+            with patch.object(self.office, "FILE", pathlib.Path(folder, "office.json")):
+                self.office.FILE.write_text(json.dumps({"agent": "claude", "model": "claude-sonnet-9"}))
+                found = self.office.current()
+                self.office.FILE.write_text(json.dumps({"agent": "claude"}))
+                self.assertEqual(self.office.current()["model"], "sonnet", "a tier by default, which Claude Code keeps on its newest model")
+        options = self.office.session_meta(found, "x", tools=True)["_meta"]["claudeCode"]["options"]
+        self.assertEqual(options["model"], "claude-sonnet-9", "any model the owner names goes as it is")
+
     # Behavioral check: run a process and verify its actual write permissions.
     def test_the_sandbox_writes_only_where_it_is_told(self):
         inside = tempfile.mkdtemp(prefix="tako-inside-")

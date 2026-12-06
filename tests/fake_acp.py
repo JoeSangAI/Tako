@@ -12,6 +12,7 @@ in its own text as @@[...steps...]@@, as for `fake_codex.py`; with no steps it s
   {"pause": seconds}             waits
   {"die": true}                  the process goes away
   {"usage": n}                   reports n tokens used
+  {"spend": [n, usd]}            reports n tokens of context and what the turn cost, as Claude Code's adapter does, and the turn's usage with its answer
 $FAKE_CODEX_HOME/agent_dies_on_start ("n" or "always", then a line for stderr): it goes away while making a session.
 Everything is written to $FAKE_CODEX_LOG, one JSON object per line.
 """
@@ -85,6 +86,7 @@ def run_prompt(ident, session, text):
     found = re.findall(r"@@(\[.*?\])@@", text.split("\n\n")[-1], re.S)
     steps = json.loads(found[-1]) if found else [{"say": "好的"}]
     stop = cancels[session] = threading.Event()
+    spent = None
     for step in steps:
         if stop.is_set():
             break
@@ -124,8 +126,13 @@ def run_prompt(ident, session, text):
             os._exit(1)
         elif "usage" in step:
             update(session, sessionUpdate="usage_update", used=step["usage"], size=200000)
+        elif "spend" in step:
+            used, usd = step["spend"]
+            update(session, sessionUpdate="usage_update", used=used, size=1000000, _meta={"_claude/rateLimit": {"unifiedWindows": {"five_hour": {"utilization": 0.05}, "seven_day": {"utilization": 0.6}}}})
+            update(session, sessionUpdate="usage_update", used=used, size=1000000, cost={"amount": usd, "currency": "USD"})
+            spent = {"inputTokens": 10, "outputTokens": 200, "cachedReadTokens": used, "cachedWriteTokens": 90, "totalTokens": used + 300}
     cancels.pop(session, None)
-    send({"id": ident, "result": {"stopReason": "cancelled" if stop.is_set() else "end_turn"}})
+    send({"id": ident, "result": {"stopReason": "cancelled" if stop.is_set() else "end_turn", **({"usage": spent} if spent else {})}})
 
 
 def handle(message):

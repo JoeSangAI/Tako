@@ -38,10 +38,17 @@ def fetch_desk(today):
     return "\n".join(lines)[:4000]
 
 
+def brain_model():
+    """The model the owner's turns ran on, for metrics.jsonl: an office agent's own when one is the brain."""
+    agent = office.current()
+    return (agent.get("model") or agent["id"]) if agent else main_model()
+
+
 def usage_fields(usage):
     last = (usage or {}).get("last") or {}
     return {"input": last.get("inputTokens"), "cached": last.get("cachedInputTokens"), "output": last.get("outputTokens"),
-            "total": ((usage or {}).get("total") or {}).get("totalTokens")}
+            "total": ((usage or {}).get("total") or {}).get("totalTokens"), **({"cost_usd": usage["costUsd"]} if (usage or {}).get("costUsd") is not None else {}),
+            **{f"limit_{name}": share for name, share in ((usage or {}).get("limits") or {}).items() if isinstance(share, (int, float))}}
 
 
 # What the goo acts out while a step runs: a fixed word for each kind of step, never anything from the step itself.
@@ -90,6 +97,8 @@ class Job:
         self.partial, self.steps, self.trouble = "", [], ""  # trouble: why it isn't moving, in the owner's words
         self.act = ""  # what kind of thing the step under way is, in the fixed words of ACTS: what the goo acts out
         self.stopping, self.call_waiting, self.tools_running = False, None, 0
+        # Tool calls the model said it was making, and the ones that came: an agent says and calls in the same breath, so either may be heard first.
+        self.calls_said, self.calls_came = 0, 0
         self.first_text, self.usage, self.pictures = None, None, 0
         self.refused = {}  # (tool, what it said) -> times this turn
         self.uploads_allowed = set()  # sites the owner said yes to sending files to, in this job (Hands._upload_page)
@@ -522,7 +531,7 @@ class Turns:
             if not answer:
                 self.entrusted.settle_ask(job, "", "")
             # Fixed words and numbers only: which way threads were split, standing or a limb and why, and whether the thread began with this turn.
-            note_metric(kind="turn", model=main_model(), seconds=round(time.time() - began, 1), first_text=round(job.first_text - began, 1) if job.first_text else None, steps=len(job.steps),
+            note_metric(kind="turn", model=brain_model(), seconds=round(time.time() - began, 1), first_text=round(job.first_text - began, 1) if job.first_text else None, steps=len(job.steps),
                         brain=job.standing, path="own" if PER_CONVERSATION else "shared", cold=job.cold, limb=brain.limb or None,
                         threads=sum(1 for other in self.brains.values() if other.thread), **usage_fields(job.usage))
             self.feedback.count("turn", time.time() - began)
@@ -656,7 +665,7 @@ class Turns:
             answer, usage = await self._ask_reader(thread, text)
         finally:
             await runtime.let_go(thread)  # A long-running app makes many of these; none should stay loaded.
-        note_metric(kind=kind, model=light_model(), seconds=round(time.time() - began, 1), **usage_fields(usage))
+        note_metric(kind=kind, model=brain_model() if office.current() else light_model(), seconds=round(time.time() - began, 1), **usage_fields(usage))
         return answer
 
     async def _ask_reader(self, thread, text):
@@ -778,7 +787,9 @@ class Turns:
         elif kind == "mcpToolCall":
             label = "用了 " + str(item.get("tool") or item.get("server") or "工具")
         elif kind == "dynamicToolCall":
-            job.call_waiting = time.time()
+            job.calls_said += 1
+            if job.calls_said > job.calls_came:
+                job.call_waiting = time.time()
             label = STEP_NAMES.get(item.get("tool"), str(item.get("tool")))
             args = item.get("arguments") or {}
             if isinstance(args, str):
