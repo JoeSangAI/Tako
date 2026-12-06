@@ -1,6 +1,14 @@
 # 换大脑前先跑的基线
 
-Tako 的大脑可以换：主人自己的 Codex 登录、`provider.py` 里任何讲 Responses 的服务商，或 `office.py` 里的 ACP 智能体（WorkBuddy、Qoder、千问办公，以及主人自己在 `office.json` 里写上的 Claude Code）。换哪一个都只改那一处配置，上面的 Tako 不变。新大脑够不够用，就跑这三件真窗口的事，和以前的成绩比。
+Tako 的大脑可以换：主人自己的 Codex 登录、`provider.py` 里任何讲 Responses 的服务商，或 `office.py` 里的 ACP 智能体（WorkBuddy、Qoder、千问办公，以及主人自己写上的 Claude Code）。换哪一个都只改 Tako 文件夹里的 `brain.json` 这一个文件（`brain.py`），上面的 Tako 不变：
+
+```
+{"kind": "codex", "model": "<模型>"}
+{"kind": "provider", "preset": "qwen", "key": "<key>", "model": "<模型>"}
+{"kind": "acp", "agent": "claude", "model": "sonnet", "light_model": "haiku"}
+```
+
+`light_model` 给开场白、笔记这类一次性的小活用，省额度；不写就和 `model` 一样。新大脑够不够用，就跑这三件真窗口的事，和以前的成绩比。
 
 ```
 scripts/baseline.py --label <这次的大脑> --read-window "<要读的窗口>" --deck <一份 .key>

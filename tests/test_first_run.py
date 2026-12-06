@@ -16,6 +16,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "Sources/brain"))
 sys.path.insert(0, str(ROOT / "Sources/brain/vendor"))
+import brain  # noqa: E402
 import first_run  # noqa: E402
 import office  # noqa: E402
 import provider  # noqa: E402
@@ -84,7 +85,8 @@ class LoginStep(unittest.TestCase):
         self.addCleanup(setattr, first_run, "_installed", real)
         first_run._serves.clear()
         # Never this Mac's own key or settings.
-        for module, name, value in ((provider, "FILE", self.home / "provider.json"), (provider, "CONFIG", {}), (office, "FILE", self.home / "office.json"), (office, "CONFIG", {})):
+        legacy = (("acp", self.home / "office.json"), ("provider", self.home / "provider.json"))
+        for module, name, value in ((brain, "FILE", self.home / "brain.json"), (brain, "LEGACY", legacy), (brain, "CONFIG", {}), (office, "CONFIG", {})):
             self.addCleanup(setattr, module, name, getattr(module, name))
             setattr(module, name, value)
         self.companion = Companion()
@@ -241,7 +243,7 @@ class OwnKey(unittest.TestCase):
         self.assertEqual(self.setup.state()["step"], "login")
         self.assertTrue(self.setup.use_key("deepseek", "  sk-good  "))
         self.assertEqual(self.checked, [("deepseek", "sk-good")])
-        self.assertEqual(oct(provider.FILE.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(oct(brain.FILE.stat().st_mode & 0o777), "0o600")
         self.assertEqual(self.companion.submitted, ["start_over"])
         seen = self.setup.state()
         self.assertEqual((seen["step"], seen["service"]), ("ready", "deepseek"))  # Not logged in to ChatGPT, and no need to be.
@@ -249,7 +251,7 @@ class OwnKey(unittest.TestCase):
 
     def test_a_wrong_key_says_so_and_keeps_nothing(self):
         self.assertFalse(self.setup.use_key("qwen", "wrong"))
-        self.assertFalse(provider.FILE.exists())
+        self.assertIsNone(provider.current())
         self.assertEqual(self.companion.submitted, [])
         self.assertEqual(self.setup.state()["error"], "这个 key 不对，或者已经停用了。")
 
@@ -269,13 +271,13 @@ class OwnKey(unittest.TestCase):
     def test_back_to_chatgpt_forgets_the_key(self):
         self.setup.use_key("deepseek", "sk-good")
         self.setup.use_login()
-        self.assertFalse(provider.FILE.exists())
+        self.assertIsNone(provider.current())
         self.assertEqual(self.setup.state()["step"], "login")
 
     def test_a_key_kept_in_the_owners_own_env_file(self):
         env = self.home / "keys.env"
         env.write_text('OTHER=x\nexport DEEPSEEK_API_KEY="sk-from-file"\n')
-        provider.CONFIG = {"provider": {"preset": "deepseek", "key_file": f"{env}#DEEPSEEK_API_KEY", "model": "deepseek-v4-pro"}}
+        brain.CONFIG = {"provider": {"preset": "deepseek", "key_file": f"{env}#DEEPSEEK_API_KEY", "model": "deepseek-v4-pro"}}
         found = provider.current()
         self.assertEqual((found["key"], found["model"], found["base_url"]), ("sk-from-file", "deepseek-v4-pro", "https://api.deepseek.com/v1"))
         self.assertEqual(self.setup.state()["step"], "ready")
@@ -357,7 +359,7 @@ class OfficeLogin(unittest.TestCase):
         provider.save("deepseek", "sk-old")
         self.assertTrue(self.setup.use_office("workbuddy"))
         self.assertEqual(self.companion.submitted, ["start_over"])
-        self.assertFalse(provider.FILE.exists(), "one brain at a time")
+        self.assertIsNone(provider.current(), "one brain at a time")
         first_run._installed = lambda: []
         seen = self.setup.state()
         self.assertEqual((seen["step"], seen["service"]), ("ready", "workbuddy"))
@@ -366,7 +368,7 @@ class OfficeLogin(unittest.TestCase):
         self.workbuddy_logged_in(days=-1)
         self.assertFalse(self.setup.use_office("workbuddy"))
         self.assertIn("打开一次 WorkBuddy", self.setup.state()["error"])
-        self.assertFalse(office.FILE.exists())
+        self.assertIsNone(office.current())
         self.assertEqual(self.companion.submitted, [])
 
     def test_never_logged_in_says_so(self):
@@ -385,7 +387,7 @@ class OfficeLogin(unittest.TestCase):
 
     def test_not_on_this_mac_is_not_offered(self):
         self.assertFalse(self.setup.use_office("qwenwork"))
-        self.assertFalse(office.FILE.exists())
+        self.assertIsNone(office.current())
 
     def test_a_turn_turned_away_brings_the_step_back_and_trying_again_starts_afresh(self):
         self.workbuddy_logged_in()
@@ -420,7 +422,7 @@ class OfficeLogin(unittest.TestCase):
     def test_nothing_logged_in_is_the_one_simple_step(self):
         self.setup.adopt = True
         self.assertEqual(self.settled()["step"], "login")
-        self.assertFalse(office.FILE.exists())
+        self.assertIsNone(office.current())
 
     def test_the_owners_own_choice_is_never_overridden(self):
         self.workbuddy_logged_in()
@@ -432,7 +434,7 @@ class OfficeLogin(unittest.TestCase):
         self.workbuddy_logged_in()
         self.setup.use_office("workbuddy")
         self.setup.use_login()
-        self.assertFalse(office.FILE.exists())
+        self.assertIsNone(office.current())
         self.assertEqual(self.setup.state()["step"], "login")
 
     def test_a_key_replaces_the_office_agent(self):
@@ -550,7 +552,7 @@ class CodexOnlyWhenNeeded(unittest.TestCase):
 
     def test_a_key_is_kept_then_codex_goes_in_and_it_is_ready(self):
         self.assertTrue(self.setup.use_key("deepseek", "sk-good"))
-        self.assertTrue(provider.FILE.exists(), "the key is kept first")
+        self.assertTrue(provider.current(), "the key is kept first")
         self.assertEqual(self.setup.state()["step"], "install")
         seen = self.until(lambda s: not s["busy"], "the install done")
         self.assertEqual((seen["step"], seen.get("service")), ("ready", "deepseek"))
@@ -643,7 +645,7 @@ class ModelSettings(unittest.TestCase):
         self.assertEqual(self.setup.state()["current"], "DeepSeek")
         self.companion.submitted.clear()
         self.setup.next_step()
-        self.assertFalse(provider.FILE.exists())
+        self.assertIsNone(provider.current())
         seen = self.setup.state()
         self.assertEqual((seen["step"], seen.get("service")), ("ready", None))
         self.assertEqual(self.companion.submitted, ["start_over"])
@@ -652,7 +654,7 @@ class ModelSettings(unittest.TestCase):
         self.setup.use_key("deepseek", "sk-good")
         self.setup.choose()
         self.setup.next_step()
-        self.assertFalse(provider.FILE.exists())
+        self.assertIsNone(provider.current())
         self.until(lambda s: s.get("link"), "the login page")
         (self.bin / "authorized").write_text("")
         self.assertEqual(self.until(lambda s: not s["busy"], "the end")["step"], "ready")

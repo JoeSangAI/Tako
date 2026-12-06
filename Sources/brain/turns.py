@@ -38,10 +38,12 @@ def fetch_desk(today):
     return "\n".join(lines)[:4000]
 
 
-def brain_model():
-    """The model the owner's turns ran on, for metrics.jsonl: an office agent's own when one is the brain."""
+def brain_model(light=False):
+    """The model a turn ran on, for metrics.jsonl: an office agent's own when one is the brain. `light`: a throwaway thread's."""
     agent = office.current()
-    return (agent.get("model") or agent["id"]) if agent else main_model()
+    if agent:
+        return (light and agent.get("light_model")) or agent.get("model") or agent["id"]
+    return light_model() if light else main_model()
 
 
 def usage_fields(usage):
@@ -665,7 +667,7 @@ class Turns:
             answer, usage = await self._ask_reader(thread, text)
         finally:
             await runtime.let_go(thread)  # A long-running app makes many of these; none should stay loaded.
-        note_metric(kind=kind, model=brain_model() if office.current() else light_model(), seconds=round(time.time() - began, 1), **usage_fields(usage))
+        note_metric(kind=kind, model=brain_model(light=True), seconds=round(time.time() - began, 1), **usage_fields(usage))
         return answer
 
     async def _ask_reader(self, thread, text):

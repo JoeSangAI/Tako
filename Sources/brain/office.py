@@ -4,7 +4,7 @@ Each ships a command-line agent that speaks ACP (Agent Client Protocol). `AcpRun
 them into ACP, so everything above it goes on talking Codex: threads, turns, their events and the requests made of `on_request`.
 The agent's own tools are all switched off; the model gets Tako's tools over MCP (`tako_mcp.py`, which comes back here through a socket
 only this process can open) and Codex's command and file change as `codex_tools.py` does them. A session is a thread.
-Tako never reads their tokens. What the owner picked lives in `office.json`; whether its login is good is read from disk, at no cost.
+Tako never reads their tokens. What the owner picked lives in `brain.json` (`brain.py`); whether its login is good is read from disk, at no cost.
 """
 from __future__ import annotations
 
@@ -24,11 +24,11 @@ import uuid
 from collections import defaultdict, deque
 from pathlib import Path
 
+import brain
 import codex_tools
 from codex_runtime import RuntimeErrorCode
 from settings import CONFIG, HERE, OWNER, RUNTIME
 
-FILE = RUNTIME / "office.json"
 SESSIONS = RUNTIME / "office-sessions"  # The folder every session runs in, so the agent's own record of them can be found and cleared.
 HOME = Path.home()
 
@@ -53,7 +53,7 @@ QODER_HOME = HOME / ".qoder-cn"  # Qoder CN and 千问办公 share this login.
 KEPT = ("WebSearch",)
 
 # Claude Code through its ACP adapter (`claude-agent-acp`), on the Claude login of this Mac's own `claude` command. Only for an owner who
-# names it in office.json or config.json themselves: it is never found, offered or picked by itself, because Anthropic lets no other
+# names it in brain.json or config.json themselves: it is never found, offered or picked by itself, because Anthropic lets no other
 # app offer a Claude login (code.claude.com/docs/en/legal-and-compliance). The adapter reads Claude Code's own records under ~/.claude.
 CLAUDE_HOME = HOME / ".claude"
 # The adapter and its version are named here only: `python3 office.py install-claude` puts it in Tako's own folder, without the copy of
@@ -61,7 +61,7 @@ CLAUDE_HOME = HOME / ".claude"
 CLAUDE_ACP_PACKAGE = "@agentclientprotocol/claude-agent-acp@0.115.0"
 CLAUDE_ACP_FOLDER = RUNTIME / "claude-agent"
 CLAUDE_ACP = CLAUDE_ACP_FOLDER / "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
-# A tier, not a version: Claude Code takes "sonnet" or "opus" to mean the newest of each. office.json's `model` changes it, a full name too.
+# A tier, not a version: Claude Code takes "sonnet" or "opus" to mean the newest of each. brain.json's `model` changes it, a full name too.
 CLAUDE_MODEL = "sonnet"
 # What would put the turn on another account or bill than the owner's own `claude` login: a key, a relay, or the variables a Claude Code
 # that started this Tako passes down to what it runs.
@@ -127,27 +127,23 @@ def installed():
 
 def current():
     """The office agent Tako uses instead of Codex, or None. Always on the model its own app is set to. A `cli` is only for the tests' stand-in."""
-    found = None
-    with contextlib.suppress(OSError, ValueError):
-        found = json.loads(FILE.read_text())
-    if not isinstance(found, dict):
-        found = CONFIG.get("office") if isinstance(CONFIG.get("office"), dict) else None
-    if not found or found.get("agent") not in AGENTS:
+    found = brain.current()
+    if found["kind"] != "acp" or found.get("agent") not in AGENTS:
         return None
     # An agent that takes a model takes the owner's own (a tier such as "sonnet", or a full name); the others are on the model their own app is set to.
     known = AGENTS[found["agent"]]
     model = {"model": str(found.get("model") or known["model"])} if "model" in known else {}
+    if model and found.get("light_model"):  # throwaway threads (greetings, notes, feedback) on a cheaper tier, as Codex's `light_model`
+        model["light_model"] = str(found["light_model"])
     return {**known, "id": found["agent"], **model, **({"cli": found["cli"]} if found.get("cli") else {})}
 
 
 def save(agent):
-    FILE.parent.mkdir(parents=True, exist_ok=True)
-    FILE.write_text(json.dumps({"agent": agent}))
+    brain.save({"kind": "acp", "agent": agent})
 
 
 def forget():
-    with contextlib.suppress(OSError):
-        FILE.unlink()
+    brain.leave("acp")
 
 
 def command(found, *, tools):
@@ -185,7 +181,7 @@ def session_meta(found, system, tools):
         return {}
     keep = list(KEPT) if tools else []
     options = {"tools": keep, "allowedTools": keep + (["mcp__tako"] if tools else []), "settingSources": [], "extraArgs": {"strict-mcp-config": None},
-               **({"model": found["model"]} if found.get("model") else {})}
+               **({"model": found["model"] if tools else found.get("light_model") or found["model"]} if found.get("model") else {})}
     return {"_meta": {dialect: {"options": options}, **({"systemPrompt": system} if system else {})}}
 
 

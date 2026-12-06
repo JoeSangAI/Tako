@@ -1207,13 +1207,44 @@ class AnOfficeAgentsOwnTools(unittest.TestCase):
                 cli.chmod(0o755)
             with patch.object(self.office, "HOME", pathlib.Path(folder)), patch.object(self.office.shutil, "which", lambda name: None):
                 self.assertIn("/2.10.2/", self.office._claude_cli(), "the newest the Claude app keeps, whatever it is called")
-            with patch.object(self.office, "FILE", pathlib.Path(folder, "office.json")):
-                self.office.FILE.write_text(json.dumps({"agent": "claude", "model": "claude-sonnet-9"}))
+            import brain
+            with patch.object(brain, "FILE", pathlib.Path(folder, "brain.json")):
+                brain.FILE.write_text(json.dumps({"kind": "acp", "agent": "claude", "model": "claude-sonnet-9"}))
                 found = self.office.current()
-                self.office.FILE.write_text(json.dumps({"agent": "claude"}))
+                brain.FILE.write_text(json.dumps({"kind": "acp", "agent": "claude"}))
                 self.assertEqual(self.office.current()["model"], "sonnet", "a tier by default, which Claude Code keeps on its newest model")
         options = self.office.session_meta(found, "x", tools=True)["_meta"]["claudeCode"]["options"]
         self.assertEqual(options["model"], "claude-sonnet-9", "any model the owner names goes as it is")
+        light = {**found, "light_model": "haiku"}
+        self.assertEqual(self.office.session_meta(light, "x", tools=False)["_meta"]["claudeCode"]["options"]["model"], "haiku", "a throwaway thread on the cheaper tier")
+        self.assertEqual(self.office.session_meta(light, "x", tools=True)["_meta"]["claudeCode"]["options"]["model"], "claude-sonnet-9")
+        self.assertEqual(self.office.session_meta(found, "x", tools=False)["_meta"]["claudeCode"]["options"]["model"], "claude-sonnet-9", "none named: the same model")
+
+    def test_one_file_says_which_brain_and_what_came_before_it_still_counts(self):
+        import brain, provider
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            home = pathlib.Path(folder)
+            legacy = (("acp", home / "office.json"), ("provider", home / "provider.json"))
+            with patch.object(brain, "FILE", home / "brain.json"), patch.object(brain, "LEGACY", legacy), patch.object(brain, "CONFIG", {}):
+                self.assertEqual(brain.current(), {"kind": "codex"})
+                (home / "provider.json").write_text(json.dumps({"preset": "qwen", "key": "k"}))
+                (home / "office.json").write_text(json.dumps({"agent": "qoder"}))
+                self.assertEqual(self.office.current()["id"], "qoder", "an office agent picked before comes first, as it did")
+                self.assertIsNone(provider.current())
+                provider.save("qwen", "k2")
+                self.assertEqual((provider.current()["model"], self.office.current()), (provider.PRESETS["qwen"]["model"], None), "one brain at a time")
+                self.assertFalse((home / "office.json").exists() or (home / "provider.json").exists(), "nothing older can win over brain.json")
+                self.assertEqual(oct((home / "brain.json").stat().st_mode & 0o777), "0o600", "a key may be in it")
+                brain.FILE.write_text(json.dumps({"kind": "provider", "preset": "deepseek", "key": "k", "model": "deepseek-next"}))
+                self.assertEqual(provider.model(), "deepseek-next", "a newer model is one word in the one file")
+                provider.forget()
+                self.assertEqual(brain.current(), {"kind": "codex"})
+                brain.FILE.write_text(json.dumps({"kind": "codex", "model": "gpt-next", "light_model": "gpt-next-mini"}))
+                self.assertEqual((provider.model(), provider.light_model()), ("gpt-next", "gpt-next-mini"))
+                self.office.save("workbuddy")
+                self.office.forget()
+                self.assertEqual(brain.current(), {"kind": "codex"})
 
     # Behavioral check: run a process and verify its actual write permissions.
     def test_the_sandbox_writes_only_where_it_is_told(self):

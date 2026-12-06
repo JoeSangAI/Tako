@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The same three window jobs for whichever brain Tako runs on, so a new model is judged against the ones before it. See docs/BASELINE.md.
 
-Run against the Tako that is running now (its brain is what config.json, provider.json or office.json picks):
+Run against the Tako that is running now (its brain is what brain.json picks: brain.py):
   scripts/baseline.py --label sonnet --read-window "<a window to read>" --deck <a .key file> [--chat <a chat to fill>]
 Each job goes through the `tako` command like any agent's hand-over. Results are appended to baseline.jsonl in Tako's own folder: numbers,
 fixed words and the label only, never what a window, deck or answer said. Nothing is ever sent: the fill job only fills, and Tako refuses to send.

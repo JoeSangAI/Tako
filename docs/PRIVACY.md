@@ -90,12 +90,11 @@ Tako 测试版会回传匿名的错误和使用统计，帮作者找到大家共
 - `work/`：每件事干活时的草稿：截图、脚本、中间文件、改稿副本。一周后自动删掉。
 - `greetings.json`：每个软件备用的开场白和黏过的次数，以及微信对话当天那批开场白。
 - `backups/`：替换文件前的备份，30 天后自动移到废纸篓。旧版的 `asked.json`、`conversations.json` 升级时写进对话记录，原文件也放在这里。
-- `provider.json`：你填的模型 key 和服务商，只有你本人能读（权限 600），只在启动 Codex 时交给它；改回 ChatGPT 登录就删掉。
+- `brain.json`：Tako 用哪个大脑，只有你本人能读（权限 600）：ChatGPT 登录的 Codex（可写模型名）、你填 key 的服务商（含 key，只在启动 Codex 时交给它），或办公智能体（只有名字和模型，没有令牌）。换一个就整份改写，旧版的 `provider.json`、`office.json` 第一次写它时并进来并删掉。
 - `config.json`、`about-me.md`：你自己写的设置和背景（可选）。
 - `inbox/`：你粘贴进面板的图片，下次启动时清空。
 - `panel.log`、`server.err`：这次运行的诊断记录（动作、软件的 bundle id、报错位置），不含窗口内容和你说的话；`panel.log` 每次启动清空。
 - `codex-state/`：Tako 专用的 Codex 状态库，每次启动重建。
-- `office.json`：你选了用哪个办公智能体登录（只有名字，没有令牌）；改回 ChatGPT 或填 key 就删掉。
 - `office-sessions/`、`workbuddy-agent/`、`office-tools.sock`：办公智能体运行的文件夹、WorkBuddy 智能体自己的设置和缓存、Tako 把工具交给它的本机通道（只有你本人能打开）。
 
 按一下右 ⌥ 开始说话时使用系统语音识别，并强制要求本机识别；当前语言或设备不支持时改用打字。音频只在内存中处理，不写文件、不交给联网识别；识别出的文字在再次按右 ⌥ 或回车交代后，和打字一样发给你选的模型并进入对话记录。

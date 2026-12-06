@@ -1,19 +1,17 @@
 """Bring your own key: a model service other than a ChatGPT login, reached through the same Codex.
 
 Codex talks to any service that speaks OpenAI's Responses API; nothing else in Tako changes with it. The key the owner typed in
-the panel lives in `provider.json` (0600) on this Mac and reaches Codex only as an environment variable of its own process.
+the panel lives in `brain.json` (0600, `brain.py`) on this Mac and reaches Codex only as an environment variable of its own process.
 """
 from __future__ import annotations
 
 import contextlib
 import json
-import os
 import subprocess
 from pathlib import Path
 
-from settings import CONFIG, LIGHT_MODEL, MODEL, RUNTIME
-
-FILE = RUNTIME / "provider.json"
+import brain
+from settings import LIGHT_MODEL, MODEL
 ENV = "TAKO_PROVIDER_KEY"
 # All of them answer OpenAI's Responses API, which is all Codex speaks. `page` is where the owner makes a key.
 # DeepSeek and Qwen were run through Tako's scenes; Kimi and GLM only by their documentation until someone with a key tries.
@@ -45,14 +43,10 @@ def _key(found):
 
 def current():
     """The service Tako uses instead of a ChatGPT login, or None. What the panel saved comes before config.json."""
-    found = None
-    with contextlib.suppress(OSError, ValueError):
-        found = json.loads(FILE.read_text())
-    if not isinstance(found, dict):
-        found = CONFIG.get("provider") if isinstance(CONFIG.get("provider"), dict) else None
-    if not found:
+    found = brain.current()
+    if found["kind"] != "provider":
         return None
-    merged = {**PRESETS.get(found.get("preset"), {}), **{k: v for k, v in found.items() if v}}
+    merged = {**PRESETS.get(found.get("preset"), {}), **{k: v for k, v in found.items() if v and k != "kind"}}
     if not merged.get("base_url") or not merged.get("model"):
         return None
     return {**merged, "key": _key(merged)}
@@ -60,12 +54,18 @@ def current():
 
 def model():
     found = current()
-    return found["model"] if found else MODEL
+    if found:
+        return found["model"]
+    own = brain.current()  # the owner's Codex: a model named in brain.json, else config.json's
+    return (own.get("model") if own["kind"] == "codex" else None) or MODEL
 
 
 def light_model():
     found = current()
-    return (found.get("light_model") or found["model"]) if found else LIGHT_MODEL
+    if found:
+        return found.get("light_model") or found["model"]
+    own = brain.current()
+    return (own.get("light_model") or own.get("model") if own["kind"] == "codex" else None) or LIGHT_MODEL
 
 
 def codex_args(found=None):
@@ -146,13 +146,8 @@ def check(service, key, base_url="", model=""):
 def save(service, key, base_url="", model=""):
     """A known service keeps only its name and the key; anything else keeps where it is and which model."""
     found = {"preset": service, "key": key} if service in PRESETS else {"name": "中转站", "base_url": address(base_url), "model": model.strip(), "key": key}
-    FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as out:
-        json.dump(found, out, ensure_ascii=False)
-    os.chmod(FILE, 0o600)
+    brain.save({"kind": "provider", **found})
 
 
 def forget():
-    with contextlib.suppress(OSError):
-        FILE.unlink()
+    brain.leave("provider")
