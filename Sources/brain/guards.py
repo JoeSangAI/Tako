@@ -172,7 +172,14 @@ def named_paths(words):
 
 def plain_command(command):
     """The command itself, without the shell wrapper Codex runs it in."""
-    return re.sub(r"^\S*(?:ba|z)?sh -l?c\s+", "", str(command or "")).strip("'\"")
+    text = str(command or "")
+    wrapped = re.match(r"^\S*(?:ba|z)?sh -l?c\s+", text)
+    if not wrapped:
+        return text  # Nothing wrapped: the command's own quotes are its own, and a command that ends in one stays readable.
+    inner = text[wrapped.end():]
+    # Only the wrapper's own pair of quotes comes off. Taking every quote at either end left a command that ends in a quote of its own
+    # (`ssh build-box "sqlite3 'x' 'select 1'"`) without its closing quote, so it could no longer be read and had to be asked about.
+    return inner[1:-1] if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "'\"" else inner
 
 
 SCRIPT_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|--[^\n]*|#[^\n]*|\(\*.*?\*\)', re.S)
@@ -267,12 +274,87 @@ def overwritten_paths(command, cwd=""):
 
 
 SEPARATORS = {";", "&", "&&", "|", "||", "|&"}
+# What is left of a redirection once the words are cut: >, >>, <, >|, &> and >& (after an optional file number).
+REDIRECT = re.compile(r"^[<>&|]+$")
+# A here-document's body is text for the command that reads it; these run what they are given to read.
+RUNS_WHAT_IT_READS = {"sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "eval", "source", ".", "xargs", "ssh"}
+HERE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _quoted_out(text):
+    """The command as the shell sees it outside quotes, same length as the command: what single quotes protect becomes spaces, and so
+    does what double quotes protect, except a backtick or $( in them, which still runs."""
+    seen, quote, at = [], "", 0
+    while at < len(text):
+        ch = text[at]
+        if quote:
+            if ch == "\\" and quote == '"' and at + 1 < len(text):
+                seen.append("  ")
+                at += 2
+                continue
+            if ch == quote:
+                quote = ""
+                seen.append(ch)
+            elif quote == "'" or not (ch == "`" or text.startswith("$(", at)):
+                seen.append(" ")
+            else:
+                seen.append(ch)
+        elif ch in "'\"":
+            quote = ch
+            seen.append(ch)
+        else:
+            seen.append(ch)
+        at += 1
+    return "".join(seen)
+
+
+def _without_here_documents(text):
+    """The command with the body of every here-document taken away: it is text for the command that reads it, never a command of this
+    shell. None when what reads it runs it (a shell, xargs, ssh), or when a body never ends."""
+    if "<<" not in text:
+        return text
+    lines, kept, at = text.split("\n"), [], 0
+    while at < len(lines):
+        line = lines[at]
+        bodies = []
+        for found in HERE.finditer(_quoted_out(line)):  # a << inside quotes is somebody's text
+            real = HERE.match(line, found.start())
+            reader = re.split(r"[;&|`]", _quoted_out(line[:found.start()]))[-1].split()
+            if real is None or (reader and reader[0] in RUNS_WHAT_IT_READS):
+                return None
+            bodies.append((real.group(2) or real.group(3) or real.group(4), bool(real.group(1))))
+        kept.append(line)
+        at += 1
+        for delimiter, tabs in bodies:
+            while at < len(lines) and (lines[at].lstrip("\t") if tabs else lines[at]) != delimiter:
+                at += 1
+            if at == len(lines):
+                return None  # the body never ends: nothing here can be read for sure
+            at += 1
+    return "\n".join(kept)
+
+
+def _without_redirects(args):
+    """A command's arguments without where it sends its output or reads its input: those are writes the backup already covers, not
+    things it deletes (`rm -rf r 2>/dev/null` deletes r and nothing else)."""
+    kept, at = [], 0
+    while at < len(args):
+        word = args[at]
+        if REDIRECT.match(word):
+            at += 2  # the redirection and the file it names
+        elif word.isdigit() and at + 1 < len(args) and REDIRECT.match(args[at + 1]):
+            at += 3  # 2> file
+        else:
+            kept.append(word)
+            at += 1
+    return kept
 
 
 def _segments(text):
     """A command cut into its simple commands: (name, arguments, the separator before, the one after). None when it can't be read for sure:
-    substitutions, subshells and here-documents run what the words don't show."""
-    if re.search(r"[`()]|<<", text):
+    substitutions and subshells run what the words don't show, and so does a here-document that a shell reads."""
+    text = _without_here_documents(text)
+    if text is None or re.search(r"[`()]", _quoted_out(text)):
         return None
     try:
         lexer = shlex.shlex(text.replace("\n", ";"), posix=True, punctuation_chars=";&|<>")
@@ -285,7 +367,7 @@ def _segments(text):
         if token not in SEPARATORS:
             segment.append(token)
             continue
-        found.append((segment[0] if segment else "", segment[1:], before, token))
+        found.append((segment[0] if segment else "", _without_redirects(segment[1:]), before, token))
         segment, before = [], token
     return found
 
