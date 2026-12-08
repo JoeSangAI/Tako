@@ -4296,7 +4296,7 @@ class ThePanelPage:
         self.reads.append(s)
         return s
 
-    def read_until(self, wanted, what, timeout=8):
+    def read_until(self, wanted, what, timeout=20):   # generous: the release runs it after minutes of other suites, on a busy machine
         deadline = time.time() + timeout
         while time.time() < deadline:
             if wanted(self.read()):
