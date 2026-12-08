@@ -4,6 +4,7 @@
 // An outfit is worn, not stuck on: it is cut from the goo's own skin, moves with it and brings a few habits of its own.
 // The corgi is after a real one, so it has that dog's looks and no tail: it wags its back end instead.
 // The whale girl goes with a DeepSeek key (Wardrobe.swift, Whale.swift): her face, apron, tail and water, from the drawing of her.
+// Christmas is in Christmas.swift: a velvet hat with a bell, a scarf, and fairy lights on the strands.
 // What an outfit may change, so every outfit holds in every state Tako is in (stuck on a window, on its panel, held up,
 // on the floor): the colour and light of the goo, the face, pieces pinned to the skin that squash and swing with it, and
 // things that come and go with what Tako is doing. Never the body: no limbs of its own, no shape of its own for being stuck
@@ -40,6 +41,8 @@ final class Costume {
     // in front of everything, the whale girl's: what Tako holds out for her (her order pad), and her pictures in the air
     // (water, hearts), each frame from these pools
     let props = (0..<2).map { _ in CALayer() }, sprites = (0..<18).map { _ in CALayer() }
+    // the Christmas outfit's own pieces (Christmas.swift)
+    let yule = Yule()
     var propsUsed = 0, spritesUsed = 0
     var layers: [CAShapeLayer] { [ears, earsInner, hoodMask, furMask, cover, fold, stitch, trim, blush, tongue, tongueLine, mouthIn, mouthTongue, lip] }
     var furFor: CGFloat = 0   // the radius the fur pattern was made for
@@ -142,6 +145,7 @@ final class Costume {
     func clear() {
         for layer in layers { layer.path = nil }
         for layer in [apronArt, tailArt, spoutArt] + props + sprites { layer.isHidden = true }
+        yule.clear()
         drops = []
         splashes = []
         hearts = []
@@ -225,6 +229,7 @@ final class Costume {
         guard outfit != nil else { return false }
         let now = goo.clock
         if now - dressAt < 2 || now - swishAt < 1.5 || now - pettedAt < 1.3 || now - rainbowAt < 2.5 || (isWhale && goo.spoutHeight() > 0.01) { return true }
+        if isSanta && yule.busy(now) { return true }
         if !bubbles.isEmpty || !sputter.isEmpty || !splashes.isEmpty || !hearts.isEmpty || !drops.isEmpty { return true }
         return abs(tailLiftV) > 0.01 || abs(swayV) > 0.01 || earV.contains { abs($0) > 0.01 } || abs(swim) > 0.001
     }
@@ -243,6 +248,7 @@ extension Goo {
         k.lastClock = clock
         k.wagPhase += k.wagSpeed * dt
         k.lastV = v
+        if k.isSanta { placeLights() }   // the strands sway on their own, and the bulbs on them
     }
 
     /// Everything the outfit is drawn from; the clock goes in whenever any part of it moves by itself.
@@ -264,7 +270,7 @@ extension Goo {
         switch outfit.id {
         case "corgi": drawCorgi(skin, dt)
         case "whale": drawWhale(skin, dt)
-        default: drawSanta(dt)
+        default: drawYule(skin, dt)
         }
         k.lastV = v
     }
@@ -272,7 +278,7 @@ extension Goo {
     /// Being stroked on the head (the cursor resting on it): a corgi melts, eyes shut, ears back, tongue out, its back end going;
     /// the whale girl blushes, a heart floats up and her tail flutters.
     func pet() {
-        guard costume.isCorgi || costume.isWhale, !sleeping, mode != .grabbed, !dizzy else { return }
+        guard costume.isCorgi || costume.isWhale || costume.isSanta, !sleeping, mode != .grabbed, !dizzy else { return }
         costume.pettedAt = clock
         happyUntil = max(happyUntil, clock + 0.3)
     }
@@ -425,31 +431,5 @@ extension Goo {
             k.tongueLine.lineWidth = max(0.5, r * 0.025)
             k.tongueLine.path = line
         } else { k.tongue.path = nil; k.tongueLine.path = nil }
-    }
-
-    /// A red hat on top of the head, its tip hanging over to one side and swinging, white fur round the brim and a pompom.
-    func drawSanta(_ dt: CGFloat) {
-        let k = costume, r = radius, ring = smoothedSkin(), n = Goo.count
-        for layer in [k.ears, k.earsInner, k.hoodMask, k.furMask, k.fold, k.stitch, k.blush, k.tongue, k.tongueLine] { layer.path = nil }
-        k.spring(&k.sway, &k.swayV, to: clamp(-v.x / 900, -0.45, 0.45), k: 190, damping: 9, dt)
-        let top = ring[n * 3 / 4], s = rotate((ring[n * 6 / 7] - ring[n * 9 / 14]).unit, k.sway * 0.35), u = V(s.y, -s.x)
-        func P(_ a: CGFloat, _ b: CGFloat) -> CGPoint { L(top + s * (a * r) + u * (b * r)) }
-        let cone = CGMutablePath(), fur = CGMutablePath()
-        let tipA = 1.0 - k.sway * 0.9, tipB = 0.72 + abs(k.sway) * 0.2
-        cone.move(to: P(-0.86, -0.3))
-        cone.addCurve(to: P(tipA, tipB), control1: P(-0.7, 0.9), control2: P(0.2, 1.4))
-        cone.addCurve(to: P(0.86, -0.3), control1: P(0.55, 0.9), control2: P(0.75, 0.4))
-        cone.closeSubpath()
-        func dot(_ a: CGFloat, _ b: CGFloat, _ rx: CGFloat, _ ry: CGFloat) {
-            let q = P(a, b)
-            fur.addEllipse(in: CGRect(x: q.x - rx * r, y: q.y - ry * r, width: rx * r * 2, height: ry * r * 2))
-        }
-        for i in 0...6 {
-            let a = -0.86 + CGFloat(i) * (1.72 / 6)
-            dot(a, -0.33 - 0.06 * (1 - a * a), 0.2, 0.17)
-        }
-        dot(tipA, tipB, 0.21, 0.21)
-        k.cover.path = cone
-        k.trim.path = fur
     }
 }

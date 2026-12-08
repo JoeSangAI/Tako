@@ -262,6 +262,7 @@ final class Goo {
         swirl.lineCap = .round
         for layer in [gloss, eyeL, eyeR, eyeShadeL, eyeShadeR, pupilL, pupilR, sparkleL, sparkleR, swirl, lidL, lidR, mouth] { root.addSublayer(layer) }
         costume.attach(behind: liquid, over: liquid)
+        costume.yule.attach(root, above: outline)   // the Christmas hat covers the goo's own edge
         costume.onWear = { [unowned self] _ in self.showOff() }
         propInk.fillColor = goo
         propLight.fillColor = NSColor.white.cgColor
@@ -404,7 +405,7 @@ final class Goo {
 
     /// Just put something on: it shows it off, with a corgi's dash if it has the room, the whale girl's splash and spout, otherwise a happy hop.
     func showOff() {
-        if costume.isWhale { dressUp() } else if costume.isCorgi && mode == .free && settled { startZoomies() } else { celebrate() }
+        if costume.isWhale { dressUp() } else if costume.isSanta { yuleDressUp() } else if costume.isCorgi && mode == .free && settled { startZoomies() } else { celebrate() }
     }
 
     /// Zoomies: a few fast runs to and fro along whatever it stands on.

@@ -158,6 +158,35 @@ func renderShowcaseFrames(to directory: String) throws {
         print("Rendered the walk to \(directory)")
         return
     }
+    // `--showcase-yule`: the Christmas outfit in each of its moments (Christmas.swift), on the floor and stuck on a window.
+    if CommandLine.arguments.contains("--showcase-yule") {
+        func stick() {
+            stage(V(789, 155)); host.target = (id: 1, frame: CGRect(x: 36, y: 49, width: 730, height: 415))
+            goo.mode = .attached; goo.handHome = nil; goo.stuck = [true, true, true]
+            goo.anchor = [V(766, 128), V(766, 155), V(766, 182)]
+            for _ in 0..<480 { goo.step(1.0 / 240); goo.draw() }
+        }
+        stage(V(800, 280)); advance(1.5); try save("y01-idle")
+        goo.act = "think"; advance(1.2); try save("y02-think")
+        goo.act = "run"; advance(0.6); try save("y03-chase-a"); advance(0.25); try save("y03-chase-b")
+        goo.act = "trouble"; advance(1.0); try save("y04-trouble")
+        goo.act = ""; advance(0.5); goo.celebrate(); goo.costume.yule.flashAt = goo.clock; advance(0.12); try save("y05-done-a"); advance(0.3); try save("y05-done-b")
+        advance(2.5)
+        goo.costume.pettedAt = goo.clock; goo.happyUntil = goo.clock + 0.3; advance(0.1); try save("y06-petted")
+        advance(2)
+        goo.sleeping = true; advance(1.5); goo.costume.yule.snowCap.removeAllAnimations(); goo.costume.yule.snowCap.opacity = 1; try save("y07-asleep")
+        goo.sleeping = false; advance(0.12); try save("y08-shaking")
+        advance(2)
+        stage(V(800, 280)); goo.v = V(-500, 0); advance(0.05); try save("y09-moving")
+        stage(V(800, 280)); goo.v.y = -300; goo.settled = false; advance(0.3); try save("y10-hop")
+        stick(); try save("y11-stuck")
+        goo.act = "run"; advance(0.5); try save("y12-stuck-working")
+        goo.act = ""; advance(0.6); try save("y13-stuck-dark", dark: true)
+        goo.radius = 15; stick(); try save("y14-real-stuck")
+        stage(V(800, 280)); advance(1.2); try save("y15-real-floor")
+        print("Rendered the Christmas frames to \(directory)")
+        return
+    }
     advance(0.3); try save("01-empty")
     goo.carrying = true
     advance(1); try save("02-holding")

@@ -122,7 +122,7 @@ extension Goo {
     /// Everything the body's own outline is drawn from: the skin, where it stands, the lean the whale girl's head takes.
     var bodyKey: [CGFloat] {
         var key: [CGFloat] = [c.x, c.y, radius, lean, leanDir.x, leanDir.y, surface, settled ? 1 : 0, mode == .free ? 1 : 0, onDark ? 1 : 0,
-                              costume.isWhale ? 1 : 0, costume.isCorgi ? 1 : 0, costume.dressed, screenRect.minX, screenRect.maxY]
+                              costume.isWhale ? 1 : 0, costume.isCorgi ? 1 : 0, costume.isSanta ? 1 : 0, costume.dressed, screenRect.minX, screenRect.maxY]
         for p in ring { key.append(p.x); key.append(p.y) }
         return key.map { ($0 * 256).rounded() }
     }

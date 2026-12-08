@@ -19,6 +19,10 @@ CASES = [
     ("occasions", "", (2026, 11, 25), "-"),               # a ChatGPT login: only the days
     ("occasions", "", (2026, 11, 5), "corgi"),
     ("occasions", "", (2026, 12, 24), "santa"),
+    ("occasions", "", (2026, 12, 18), "santa"),           # the week of Christmas
+    ("occasions", "", (2026, 12, 10), "-"),               # in the menu already, not worn by itself yet
+    ("santa", "", (2026, 12, 10), "santa"),
+    ("santa", "", (2026, 12, 7), "-"),                    # before its first day nobody knows it exists
     ("occasions", "qwen", (2026, 11, 25), "-"),           # another service has no outfit of its own
     ("occasions", "custom", (2026, 11, 5), "corgi"),
     ("none", "deepseek", (2026, 11, 25), "-"),            # chosen in the menu: that is what it wears

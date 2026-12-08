@@ -15,7 +15,9 @@ struct Outfit {
         Outfit(id: "corgi", name: "柯基帽", debut: day(2026, 11, 4), wornOn: { within($0, from: day(2026, 11, 4), days: 14) },
                primary: NSColor(srgbRed: 0.91, green: 0.6, blue: 0.29, alpha: 1), inner: NSColor(srgbRed: 0.99, green: 0.76, blue: 0.72, alpha: 1),
                light: NSColor(srgbRed: 1, green: 0.97, blue: 0.91, alpha: 1)),
-        Outfit(id: "santa", name: "圣诞帽", debut: day(2026, 12, 20), wornOn: { $0.month == 12 && (20...26).contains($0.day ?? 0) },
+        // Christmas (Christmas.swift): a velvet hat with a bell, a knitted scarf, and fairy lights on the strands. In the menu
+        // from the start of Advent; worn by itself the week of Christmas.
+        Outfit(id: "santa", name: "圣诞装", debut: day(2026, 12, 8), wornOn: { $0.month == 12 && (18...26).contains($0.day ?? 0) },
                primary: NSColor(srgbRed: 0.84, green: 0.12, blue: 0.14, alpha: 1), inner: .clear,
                light: NSColor(srgbRed: 1, green: 0.99, blue: 0.97, alpha: 1)),
         // The DeepSeek whale girl (Tako swallowed her and wears her skin): a black whale's tail, a white lace apron with a
