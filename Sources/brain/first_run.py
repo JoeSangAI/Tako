@@ -46,6 +46,7 @@ class Setup:
         self.checked = 0.0
         self.broken = ""       # What Codex can't read in its own settings file; no login gets past that.
         self.link = ""         # The page the browser should be on, in case it didn't open.
+        self.signing_in = None  # an office agent's own sign-in while it runs (`_sign_in`)
         self.login = None      # The `codex login` still waiting for the browser
         self.cancelled = False
         self.starting = threading.Lock()
@@ -100,7 +101,7 @@ class Setup:
             problem = self.office_problem(agent)
             if problem or self.office_refused:
                 return {"step": "office", "busy": False, "error": self.failed or problem or office.stale_login(agent).replace("然后再说一次", "然后点“再试一次”"),
-                        "office": agent["id"], "name": agent["name"], "offices": self.offices()}
+                        "office": agent["id"], "name": agent["name"], "offices": self.offices(), **({"action": act} if (act := office.sign_in_action(agent)) else {})}
             return {"step": "ready", "busy": False, "error": "", "service": agent["id"], **({"found": self.found} if self.found else {})}
         codex = find_codex()
         if (not codex and _installed()) or (codex and self.outdated):
@@ -184,6 +185,9 @@ class Setup:
         self.logged_in, self.checked = False, 0.0
         self.key_refused = bool(provider.current())
         self.office_refused = bool(office.current())
+        if office.current():
+            office.refused(office.current())
+            self.office_seen = (0.0, None, "")  # not the half-minute-old answer: the panel is about to ask
 
     def use_office(self, agent):
         """An office agent on this Mac as the brain, only from the panel's button. Its login is read first, at no cost, and kept only if it is good."""
@@ -193,6 +197,8 @@ class Setup:
             return False
         found = {**office.AGENTS[agent], "id": agent}
         problem = self.office_problem(found, fresh=True)
+        if problem and office.sign_in_action(found) and not self.working:
+            return self._sign_in(agent, picked=True)
         if problem:
             self.failed, self.failed_for = problem, agent
             self._count("failed.office")
@@ -257,6 +263,8 @@ class Setup:
                 if agent and not self.office_problem(agent, fresh=True):
                     self.failed, self.office_refused = "", False
                     self.companion.submit(self.companion.start_over())
+                elif agent and office.sign_in_action(agent):
+                    self._sign_in(agent["id"])
                 elif agent:
                     self.failed = ""
             elif step == "config":
@@ -265,8 +273,36 @@ class Setup:
                 self.working, self.failed, self.failed_for = step, "", ""
                 threading.Thread(target=self._run, args=(step,), daemon=True).start()
 
+    def _sign_in(self, agent, picked=False):
+        """An office agent that signs in by itself (WorkBuddy): the browser opens on its own sign-in, and a good one starts the agent afresh. `picked`: from the
+        first card, where the owner chose it, so what it replaces goes as it does when a login that was already good is picked."""
+        self.working, self.failed, self.failed_for, self.link = "login", "", "", ""
+        self.signing_in = office.WorkBuddyLogin(on_url=lambda url: setattr(self, "link", url))
+        threading.Thread(target=self._run_sign_in, args=(agent, picked, self.signing_in), daemon=True).start()
+        return True
+
+    def _run_sign_in(self, agent, picked, signing_in):
+        done = False
+        try:
+            done = signing_in.run()
+            if done:
+                office.save(agent)
+                if picked:
+                    provider.forget()
+                self.failed, self.office_refused, self.key_refused, self.choosing = "", False, False, False
+                self._count("ok.office_sign_in")
+            elif not signing_in.cancelled:
+                self.failed, self.failed_for = signing_in.failed, agent
+                self._count("failed.office_sign_in")
+        finally:
+            self.working, self.link, self.signing_in = None, "", None
+            self.office_seen = (0.0, None, "")
+            self.companion.submit(self.companion.start_over() if done else self.companion.warm())
+
     def cancel(self):
         """The owner changed their mind. The script npm puts in front of Codex and Codex itself both go, so nothing is left holding the login's port."""
+        if self.signing_in:
+            self.signing_in.cancel()
         process = self.login
         if process and process.poll() is None:
             self.cancelled = True

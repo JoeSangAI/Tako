@@ -1271,7 +1271,7 @@ function showNotice() {
     if (setup.error && !setup.busy) box.append(noticeLine(setup.step === 'office' ? 'body' : 'why', setup.error));
     if (!setup.busy) {
       if (setup.step === 'office') actions.append(button('改用 ChatGPT 登录', () => api('/setup/login', {}).then(setSetup)));
-      actions.append(button(words[2], () => api('/setup/next', {}).then(setSetup), true));
+      actions.append(button(setup.action || words[2], () => api('/setup/next', {}).then(setSetup), true));
       box.append(actions);
     }
     else if (setup.step === 'login') {

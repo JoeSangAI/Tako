@@ -35,7 +35,13 @@ HOME = Path.home()
 WORKBUDDY_APP = Path("/Applications/WorkBuddy.app")
 WORKBUDDY_CLI = WORKBUDDY_APP / "Contents/Resources/app.asar.unpacked/cli/bin/codebuddy"
 # The desktop app keeps its login here, and its command-line agent reads it from here too.
-WORKBUDDY_LOGIN = HOME / "Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info"
+_LOGIN_FILE = Path("Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info")
+WORKBUDDY_LOGIN = HOME / _LOGIN_FILE
+# What the desktop app does to that file (a new layout, a key only it holds) is its own business and changes with its versions. So the agent can
+# also be signed in on its own, by its own sign-in, in a home that is Tako's: it writes and reads that file itself and Tako never opens the tokens.
+WORKBUDDY_OWN = RUNTIME / "workbuddy-agent" / "home"
+WORKBUDDY_STATE = RUNTIME / "workbuddy-login.json"  # {"own": its own login is the one in use, "refused": when a turn was turned away for its login}
+WORKBUDDY_SIGN_IN = "WorkBuddy 要登录一次：点“登录一次”，在浏览器里确认，以后它升级了也不用再管。"
 # Every tool WorkBuddy's agent has of its own (2.137.1, and what 2.176.0 added). It has no way to switch them all off, only to refuse them
 # by name; anything newer that isn't named here still asks before it runs, and Tako refuses whatever isn't its own (`AcpRuntime.permission`).
 WORKBUDDY_TOOLS = ("Agent Read Write Edit Bash Glob Grep PowerShell EnterPlanMode ExitPlanMode TaskCreate TaskGet TaskUpdate TaskList WebFetch "
@@ -146,7 +152,41 @@ def forget():
     brain.leave("acp")
 
 
-def command(found, *, tools):
+def _wb_state():
+    with contextlib.suppress(OSError, ValueError):
+        state = json.loads(WORKBUDDY_STATE.read_text())
+        if isinstance(state, dict):
+            return state
+    return {}
+
+
+def _wb_keep(**changes):
+    state = {**_wb_state(), **changes}
+    WORKBUDDY_STATE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = WORKBUDDY_STATE.with_name(WORKBUDDY_STATE.name + ".tmp")
+    temporary.write_text(json.dumps({k: v for k, v in state.items() if v is not None}))
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, WORKBUDDY_STATE)
+
+
+def workbuddy_own():
+    """Whether WorkBuddy's agent runs on the login it made in Tako's own home rather than the one its desktop app keeps."""
+    return bool(_wb_state().get("own"))
+
+
+def refused(found):
+    """A turn was turned away for this agent's login, whatever the file looks like: it is not asked again on the same login, only signed in anew."""
+    if found["id"] == "workbuddy":
+        with contextlib.suppress(OSError):
+            _wb_keep(refused=time.time())
+
+
+def sign_in_action(found):
+    """What the panel's one button says when the agent's login is the thing in the way, or None for the ones that are signed in in their own app."""
+    return "登录一次" if found["id"] == "workbuddy" else None
+
+
+def command(found, *, tools, own=None):
     """How to start the agent: (argv, environment, the folder it keeps its records in). `tools` False: none at all, not even a search."""
     keep = KEPT if tools else ()
     if found.get("cli"):  # A stand-in: told which agent it plays, nothing else.
@@ -167,6 +207,9 @@ def command(found, *, tools):
                 "--setting-sources", "project", "--no-session-persistence", "--disallowedTools", *[t for t in WORKBUDDY_TOOLS if t not in keep]]
         # Without the last of these its agent hides tools that come from outside behind a search the model has to know to make.
         env = {"ELECTRON_RUN_AS_NODE": "1", "CODEBUDDY_CONFIG_DIR": str(home), "CODEBUDDY_DEFER_TOOL_LOADING": "false"}
+        if workbuddy_own() if own is None else own:
+            WORKBUDDY_OWN.mkdir(parents=True, exist_ok=True)
+            env["HOME"] = str(WORKBUDDY_OWN)  # where the agent looks for its login, and the only thing this changes for it
         return argv, env | ({"CODEBUDDY_FORCE_LITE_WB_BUNDLE": "1"} if desktop_only else {}), home
     cli = str(_qoder_cli() or QWENWORK_CLI)
     return [cli, "--acp", "--setting-sources", "project", "--tools", *(keep or ("",))], {}, QODER_HOME
@@ -203,12 +246,23 @@ def problem(found):
     if found["id"] == "workbuddy":
         if "workbuddy" not in installed():
             return "这台 Mac 上没找到 WorkBuddy。装好并登录后再选它。"
-        if not WORKBUDDY_LOGIN.exists() or WORKBUDDY_LOGIN.with_name(WORKBUDDY_LOGIN.name + ".logged-out").exists():
-            return "WorkBuddy 还没登录。打开 WorkBuddy 登录一次，再点一次。"
-        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
-            auth = json.loads(WORKBUDDY_LOGIN.read_text())["auth"]
+        own = workbuddy_own()
+        login = WORKBUDDY_OWN / _LOGIN_FILE if own else WORKBUDDY_LOGIN
+        if not login.exists() or (not own and login.with_name(login.name + ".logged-out").exists()):
+            return WORKBUDDY_SIGN_IN
+        refused_at = float(_wb_state().get("refused") or 0)
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError):
+            auth = json.loads(login.read_text())["auth"]
             if float(auth.get("refreshExpiresAt") or auth.get("expiresAt") or 0) / 1000 < time.time():
-                return "WorkBuddy 的登录过期了。打开一次 WorkBuddy 重新登录，再点一次。"
+                return "WorkBuddy 的登录过期了：点“登录一次”，在浏览器里确认一次就好。"
+            # Only what kind of thing the token is, never what it says: the desktop app can keep it in a form that only it can open
+            # (today an `$wbEncrypted` object where a string was), which no other process can use; whatever the form, that is told by not being text.
+            if not own and not isinstance(auth.get("accessToken"), str):
+                return WORKBUDDY_SIGN_IN
+        # A turn was turned away for this login whatever the file says. The desktop app writing it anew is the one thing that gives it another try;
+        # its own login only goes by signing in.
+        if refused_at and (own or login.stat().st_mtime <= refused_at):
+            return WORKBUDDY_SIGN_IN
         return ""
     cli = _qoder_cli()
     if not cli:
@@ -225,7 +279,7 @@ def problem(found):
 def stale_login(found):
     """The agent turned a turn away for its login. What to do about it, in one sentence."""
     if found["id"] == "workbuddy":
-        return "WorkBuddy 的登录要刷新了：打开一次 WorkBuddy，它会自己刷新，然后再说一次。"
+        return "WorkBuddy 的登录这边用不了了。点小章鱼打开面板，点“登录一次”，在浏览器里确认一次，然后再说一次。"
     if found["id"] == "claude":
         return "Claude Code 的登录过期了：在终端里运行 claude auth login 重新登录，然后再说一次。"
     return f"{found['name']} 的登录过期了：打开 {found['app']} 重新登录，然后再说一次。"
@@ -331,6 +385,69 @@ def acp_servers(tools=READ_ONLY_TOOLS):
 def _environment(changes):
     """This process's environment with the agent's own changes: a None takes a variable away."""
     return {k: v for k, v in {**os.environ, **changes}.items() if v is not None}
+
+
+class WorkBuddyLogin:
+    """WorkBuddy's own sign-in, run by its own agent (ACP `authenticate`) in Tako's home for it. The agent opens the browser, waits, and keeps
+    the login in its own way; nothing here reads it. Succeeds only when the agent says it is signed in, and from then on that login is the one in use."""
+    PATIENCE = 330  # its own wait for the browser is five minutes
+
+    def __init__(self, on_url=None):
+        self.on_url, self.process, self.failed, self.cancelled = on_url, None, "", False
+
+    def cancel(self):
+        self.cancelled = True
+        process = self.process
+        if process and process.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, 9)
+
+    def run(self):
+        import queue
+        import threading
+        argv, env, _ = command({"id": "workbuddy"}, tools=False, own=True)
+        try:
+            self.process = process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                                                      env=_environment(env), cwd=str(WORKBUDDY_OWN), start_new_session=True)
+        except OSError:
+            self.failed = "WorkBuddy 没能启动起来。确认它装好了，再点一次。"
+            return False
+        _remember(process.pid, True)
+        lines = queue.Queue()
+        threading.Thread(target=lambda: [lines.put(line) for line in process.stdout] or lines.put(None), daemon=True).start()
+        try:
+            for number, method, params in ((1, "initialize", {"protocolVersion": 1}), (2, "authenticate", {"methodId": "external"})):
+                process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n")
+                process.stdin.flush()
+            deadline = time.time() + self.PATIENCE
+            while time.time() < deadline and not self.cancelled:
+                try:
+                    line = lines.get(timeout=1)
+                except queue.Empty:
+                    continue
+                if line is None:
+                    break
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if message.get("method") == "_codebuddy.ai/authUrl" and self.on_url:
+                    self.on_url(str((message.get("params") or {}).get("authUrl") or ""))
+                elif message.get("id") == 2:
+                    if message.get("result") is not None and (WORKBUDDY_OWN / _LOGIN_FILE).exists():
+                        _wb_keep(own=True, refused=None)
+                        return True
+                    break
+            if not self.cancelled:
+                self.failed = ("等了五分钟，浏览器那边没有完成。再点一次“登录一次”。" if time.time() >= deadline
+                               else "WorkBuddy 没能完成登录，再点一次试试。")
+            return False
+        except (OSError, ValueError):
+            self.failed = "WorkBuddy 没能完成登录，再点一次试试。"
+            return False
+        finally:
+            self.cancel()
+            _remember(process.pid, False)
 
 
 class Agent:

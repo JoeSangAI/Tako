@@ -30,6 +30,8 @@ case "${1:-}" in
       fi
     done
     "$ROOT/scripts/check_public.sh"
+    # WorkBuddy updates itself and has changed what Tako depends on before: a real question, asked the way Tako asks it, before anything goes out.
+    "$ROOT/.build/python/bin/python3" -B "$ROOT/scripts/check_workbuddy.py" || { echo "WorkBuddy no longer answers the way Tako asks: nothing goes out (a login that is missing: scripts/check_workbuddy.py --sign-in)." >&2; exit 1; }
     rm -rf "$DIST"
     mkdir -p "$DIST"
     "$ROOT/scripts/build_app.sh" "$DIST/Tako.app" 2>/dev/null

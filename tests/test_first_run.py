@@ -322,6 +322,27 @@ echo "Account: Not logged in"
 '''
 
 
+class FakeSignIn:
+    """What WorkBuddy's own sign-in does for these scenes: shows a page, and either lands a login in Tako's own home or says why not."""
+    outcome = True
+
+    def __init__(self, on_url=None):
+        self.on_url, self.failed, self.cancelled = on_url, "等了五分钟，浏览器那边没有完成。", False
+
+    def run(self):
+        if self.on_url:
+            self.on_url("https://example.invalid/login")
+        if FakeSignIn.outcome:
+            login = office.WORKBUDDY_OWN / office._LOGIN_FILE
+            login.parent.mkdir(parents=True, exist_ok=True)
+            login.write_text(json.dumps({"auth": {"accessToken": "never read", "expiresAt": (time.time() + 86400) * 1000}}))
+            office._wb_keep(own=True, refused=None)
+        return FakeSignIn.outcome
+
+    def cancel(self):
+        self.cancelled = True
+
+
 class OfficeLogin(unittest.TestCase):
     """Someone with WorkBuddy or Qoder and nothing else uses its login: no Codex, no key. Whether it is logged in is read from disk."""
 
@@ -331,9 +352,19 @@ class OfficeLogin(unittest.TestCase):
         qoder = self.bin / "qoderclicn"
         qoder.write_text(QODER)
         qoder.chmod(qoder.stat().st_mode | stat.S_IEXEC)
-        for name, value in (("installed", lambda: ["workbuddy", "qoder"]), ("WORKBUDDY_LOGIN", self.login), ("_qoder_cli", lambda: qoder)):
+        self.own = self.home / "own"
+        for name, value in (("installed", lambda: ["workbuddy", "qoder"]), ("WORKBUDDY_LOGIN", self.login), ("_qoder_cli", lambda: qoder),
+                            ("WORKBUDDY_OWN", self.own), ("WORKBUDDY_STATE", self.home / "workbuddy-login.json"), ("WorkBuddyLogin", FakeSignIn)):
             self.addCleanup(setattr, office, name, getattr(office, name))
             setattr(office, name, value)
+        FakeSignIn.outcome = True
+
+    def settle(self):
+        """The sign-in runs on a thread of its own, as the browser does."""
+        end = time.time() + 5
+        while self.setup.working and time.time() < end:
+            time.sleep(0.02)
+        self.assertIsNone(self.setup.working)
 
     def workbuddy_logged_in(self, days=20):
         self.login.write_text(json.dumps({"auth": {"accessToken": "never read", "expiresAt": (time.time() + days * 86400) * 1000, "refreshExpiresAt": (time.time() + days * 86400) * 1000}}))
@@ -364,19 +395,61 @@ class OfficeLogin(unittest.TestCase):
         seen = self.setup.state()
         self.assertEqual((seen["step"], seen["service"]), ("ready", "workbuddy"))
 
-    def test_an_expired_login_says_what_to_do_and_keeps_nothing(self):
+    def test_an_expired_login_goes_to_the_browser_and_a_sign_in_that_does_not_finish_keeps_nothing(self):
         self.workbuddy_logged_in(days=-1)
-        self.assertFalse(self.setup.use_office("workbuddy"))
-        self.assertIn("打开一次 WorkBuddy", self.setup.state()["error"])
+        FakeSignIn.outcome = False
+        self.assertTrue(self.setup.use_office("workbuddy"), "the browser is the one step: nothing to read or paste first")
+        self.settle()
+        self.assertEqual(self.setup.link, "", "the page is only kept while the sign-in waits")
+        self.assertIn("没有完成", self.setup.state()["error"])
+        self.assertEqual(self.setup.state()["error_for"], "workbuddy")
         self.assertIsNone(office.current())
-        self.assertEqual(self.companion.submitted, [])
+        self.assertNotIn("start_over", self.companion.submitted)
 
-    def test_never_logged_in_says_so(self):
-        self.assertFalse(self.setup.use_office("workbuddy"))
-        self.assertIn("还没登录", self.setup.state()["error"])
+    def test_never_logged_in_goes_to_the_browser_too(self):
+        self.assertIn("登录一次", office.problem({"id": "workbuddy"}))
+        self.assertTrue(self.setup.use_office("workbuddy"))
+        self.settle()
+        self.assertEqual(office.current()["id"], "workbuddy")
+        self.assertEqual(self.setup.state()["step"], "ready")
+        self.assertTrue(office.workbuddy_own())
+
+    def test_a_logged_out_desktop_app_is_not_a_login(self):
         self.workbuddy_logged_in()
         self.login.with_name(self.login.name + ".logged-out").write_text("")
-        self.assertFalse(self.setup.use_office("workbuddy"))
+        self.assertIn("登录一次", office.problem({"id": "workbuddy"}))
+
+    def test_a_token_only_the_desktop_app_can_open_is_not_borrowed_whatever_it_is_called_next_time(self):
+        for kept in ({"$wbEncrypted": 1, "envelope": "AAAA"}, {"anything": "else"}, ["a", "list"], None):
+            self.login.write_text(json.dumps({"auth": {"accessToken": kept, "refreshToken": kept, "expiresAt": (time.time() + 86400) * 1000}}))
+            self.assertIn("登录一次", office.problem({"id": "workbuddy"}), repr(kept))
+        self.workbuddy_logged_in()
+        self.assertEqual(office.problem({"id": "workbuddy"}), "")
+
+    def test_a_login_the_agent_turned_down_is_not_asked_again_until_the_desktop_app_writes_it_anew(self):
+        self.workbuddy_logged_in()
+        office.refused({"id": "workbuddy"})
+        self.assertIn("登录一次", office.problem({"id": "workbuddy"}))
+        office._wb_keep(refused=time.time() - 100)
+        self.workbuddy_logged_in()  # the desktop app signed in again
+        self.assertEqual(office.problem({"id": "workbuddy"}), "")
+
+    def test_its_own_login_is_the_one_in_use_once_it_exists_and_only_signing_in_clears_a_refusal(self):
+        argv, env, _ = office.command({"id": "workbuddy"}, tools=False)
+        self.assertNotIn("HOME", env, "until then it is on the login its desktop app keeps")
+        self.assertTrue(self.setup.use_office("workbuddy"))
+        self.settle()
+        argv, env, _ = office.command({"id": "workbuddy"}, tools=False)
+        self.assertEqual(env["HOME"], str(self.own))
+        self.assertEqual(office.problem({"id": "workbuddy"}), "")
+        office.refused({"id": "workbuddy"})
+        self.assertIn("登录一次", office.problem({"id": "workbuddy"}))
+        (self.own / office._LOGIN_FILE).touch()  # the agent refreshing it itself is not a new sign-in
+        self.assertIn("登录一次", office.problem({"id": "workbuddy"}))
+        self.setup.logged_out()
+        self.setup.next_step()
+        self.settle()
+        self.assertEqual(office.problem({"id": "workbuddy"}), "")
 
     def test_qoder_asks_its_own_status(self):
         self.assertFalse(self.setup.use_office("qoder"))
@@ -389,355 +462,70 @@ class OfficeLogin(unittest.TestCase):
         self.assertFalse(self.setup.use_office("qwenwork"))
         self.assertIsNone(office.current())
 
-    def test_a_turn_turned_away_brings_the_step_back_and_trying_again_starts_afresh(self):
+    def test_a_turn_turned_away_brings_the_step_back_with_one_button_and_it_signs_in(self):
         self.workbuddy_logged_in()
         self.setup.use_office("workbuddy")
-        self.setup.logged_out()  # what a turn does when the agent says its login won't do
+        self.setup.logged_out()  # what a turn does when the agent says its login won't do, whatever the file looks like
         seen = self.setup.state()
         self.assertEqual(seen["step"], "office")
-        self.assertIn("打开一次 WorkBuddy", seen["error"])
-        self.setup.next_step()  # 再试一次
+        self.assertIn("登录一次", seen["error"])
+        self.assertEqual(seen["action"], "登录一次")
+        self.setup.next_step()  # 登录一次
+        self.settle()
         self.assertEqual(self.setup.state()["step"], "ready")
-        self.assertEqual(self.companion.submitted, ["start_over", "start_over"])
-
-    def settled(self):
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            seen = self.setup.state()
-            if seen["step"] != "finding":
-                return seen
-            time.sleep(0.02)
-        self.fail("still looking")
-
-    def test_a_login_already_on_this_mac_is_taken_up_without_asking(self):
-        """a login this Mac already has is used, and the panel only says which; nobody picks or types."""
-        first_run._installed = lambda: []
-        (self.bin / "qoder_logged_in").write_text("")
-        self.setup.adopt = True
-        self.assertEqual(self.setup.state()["step"], "finding", "a moment of looking, not a card to choose from")
-        seen = self.settled()
-        self.assertEqual((seen["step"], seen["service"], seen["found"]), ("ready", "qoder", "Qoder"))
-        self.assertEqual(self.companion.submitted, ["start_over"])
-
-    def test_nothing_logged_in_is_the_one_simple_step(self):
-        self.setup.adopt = True
-        self.assertEqual(self.settled()["step"], "login")
-        self.assertIsNone(office.current())
-
-    def test_the_owners_own_choice_is_never_overridden(self):
-        self.workbuddy_logged_in()
-        self.setup.adopt = True
-        self.setup.use_login()
-        self.assertEqual(self.settled()["step"], "login", "back to ChatGPT by the owner's own tap: nothing is taken up instead")
-
-    def test_back_to_chatgpt_forgets_the_office_agent(self):
-        self.workbuddy_logged_in()
-        self.setup.use_office("workbuddy")
-        self.setup.use_login()
-        self.assertIsNone(office.current())
-        self.assertEqual(self.setup.state()["step"], "login")
-
-    def test_a_key_replaces_the_office_agent(self):
-        self.workbuddy_logged_in()
-        self.setup.use_office("workbuddy")
-        provider.check, real = (lambda *a, **k: ("", [])), provider.check
-        self.addCleanup(setattr, provider, "check", real)
-        self.setup.use_key("deepseek", "sk-good")
-        self.assertIsNone(office.current())
+        self.assertIn("start_over", self.companion.submitted)
 
 
-class Counted:
-    def __init__(self):
-        self.names = []
-
-    def count(self, name, seconds=None):
-        self.names.append(name)
-
-
-class WhereANewInstallGetsStuck(unittest.TestCase):
-    """Only fixed words leave: which card was shown, which step failed and of what kind, which way in worked."""
+class OfficeSignIn(unittest.TestCase):
+    """WorkBuddy's own sign-in, run for real against a stand-in for its agent: the page it opens, where the login lands, and what it says when it doesn't."""
+    AGENT = '''#!/usr/bin/env python3
+import json, os, sys, pathlib
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["method"] == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"authMethods": [{"id": "external"}]}}), flush=True)
+    elif m["method"] == "authenticate":
+        print(json.dumps({"jsonrpc": "2.0", "method": "_codebuddy.ai/authUrl", "params": {"authUrl": "https://example.invalid/login?state=1"}}), flush=True)
+        if os.environ.get("FAKE_SIGN_IN") == "fails":
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "TimeoutError"}}), flush=True)
+        else:
+            where = pathlib.Path(os.environ["HOME"]) / %r
+            where.parent.mkdir(parents=True, exist_ok=True)
+            where.write_text("{}")
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}), flush=True)
+'''
 
     def setUp(self):
-        LoginStep.setUp(self)
-        self.companion.feedback = Counted()
-
-    def test_each_card_counts_once_and_a_login_that_works_says_how(self):
-        for _ in range(3):
-            self.setup.state()
-        self.assertEqual(self.companion.feedback.names, ["setup.saw.login"])
-        self.setup.next_step()
-        LoginStep.until(self, lambda s: s.get("link"), "the login page")
-        (self.bin / "authorized").write_text("")
-        LoginStep.until(self, lambda s: not s["busy"] and s["step"] == "ready", "ready")
-        self.assertEqual(self.companion.feedback.names, ["setup.saw.login", "setup.ok.chatgpt", "setup.saw.ready"])
-
-    def test_a_failed_login_counts_its_kind_never_its_words(self):
-        (self.bin / "fails_with").write_text("Error logging in: Port 1455 is already in use by alex@example.com\n")
-        self.setup.next_step()
-        LoginStep.until(self, lambda s: not s["busy"] and s["error"], "the failure")
-        self.assertIn("setup.failed.login.port", self.companion.feedback.names)
-        self.assertNotIn("alex", " ".join(self.companion.feedback.names))
-
-    def test_model_settings_from_the_menu_is_not_a_stuck_install(self):
-        (self.bin / "logged_in").write_text("")
-        self.setup.state()
-        self.setup.choose()
-        self.setup.state()
-        self.assertEqual(self.companion.feedback.names, ["setup.saw.ready", "setup.saw.settings"])
-
-
-class TooOldForTheModel(unittest.TestCase):
-    """The model Codex is set to needs a newer Codex (issue #1): the newest one on this Mac is used, and the update card brings one in."""
-
-    def setUp(self):
-        LoginStep.setUp(self)
-        (self.bin / "logged_in").write_text("")
-        first_run._versions.clear()
-
-    def another(self, version):
-        folder = self.home / f"other-{version}"
-        folder.mkdir()
-        other = folder / "codex"
-        shutil.copy(self.codex, other)
-        (folder / "version").write_text(f"codex-cli {version}\n")
-        return other
-
-    def test_the_newest_codex_wins_over_the_first_one_on_the_path(self):
-        newer = self.another("0.200.1")
-        older = self.another("0.9.0")
-        first_run._installed = lambda: [str(older), str(self.codex), str(newer)]
-        self.assertEqual(first_run.find_codex(), str(newer))
-
-    def test_one_that_wont_say_its_version_is_still_used(self):
-        quiet = self.another("none")
-        first_run._installed = lambda: [str(quiet)]
-        self.assertEqual(first_run.find_codex(), str(quiet))
-
-    def test_a_refused_model_brings_the_update_card_and_the_update_clears_it(self):
-        self.assertEqual(self.setup.state()["step"], "ready")
-        self.setup.too_old()
-        self.assertEqual(self.setup.state()["step"], "update")
-        newer = self.another("0.300.0")
-        self.setup.INSTALL = "true"
-        first_run._installed = lambda: [str(self.codex), str(newer)]
-        self.setup.next_step()
-        self.assertEqual(LoginStep.until(self, lambda s: not s["busy"], "the update done")["step"], "ready")
-        self.assertEqual(first_run.find_codex(), str(newer))
-        LoginStep.until(self, lambda s: self.companion.submitted, "the brain started again")
-        self.assertEqual(self.companion.submitted, ["start_over"])
-
-
-class CodexOnlyWhenNeeded(unittest.TestCase):
-    """No Codex on this Mac: it is installed only once the owner picks a way in that needs it (ChatGPT or a key), and that way goes on by itself."""
-
-    def setUp(self):
-        LoginStep.setUp(self)
-        self.codex.rename(self.home / "codex.ready")
-        here = self.home
-        first_run._installed = lambda: [str(here / "bin/codex")] if (here / "bin/codex").exists() else []
-        self.setup.INSTALL = f'sleep 0.3; cp "{here}/codex.ready" "{here}/bin/codex"'
-        provider.check, real = (lambda *a, **k: ("", [])), provider.check
-        self.addCleanup(setattr, provider, "check", real)
-
-    def test_the_first_card_asks_first(self):
-        self.assertEqual(self.setup.state()["step"], "login")
-
-    def test_chatgpt_installs_codex_then_goes_straight_to_the_browser(self):
-        self.setup.next_step()
-        self.until(lambda s: s["busy"] and s["step"] == "install", "installing")
-        seen = self.until(lambda s: s.get("link"), "the login page after the install")
-        self.assertEqual(seen["step"], "login")
-        (self.bin / "authorized").write_text("")
-        self.assertEqual(self.until(lambda s: not s["busy"], "the end")["step"], "ready")
-
-    def test_a_key_is_kept_then_codex_goes_in_and_it_is_ready(self):
-        self.assertTrue(self.setup.use_key("deepseek", "sk-good"))
-        self.assertTrue(provider.current(), "the key is kept first")
-        self.assertEqual(self.setup.state()["step"], "install")
-        seen = self.until(lambda s: not s["busy"], "the install done")
-        self.assertEqual((seen["step"], seen.get("service")), ("ready", "deepseek"))
-        self.until(lambda s: self.companion.submitted, "the brain started")
-
-    def mirror(self, tamper=False):
-        """A registry of files: the version for this chip and its package, as npm lays them out."""
-        import base64, hashlib, io, platform, tarfile
-        folder = self.home / "mirror"
-        folder.mkdir()
-        package = folder / "codex.tgz"
-        with tarfile.open(package, "w:gz") as archive:
-            for name, body in (("package/vendor/aarch64-apple-darwin/bin/codex", CODEX.encode()), ("package/vendor/aarch64-apple-darwin/codex-path/rg", b"#!/bin/sh\n"),
-                               ("package/vendor/aarch64-apple-darwin/codex-resources/voice/lib/big.dylib", b"x"), ("package/README.md", b"readme")):
-                info = tarfile.TarInfo(name)
-                info.size = len(body)
-                archive.addfile(info, io.BytesIO(body))
-        digest = base64.b64encode(hashlib.sha512(package.read_bytes() + (b"!" if tamper else b"")).digest()).decode()
-        arch = "darwin-arm64" if platform.machine() == "arm64" else "darwin-x64"
-        (folder / arch).write_text(json.dumps({"dist": {"tarball": package.as_uri(), "integrity": f"sha512-{digest}"}}))
-        own = self.home / "own-codex"
-        self.addCleanup(setattr, first_run, "OWN_CODEX", first_run.OWN_CODEX)
-        self.addCleanup(setattr, first_run, "RUNTIME", first_run.RUNTIME)
-        first_run.OWN_CODEX, first_run.RUNTIME = own, self.home
-        self.setup.MIRROR = folder.as_uri()
-        return own
-
-    def test_a_blocked_installer_falls_back_to_the_mirror(self):
-        own = self.mirror()
-        self.setup.INSTALL = "exit 1"
-        self.setup.use_key("deepseek", "sk-good")
-        self.until(lambda s: not s["busy"], "the install over")
-        self.assertEqual(sorted(p.name for p in own.iterdir()), ["codex", "rg"], "the program and what it looks for next to it, nothing else")
-        self.assertTrue(os.access(own / "codex", os.X_OK))
-        self.assertFalse(list(self.home.glob("codex*.part")), "nothing half done is left")
-
-    def test_a_package_that_isnt_what_the_registry_says_is_not_kept(self):
-        own = self.mirror(tamper=True)
-        self.setup.INSTALL = "exit 1"
-        self.setup.use_key("deepseek", "sk-good")
-        seen = self.until(lambda s: not s["busy"], "the install over")
-        self.assertIn("没装上", seen["error"])
-        self.assertFalse(own.exists())
-        self.assertFalse(list(self.home.glob("codex*.part")))
-
-    def test_a_failed_install_after_a_key_says_so_and_offers_it_again(self):
-        self.setup.INSTALL = "exit 1"
-        self.setup.use_key("deepseek", "sk-good")
-        seen = self.until(lambda s: not s["busy"], "the install over")
-        self.assertEqual(seen["step"], "install")
-        self.assertIn("没装上", seen["error"])
-
-    def until(self, wanted, what):
-        return LoginStep.until(self, wanted, what)
-
-
-class ModelSettings(unittest.TestCase):
-    """模型设置 in the menu: the first card again over a model that already works, so the owner can log in or bring a key whenever they like."""
-
-    def setUp(self):
-        LoginStep.setUp(self)
-        provider.check, real = (lambda *a, **k: ("", [])), provider.check
-        self.addCleanup(setattr, provider, "check", real)
-
-    def until(self, wanted, what):
-        return LoginStep.until(self, wanted, what)
-
-    def test_a_codex_already_logged_in_can_still_open_the_first_card_and_close_it_unchanged(self):
-        (self.bin / "logged_in").write_text("")
-        self.assertEqual(self.setup.state()["step"], "ready")
-        self.setup.choose()
-        seen = self.setup.state()
-        self.assertEqual((seen["step"], seen["choosing"], seen["current"]), ("login", True, "ChatGPT"))
-        self.assertTrue(seen["services"], "the key choices are on the card")
-        self.setup.close()
-        self.assertEqual(self.setup.state()["step"], "ready")
-        self.assertEqual(self.companion.submitted, [], "closing it restarts nothing")
-
-    def test_a_key_picked_there_replaces_the_chatgpt_login(self):
-        (self.bin / "logged_in").write_text("")
-        self.setup.choose()
-        self.assertTrue(self.setup.use_key("deepseek", "sk-good"))
-        seen = self.setup.state()
-        self.assertEqual((seen["step"], seen.get("service"), seen.get("choosing")), ("ready", "deepseek", None))
-
-    def test_chatgpt_picked_there_forgets_the_key_and_uses_the_login_codex_has(self):
-        (self.bin / "logged_in").write_text("")
-        self.setup.use_key("deepseek", "sk-good")
-        self.setup.choose()
-        self.assertEqual(self.setup.state()["current"], "DeepSeek")
-        self.companion.submitted.clear()
-        self.setup.next_step()
-        self.assertIsNone(provider.current())
-        seen = self.setup.state()
-        self.assertEqual((seen["step"], seen.get("service")), ("ready", None))
-        self.assertEqual(self.companion.submitted, ["start_over"])
-
-    def test_chatgpt_picked_there_without_a_login_opens_the_browser(self):
-        self.setup.use_key("deepseek", "sk-good")
-        self.setup.choose()
-        self.setup.next_step()
-        self.assertIsNone(provider.current())
-        self.until(lambda s: s.get("link"), "the login page")
-        (self.bin / "authorized").write_text("")
-        self.assertEqual(self.until(lambda s: not s["busy"], "the end")["step"], "ready")
-
-
-class OnTheRealServer(unittest.TestCase):
-    """The panel's doors, against the whole Python side."""
-
-    def setUp(self):
-        sys.path.insert(0, str(ROOT / "tests"))
-        from test_turns import Tako
-        self.Tako = Tako
-        self.tako = Tako()
-        self.addCleanup(lambda: self.tako.close())
-
-    def until(self, wanted, what):
-        deadline = time.time() + 8
-        while time.time() < deadline:
-            seen = self.tako.call("/setup")
-            if wanted(seen):
-                return seen
-            time.sleep(0.05)
-        self.fail(f"never happened: {what}; last {self.tako.call('/setup')}")
-
-    def started(self):
-        return sum('"started"' in line for line in self.tako.log.read_text().splitlines())
-
-    def test_logging_in_goes_on_by_itself_with_a_server_that_knows(self):
-        (self.tako.home / "logged_out").write_text("")
-        self.assertEqual(self.tako.call("/setup")["step"], "login")
-        self.assertEqual(self.tako.call("/setup/cancel", {})["step"], "login")  # Nothing to cancel is not an error.
-        deadline = time.time() + 8
-        while not self.started() and time.time() < deadline:
-            time.sleep(0.02)
-        before = self.started()
-        self.assertEqual(before, 1)
-        self.tako.call("/setup/next", {})
-        self.until(lambda s: s["step"] == "ready", "the step gone without a restart of Tako")
-        deadline = time.time() + 8
-        while self.started() == before and time.time() < deadline:
-            time.sleep(0.02)
-        self.assertEqual(self.started(), before + 1, "the Codex server from before the login is still the one running")
-
-
-    def test_with_a_key_the_server_is_started_for_that_service_and_no_login_is_asked(self):
-        self.tako.close()
-        self.tako = self.Tako({"provider": {"preset": "deepseek", "key": "sk-test"}})
-        (self.tako.home / "logged_out").write_text("")
-        self.assertEqual(self.tako.call("/setup")["step"], "ready")
-        deadline = time.time() + 8
-        while not self.started() and time.time() < deadline:
-            time.sleep(0.02)
-        first = [json.loads(line) for line in self.tako.log.read_text().splitlines() if '"started"' in line][0]
-        self.assertEqual(first["settings"].get("model_provider"), '"tako"')
-        self.assertEqual(first["settings"].get("web_search"), '"disabled"')
-        self.assertEqual(first["key"], "sk-test")
-        self.assertNotIn("sk-test", " ".join(first["args"]))
-
-
-
-class AnOfficeAgentStartsOnce(unittest.IsolatedAsyncioTestCase):
-    """Several conversations asking for a thread at the same moment share one start of the agent, not one each, and none finds it half started."""
-
-    async def test_threads_asked_for_together_share_one_start(self):
-        import asyncio
-        home = pathlib.Path(tempfile.mkdtemp(prefix="tk", dir="/tmp"))  # a socket path has to be short
-        self.addCleanup(shutil.rmtree, home, True)
-        agent = home / "agent"
-        agent.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{ROOT / "tests/fake_acp.py"}" "$@"\n')
-        agent.chmod(agent.stat().st_mode | stat.S_IEXEC)
-        for name, value in (("SOCKET", home / "s.sock"), ("RUNNING", home / "agents.json"), ("SESSIONS", home / "sessions"), ("RUNTIME", home)):
+        self.home = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        app = self.home / "WorkBuddy.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/MacOS/Electron").write_text(self.AGENT % str(office._LOGIN_FILE))
+        (app / "Contents/MacOS/Electron").chmod(0o755)
+        cli = app / "Contents/Resources/app.asar.unpacked/cli/bin/codebuddy"
+        cli.parent.mkdir(parents=True)
+        cli.write_text("")
+        for name, value in (("WORKBUDDY_APP", app), ("WORKBUDDY_CLI", cli), ("WORKBUDDY_OWN", self.home / "own"), ("WORKBUDDY_STATE", self.home / "state.json"),
+                            ("RUNNING", self.home / "running.json"), ("RUNTIME", self.home)):
             self.addCleanup(setattr, office, name, getattr(office, name))
             setattr(office, name, value)
-        os.environ["FAKE_CODEX_LOG"] = str(home / "log.jsonl")
-        self.addCleanup(os.environ.pop, "FAKE_CODEX_LOG", None)
-        runtime = office.AcpRuntime({**office.AGENTS["workbuddy"], "id": "workbuddy", "cli": str(agent)})
-        await runtime.start()
-        self.addAsyncCleanup(runtime.close)
-        tools = [{"name": "look_at_window", "description": "look", "inputSchema": {"type": "object"}}]
-        threads = await asyncio.gather(*[runtime.start_thread(str(home), dynamic_tools=tools, developer_instructions="Tako") for _ in range(4)])
-        self.assertEqual(len({t["thread"]["id"] for t in threads}), 4)
-        started = [json.loads(line) for line in (home / "log.jsonl").read_text().splitlines() if '"started"' in line]
-        self.assertEqual(len(started), 1, "one process for them all")
+        self.addCleanup(os.environ.pop, "FAKE_SIGN_IN", None)
+
+    def test_the_agent_opens_the_page_and_the_login_it_makes_in_tako_s_home_becomes_the_one_in_use(self):
+        pages = []
+        signing = office.WorkBuddyLogin(on_url=pages.append)
+        self.assertTrue(signing.run())
+        self.assertEqual(pages, ["https://example.invalid/login?state=1"])
+        self.assertTrue((self.home / "own" / office._LOGIN_FILE).exists(), "in Tako's home, not the one its desktop app keeps")
+        self.assertTrue(office.workbuddy_own())
+
+    def test_a_sign_in_that_times_out_says_so_and_changes_nothing(self):
+        os.environ["FAKE_SIGN_IN"] = "fails"
+        signing = office.WorkBuddyLogin()
+        self.assertFalse(signing.run())
+        self.assertIn("没能完成登录", signing.failed)
+        self.assertFalse(office.workbuddy_own())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -3305,10 +3305,11 @@ class AnOfficeAgentAsTheBrain(Base):
     def test_a_login_that_needs_refreshing_says_the_one_thing_to_do(self):
         self.tako.ask(steps({"refuse": True}))
         seen = self.tako.until(lambda s: s.get("error"), "the reason")
-        self.assertIn("打开一次 WorkBuddy", seen["error"])
+        self.assertIn("登录一次", seen["error"])
         step = self.tako.call("/setup")
         self.assertEqual(step["step"], "office")
         self.assertIn("WorkBuddy", step["error"])
+        self.assertEqual(step["action"], "登录一次", "the panel's one button, not a way to look it up")
 
     def test_its_own_error_reads_like_the_others(self):
         self.tako.ask(steps({"fail": "Insufficient credits for this request"}))
