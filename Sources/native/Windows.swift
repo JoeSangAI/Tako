@@ -113,11 +113,9 @@ extension Controller {
         guard let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(id)) as? [[String: Any]])?.first,
               let raw = info[kCGWindowBounds as String] as? NSDictionary, let rect = CGRect(dictionaryRepresentation: raw) else { return }
         let changed = (target?.id ?? lostID) != id
-        // Off the desktop: the panel is this window's now, and the window is told afresh even if it is the one it was on
-        // before (`reportStuck` says nothing while the panel is the desktop's, nor for a window and title as last told).
-        // An open desktop panel goes, and opens again as this window's once the body has taken hold (`Goo.stick`).
+        // Off the desktop: the panel is this window's now. An open desktop panel goes, and opens again as this window's once the
+        // body has taken hold (`Goo.stick`).
         if panelPlace.stuck() {
-            lastReported = ""
             if sideOpen { reopenOnStick = true; closeSide() }
             desktopAt = nil; goo.seat = nil
         }
@@ -130,6 +128,10 @@ extension Controller {
         neverStuck = false
         if changed { sentBand = 0; headerUntil = 0; openChat = "" }
         placeSide()
+        // Every stick is told afresh, even onto the window and title last told: meanwhile the brain may have left it for the desktop,
+        // a recorded conversation or a restart, and a stick it never heard leaves the panel on that conversation and the chat open here unread.
+        // `reportStuck` dedupes only the title read again while it stays.
+        lastReported = ""
         reportStuck(title: info[kCGWindowName as String] as? String ?? "")
         if changed { noteHeaderActivity(switching: true) }   // a chat app just stuck to: which chat it shows, read now
         sampleSkin()

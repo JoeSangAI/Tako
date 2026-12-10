@@ -424,7 +424,9 @@ extension Controller {
         case "chatMessages":
             // Asked only when the owner speaks on DingTalk: the open chat and what its window shows, whose each line is. Nothing else reads them.
             guard win.bundle == dingTalkBundle, let read = DingTalk.read(pid: win.pid, messages: true) else { return ["ok": false] }
-            return ["ok": true, "chat": read.chat, "rows": read.messages.map { ["me": $0.me, "who": $0.who, "time": $0.time, "text": $0.text] }]
+            var answer: [String: Any] = ["ok": true, "chat": read.chat, "about": read.about, "rows": read.messages.map { ["me": $0.me, "who": $0.who, "time": $0.time, "text": $0.text] }]
+            if let latest = read.latest { answer["latest"] = ["time": latest.time, "text": latest.text] }
+            return answer
         case "fill": return await fill(win, text: command["text"] as? String ?? "", files: command["files"] as? [String] ?? [])
         case "point": return await point(win, at: command["text"] as? String ?? "")
         case "script": return await script(command["script"] as? String ?? "", to: command["bundle"] as? String, within: command["within"] as? Double ?? 80)

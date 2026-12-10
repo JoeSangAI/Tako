@@ -1516,6 +1516,25 @@ assert(said.map(\.me) == [true, false, false, false, true])
 assert(said.map(\.who) == ["", "王小明", "", "", ""])        // a name only where DingTalk shows one; the brain names the rest by the chat
 assert(said.map(\.time) == ["昨天 10:20", "10:25", "10:31", "10:31", "10:31"], "\(said.map(\.time))")
 assert(DingTalk.messages([], pane: pane).isEmpty)
+// The chat list: each row an avatar, the name (with a badge drawn as an attachment), the time beside it, and DingTalk's summary of the latest line under it.
+func row(_ y: CGFloat, _ name: String, _ time: String, _ line: String) -> [N] {
+    [N(role: "AXStaticText", frame: CGRect(x: 206, y: y, width: 61, height: 21), text: name),
+     N(role: "AXStaticText", frame: CGRect(x: 332, y: y + 2, width: 33, height: 17), text: time),
+     N(role: "AXStaticText", frame: CGRect(x: 208, y: y + 22, width: 157, height: 22), text: line),
+     N(role: "AXStaticText", frame: CGRect(x: 269, y: y + 2, width: 2, height: 21), text: "")]
+}
+let list = row(210, "示例联系人甲 \u{FFFC}", "01:32", "[会议]会议录制：示例项目_1209") + row(272, "项目群", "21:27", "王小明: 好的")
+let latest = DingTalk.latest(list.shuffled(), chat: "示例联系人甲")
+assert(latest?.text == "[会议]会议录制：示例项目_1209" && latest?.time == "01:32", "\(String(describing: latest))")
+assert(DingTalk.latest(list, chat: "项目群")?.text == "王小明: 好的")
+assert(DingTalk.latest(list, chat: "不在列表里的人") == nil)
+// The pane's header: the chat's name, and the line under it saying who that is; nothing over the chat list on the left counts.
+let header = [N(role: "AXStaticText", frame: CGRect(x: 437, y: 48, width: 44, height: 19), text: "示例联系人甲"),
+              N(role: "AXStaticText", frame: CGRect(x: 437, y: 68, width: 46, height: 16), text: "示例公司"),
+              N(role: "AXStaticText", frame: CGRect(x: 195, y: 40, width: 34, height: 17), text: "群聊")]
+let named = DingTalk.header(header.shuffled(), pane: pane)
+assert(named?.name == "示例联系人甲" && named?.about == "示例公司", "\(String(describing: named))")
+assert(DingTalk.header(Array(header.prefix(1)), pane: pane)?.about == "")
 '''
         with tempfile.TemporaryDirectory(prefix="tako-dingtalk-") as folder:
             main = pathlib.Path(folder, "main.swift"); main.write_text(harness)
@@ -2927,12 +2946,15 @@ var place = PanelPlace.floating
 print(place.stuck(), place == .window, place.stuck())
 """, "tako-stuck-")
         self.assertEqual(out.split("\n")[0], "true true false")
-        # The window was told only after the panel had left the desktop, and afresh even when it is the window it was on before:
-        # `reportStuck` says nothing while the panel is the desktop's, and nothing when the window and title are as last told.
+        # The window was told only after the panel had left the desktop (`reportStuck` says nothing while the panel is the desktop's),
+        # and every stick is told afresh, even onto the window and title last told: the brain may have left that window meanwhile
+        # (the desktop panel, a recorded conversation, a restart). Deduped there, the stick went unheard, the panel stayed on the
+        # desktop's talk and the DingTalk chat open beside it was never read.
         adopt = native("Windows").split("    func adopt(_ id: Int, contact: V?) {", 1)[1].split("    /// Keeps track", 1)[0]
         self.assertIn("if panelPlace.stuck() {", adopt)
         self.assertLess(adopt.index("panelPlace.stuck()"), adopt.index("reportStuck("))
-        self.assertIn('lastReported = ""', adopt.split("if panelPlace.stuck() {", 1)[1].split("}", 1)[0])
+        told = adopt.split("reportStuck(", 1)[0].rsplit("\n", 2)[-2]
+        self.assertEqual(told.strip(), 'lastReported = ""', "reset right before the report, whatever the panel was")
         # Carried off with the desktop panel open, the panel goes as it does from a window, and comes back as the window's.
         physics = native("GooPhysics")
         self.assertIn("if wasOpen || wasSeated { host.closeSide() }", physics)

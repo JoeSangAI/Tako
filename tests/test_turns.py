@@ -3514,6 +3514,17 @@ class DingTalkChats(Base):
         self.tako.call("/current", {"bundle": DINGTALK, "chat": name})
         return self.tako.until(lambda s: s["chat"] == name, f"the panel follows to {name}")
 
+    def test_from_the_desktop_panel_onto_dingtalk_it_follows_the_open_chat(self):
+        """The shortcut with the desktop panel last open: the goo sticks onto DingTalk, and the panel is the chat DingTalk shows, never the desktop's talk."""
+        self.tako.call("/desktop", {})
+        self.tako.call("/watching", {"on": False})
+        self.tako.until(lambda s: s["kind"] == "desktop", "the desktop panel first")
+        self.open = "示例联系人乙"
+        self.tako.call("/stuck", {"app": "钉钉", "bundle": DINGTALK, "title": "钉钉", "id": "7"})
+        self.tako.call("/current", {"bundle": DINGTALK, "looking": True})
+        self.go("示例联系人乙")
+        self.assertEqual(self.tako.state()["kind"], "dingtalk")
+
     def test_each_chat_has_its_own_conversation(self):
         self.assertEqual(self.tako.state()["kind"], "dingtalk")
         self.tako.ask("这个怎么回" + steps({"say": "回他明天十点"}))
@@ -3578,6 +3589,18 @@ class DingTalkChats(Base):
         told = self.tako.owner_turns()[-1]["input"][0]["text"]
         self.assertIn("示例联系人甲: 改到下午", told)
         self.assertNotIn("明天上午评审", told, "the brain has seen those")
+
+    def test_a_pane_with_only_a_card_still_says_what_came_last(self):
+        """Nothing in the pane has words (a meeting recording card): the chat list's summary of the latest line goes in, once, unattributed."""
+        self.tako.native["chatMessages"] = lambda c: {"ok": True, "chat": self.open, "about": "示例公司", "rows": [], "latest": {"time": "01:32", "text": "[会议]会议录制：示例项目_1209"}}
+        self.tako.ask("帮我给对方写一段话" + steps({"say": "好"}))
+        self.tako.idle()
+        told = self.tako.owner_turns()[-1]["input"][0]["text"]
+        self.assertIn("钉钉对话：示例联系人甲（示例公司）", told, "who it is, as the header says under the name")
+        self.assertIn("[01:32] 会话列表里的最新一条: [会议]会议录制：示例项目_1209", told)
+        self.tako.ask("再短一点" + steps({"say": "好"}))
+        self.tako.idle()
+        self.assertNotIn("会议录制", self.tako.owner_turns()[-1]["input"][0]["text"], "the brain has seen it")
 
     def test_a_chat_shown_elsewhere_is_not_read_as_this_one(self):
         self.rows["示例联系人甲"] = [{"me": False, "who": "", "time": "", "text": "在吗"}]

@@ -733,6 +733,9 @@ class Chats:
         seen = await self.native("chatMessages", timeout=5, window=str((window or {}).get("id") or "") or None)
         if not seen.get("ok") or normalized(str(seen.get("chat") or "")) != normalized(chat["name"]):
             return None
+        about = str(seen.get("about") or "").strip()[:40]
+        if about and about != chat["name"]:
+            chat["about"] = about  # The line DingTalk shows under the name, who this is: an organisation, said with the chat's name.
         rows = []
         for row in seen.get("rows") or []:
             text = str(row.get("text") or "")
@@ -740,6 +743,12 @@ class Chats:
                 continue
             mark = hashlib.sha1(f"{row.get('who')}|{row.get('time')}|{text}".encode()).hexdigest()[:16]
             rows.append({"id": mark, "time": str(row.get("time") or ""), "is_me": bool(row.get("me")), "who": "我" if row.get("me") else str(row.get("who") or chat["name"]), "text": text})
+        latest = seen.get("latest") or {}
+        if not rows and str(latest.get("text") or "").strip():
+            # Nothing in the pane has words to read (a meeting card, a picture): the chat list's line for this chat says what came last, unattributed.
+            text = str(latest["text"]).strip()
+            mark = hashlib.sha1(f"latest|{latest.get('time')}|{text}".encode()).hexdigest()[:16]
+            rows.append({"id": mark, "time": str(latest.get("time") or ""), "is_me": False, "who": "会话列表里的最新一条", "text": text})
         after = given.get(chat["username"])
         marks = [row["id"] for row in rows]
         if after in marks:

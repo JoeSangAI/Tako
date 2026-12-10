@@ -3,7 +3,8 @@
 // brain while stuck on DingTalk so the panel follows the chat; the messages go to the brain only when the owner speaks there.
 // Found in DingTalk's own tree: the chat pane is the split view `ChatSplitView`; its messages are
 // one table, each begun by the sender's avatar, the owner's on the right with a read receipt under it, everyone else's on the left; a
-// full-width line is the time. When the tree is not like that any more it reads nothing: no match and an honest "couldn't read", never a screenshot.
+// full-width line is the time. Left of the pane, the chat list's row for this chat sums up its latest line: read too, for a pane whose only message is a card
+// with no words exposed. When the tree is not like that any more it reads nothing: no match and an honest "couldn't read", never a screenshot.
 import AppKit
 
 let dingTalkBundle = "com.alibaba.DingTalkMac"
@@ -15,8 +16,8 @@ enum DingTalk {
     /// The open chat's name, nil when the window can't be read.
     static func openChat(pid: pid_t) -> String? { read(pid: pid, messages: false)?.chat }
 
-    /// The chat's name and the messages its window shows, top to bottom.
-    static func read(pid: pid_t, messages: Bool) -> (chat: String, messages: [Message])? {
+    /// The chat's name and the line under it, the messages its window shows, top to bottom, and the chat list's summary of the latest one.
+    static func read(pid: pid_t, messages: Bool) -> (chat: String, about: String, messages: [Message], latest: (time: String, text: String)?)? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.3)
         let window = (attr(app, kAXFocusedWindowAttribute) ?? attr(app, kAXMainWindowAttribute)).map { $0 as! AXUIElement }
@@ -25,20 +26,43 @@ enum DingTalk {
               let table = find(in: split, depth: 4, where: { role($0) == "AXTable" }, through: ["AXSplitGroup", "AXGroup", "AXScrollArea"]),
               let scroller = attr(table, kAXParentAttribute).map({ $0 as! AXUIElement }) else { return nil }
         let pane = frame(scroller)
-        // The chat's name: the topmost line of the pane's own header, above the messages and not over the chat list on the left.
-        let header = children(split).compactMap { e -> (CGRect, String)? in
-            guard role(e) == "AXStaticText", let text = attr(e, kAXValueAttribute) as? String, !text.isEmpty else { return nil }
-            let f = frame(e)
-            return f.minX >= pane.minX && f.maxY <= pane.minY + 2 ? (f, text) : nil
-        }.min { ($0.0.minY, $0.0.minX) < ($1.0.minY, $1.0.minX) }
-        guard let name = header?.1.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
-        guard messages else { return (name, []) }
+        let texts = children(split).filter { role($0) == "AXStaticText" }.map { Node(role: "AXStaticText", frame: frame($0), text: attr($0, kAXValueAttribute) as? String ?? "") }
+        guard let (name, about) = Self.header(texts, pane: pane) else { return nil }
+        guard messages else { return (name, about, [], nil) }
         let nodes = children(table).map { e -> Node in
             let r = role(e)
             let text = (r == "AXButton" ? attr(e, kAXTitleAttribute) : attr(e, kAXValueAttribute)) as? String ?? ""
             return Node(role: r, frame: frame(e), text: text)
         }
-        return (name, Self.messages(nodes, pane: pane))
+        // The chat list left of the pane: its row for this chat says what came last, even when that is a card whose words the pane doesn't expose.
+        let list = children(split).filter { role($0) == "AXScrollArea" && frame($0).maxX <= pane.minX + 2 }
+            .flatMap(children).filter { role($0) == "AXList" }.flatMap(children)
+            .filter { role($0) == "AXStaticText" }.map { Node(role: "AXStaticText", frame: frame($0), text: attr($0, kAXValueAttribute) as? String ?? "") }
+        return (name, about, Self.messages(nodes, pane: pane), Self.latest(list, chat: name))
+    }
+
+    /// The pane's own header, above the messages and not over the chat list on the left: its topmost line is the chat's name, and the line
+    /// right under it, where DingTalk has one, says who that is (a person's organisation). Pure, for the test.
+    static func header(_ nodes: [Node], pane: CGRect) -> (name: String, about: String)? {
+        let lines = nodes.filter { $0.role == "AXStaticText" && $0.frame.minX >= pane.minX && $0.frame.maxY <= pane.minY + 2 }
+            .map { Node(role: $0.role, frame: $0.frame, text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines)) }.filter { !$0.text.isEmpty }
+            .sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+        guard let name = lines.first else { return nil }
+        let about = lines.first { $0.frame.minY >= name.frame.maxY - 2 && $0.frame.minY - name.frame.maxY < 8 && abs($0.frame.minX - name.frame.minX) < 8 }
+        return (name.text, about?.text ?? "")
+    }
+
+    /// The chat list's line under this chat's name: the latest thing said there, as DingTalk sums it up, and the time beside the name. Pure, for the test.
+    static func latest(_ nodes: [Node], chat: String) -> (time: String, text: String)? {
+        func clean(_ s: String) -> String { s.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        let texts = nodes.filter { $0.role == "AXStaticText" && $0.frame.width > 1 && $0.frame.height > 1 }
+            .map { Node(role: $0.role, frame: $0.frame, text: clean($0.text)) }.filter { !$0.text.isEmpty }
+        guard !clean(chat).isEmpty, let name = texts.first(where: { $0.text == clean(chat) }) else { return nil }
+        let line = texts.filter { $0.frame.minY > name.frame.minY + 8 && $0.frame.minY - name.frame.maxY < 16 && abs($0.frame.minX - name.frame.minX) < 24 }
+            .min { $0.frame.minY < $1.frame.minY }
+        guard let line else { return nil }
+        let time = texts.filter { abs($0.frame.midY - name.frame.midY) < 8 && $0.frame.minX > name.frame.maxX }.max { $0.frame.minX < $1.frame.minX }
+        return (time?.text ?? "", line.text)
     }
 
     /// Who said what, from the table's nodes alone: pure, so the test can hold it (tests/test_guards.py).
