@@ -395,6 +395,11 @@ class Turns:
         finally:
             self.active.remove(job)
             job.status, job.running = "idle", None
+            if job.record_id is None:
+                # It ended before it began: stopped while it waited its turn, or it couldn't start (no thread, no login). Every ask has its ending in the record.
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(records.never_began, conversation_key(chat, events), (chat or {}).get("name") or (window or {}).get("app"), instruction,
+                                            records.STOPPED if job.stopping else "出错")
             job.ended.set()
             job.live.set()
             self.entrusted.completed = job.record_id
@@ -513,7 +518,7 @@ class Turns:
                 brain.read_up_to[chat["username"]] = self.read_up_to[chat["username"]] = said[-1]["id"]
             answer = await self._finish(job)
             job.running = None
-            ended = "停了" if job.stopping else "差一步" if job.left_for_owner else "答完了" if answer else "没回答"
+            ended = records.STOPPED if job.stopping else "差一步" if job.left_for_owner else "答完了" if answer else records.NO_ANSWER
             if answer:
                 job.answer = answer
                 self.entrusted.ladder.helped()   # Tako has answered the owner once: from now on it may invite (`Ladder.next`)
@@ -564,7 +569,7 @@ class Turns:
                 self._later(self.runtime.let_go(job.thread))
             if kept:
                 made = await asyncio.to_thread(made_since, output, before) if output else []
-                await asyncio.to_thread(records.end, kept, "停了" if job.stopping else ended, made, sorted(job.touched))
+                await asyncio.to_thread(records.end, kept, records.STOPPED if job.stopping else ended, made, sorted(job.touched))
             if output:
                 tidy_output_dir(output)
             if time.time() - self.tidied > 86400:

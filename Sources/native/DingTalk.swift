@@ -9,6 +9,37 @@ import AppKit
 
 let dingTalkBundle = "com.alibaba.DingTalkMac"
 
+/// When to ask DingTalk which chat is open. Pure, so the test can hold it (tests/test_guards.py).
+/// A look walks DingTalk's Accessibility tree on the main thread, so it follows what may have changed the chat, not every event:
+/// a press on its window, it coming forward or being stuck to looks at once and again when the pane has redrawn; keys, and presses elsewhere,
+/// look once when they have gone quiet; a scroll opens no chat and looks at nothing. Of the presses only the latest one's looks are made,
+/// and of the pauses only the one after the latest key. What a look reads is said to the brain as before: the brain may have left this chat
+/// meanwhile, and hearing the name again is what brings it back.
+struct DingTalkLooks {
+    enum Event { case switching, quiet, scroll }
+    struct Look { let delay: Double, last: Bool, press: Int, pause: Int }
+    static let first = 0.12, settled = 0.6
+    private(set) var presses = 0, pauses = 0
+
+    /// The looks this event asks for: after how long, and whether that one is the last word on it.
+    mutating func after(_ event: Event) -> [Look] {
+        switch event {
+        case .scroll:
+            return []
+        case .switching:
+            presses += 1; pauses += 1   // its last look is later than any pause before it
+            return [Look(delay: Self.first, last: false, press: presses, pause: 0), Look(delay: Self.settled, last: true, press: presses, pause: 0)]
+        case .quiet:
+            pauses += 1
+            return [Look(delay: Self.settled, last: true, press: 0, pause: pauses)]
+        }
+    }
+
+    /// A press's looks are made unless another press came since: keys after it don't take them away, and get a look of their own.
+    /// A pause's look is made only if nothing came since.
+    func due(_ look: Look) -> Bool { look.pause == 0 ? look.press == presses : look.pause == pauses }
+}
+
 enum DingTalk {
     struct Node { let role: String; let frame: CGRect; let text: String }
     struct Message { let me: Bool; let who: String; let time: String; let text: String }

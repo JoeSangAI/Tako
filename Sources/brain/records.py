@@ -24,6 +24,10 @@ ROLES = {"owner": None, "tako": "Tako", "note": "笔记"}
 _lock = threading.Lock()
 _written = set()   # (conversation, role, at) already in a record
 _working = {}      # job id -> how it began; the app reads their ids (WORKING)
+# How an ask ended, in the record's own fixed words. An ask with no answer says which: the owner stopped it, the model gave none, or Tako went away in the middle.
+STOPPED, NO_ANSWER, UNFINISHED, UNDER_WAY = "已停止", "无回答", "未完成", "在做"
+LEFT = "Tako 在这件事做完前退出了"
+EARLIER_WORDS = {"停了": STOPPED, "没回答": NO_ANSWER, "没做完": UNFINISHED}  # what older records call them: read as today's, never rewritten
 
 
 def folder():
@@ -282,7 +286,7 @@ def _tell_app():
 def begin(key, where, words, output):
     """An ask starts: it is in the record before anything is done, so a restart in the middle knows it was under way."""
     at = time.time()
-    meta = {"r": "job", "id": at, "k": key, "n": str(where or "")[:60], "asked": own_words(words)[:500], "folder": str(output or ""), "ended": "在做"}
+    meta = {"r": "job", "id": at, "k": key, "n": str(where or "")[:60], "asked": own_words(words)[:500], "folder": str(output or ""), "ended": UNDER_WAY}
     with _lock:
         _working[at] = meta
         _tell_app()
@@ -291,20 +295,43 @@ def begin(key, where, words, output):
     return at
 
 
-def end(job_id, ended, files=(), touched=()):
-    """How it ended, what it made and what it changed elsewhere, under the day it was asked."""
+def end(job_id, ended, files=(), touched=(), why=""):
+    """How it ended, what it made and what it changed elsewhere, under the day it was asked. `why`: what an ending can't say by itself."""
     with _lock:
         begun = _working.pop(job_id, None) or {}
         _tell_app()
-        meta = {**begun, "ended": ended, "done": time.time(), "files": list(files), "touched": list(touched)}
-        meta.update(r="job", id=job_id)
-        lines = [f"结局：{ended}"]
-        if files:
-            lines.append("做出：" + "　".join(_link(path) for path in files))
-        if touched:
-            lines.append("改动：" + "　".join(f"`{path}`" for path in touched))
-        with contextlib.suppress(OSError):
-            _append(_day(job_id), _block(meta, body="> " + "  \n> ".join(lines)))
+        _close(job_id, begun, ended, files, touched, why)
+
+
+def never_began(key, where, words, ended):
+    """An ask that was over before anything was done (stopped while it waited its turn, or there was no thread to put it on): in the record like any
+    other, with how it ended. It made no folder."""
+    end(begin(key, where, words, ""), ended)
+
+
+def _close(job_id, begun, ended, files=(), touched=(), why="", when="done"):
+    meta = {**begun, "ended": ended, when: time.time(), "files": list(files), "touched": list(touched), **({"why": why} if why else {})}
+    meta.update(r="job", id=job_id)
+    lines = [f"结局：{ended}" + (f"（{why}）" if why else "")]
+    if files:
+        lines.append("做出：" + "　".join(_link(path) for path in files))
+    if touched:
+        lines.append("改动：" + "　".join(f"`{path}`" for path in touched))
+    with contextlib.suppress(OSError):
+        _append(_day(job_id), _block(meta, body="> " + "  \n> ".join(lines)))
+
+
+def close_unfinished():
+    """At the start: what the last run left under way (it quit, was updated or was killed in the middle) gets its ending now, with the reason, so
+    nothing says 在做 for ever to whoever reads the record. Appended like any other ending: nothing already there is rewritten. Returns how many."""
+    closed = 0
+    with _lock:
+        for job in jobs():
+            if job.get("ended") == UNDER_WAY and job["id"] not in _working:
+                # `closed`, not `done`: when it stopped being worked on isn't known, only when this was found out.
+                _close(job["id"], {k: v for k, v in job.items() if k not in ("day", "replies")}, UNFINISHED, why=LEFT, when="closed")
+                closed += 1
+    return closed
 
 
 def _link(path):
@@ -330,6 +357,7 @@ def jobs(back=None):
         starts.setdefault(job.get("k"), []).append(float(job["id"]))
     for job in found.values():
         job["asked"] = own_words(job.get("asked") or "")
+        job["ended"] = EARLIER_WORDS.get(job.get("ended"), job.get("ended"))
         # Until it was done, or, when that wasn't kept (from before the records), until the next ask there.
         start = float(job["id"])
         later = [at for at in starts.get(job.get("k"), []) if at > start]
@@ -343,8 +371,8 @@ def history():
     """For the history in the panel: every ask, newest first, with what was said about it and whether its files are still there."""
     rows = []
     for job in reversed(jobs()):
-        if job.get("ended") == "在做" and job["id"] not in _working:
-            job["ended"] = "没做完"  # Tako restarted in the middle of it
+        if job.get("ended") == UNDER_WAY and job["id"] not in _working:
+            job["ended"] = UNFINISHED  # Tako went away in the middle of it, and the record couldn't be closed at the start (`close_unfinished`)
         rows.append({"id": job["id"], "day": job["day"], "time": clock(job["id"]), "where": job.get("n") or "", "key": job.get("k") or "",
                      "asked": job.get("asked") or "", "ended": job.get("ended") or "",
                      "files": [{"path": path, "name": Path(path).name, "there": os.path.exists(path)} for path in job.get("files") or []],

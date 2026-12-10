@@ -98,11 +98,13 @@ def owner_actions():
         for job in records.jobs():
             identity = "action:job:" + str(job["id"])
             ended = job.get("ended", "不明")
-            if ended == "在做" and job["id"] not in records._working:
-                ended = "没做完（Tako 中途重启了）"
+            if ended == records.UNDER_WAY and job["id"] not in records._working:
+                ended, job = records.UNFINISHED, {**job, "why": records.LEFT}
+            if job.get("why"):
+                ended += f"（{job['why']}）"
             items[identity] = {
                 "id": identity, "kind": "action", "name": job.get("asked", ""),
-                "status": "open" if ended == "在做" else "ended",
+                "status": "open" if ended == records.UNDER_WAY else "ended",
                 "outcome": "结局：" + ended, "where": job.get("n", ""),
                 "result": " ".join(r["text"] for r in job.get("replies", []) if r["role"] == "tako")[:300],
                 "home": job.get("folder", ""), "files": job.get("files", []),

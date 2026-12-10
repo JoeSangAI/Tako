@@ -25,6 +25,7 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
     // While a promise is held, the app in front tells when its window or title changes (Accessibility); nothing is polled for it.
     var titleObserver: AXObserver?, titleApp: pid_t = 0, titleSoon: DispatchWorkItem?
     var chatBand = 0, chatWindow = 0, chatListEnd: CGFloat = 0, chatName = "", chatGeneration = 0
+    var dingTalkLooks = DingTalkLooks()   // when DingTalk's open chat is asked for while a chat place is held (DingTalk.swift)
     var chatScans = 0, chatStable = 0
     var chatNotBefore: CFTimeInterval = 0
     var notificationActions: [(String, String)] = []
@@ -95,11 +96,17 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
         return attached && (host.isWeChat || host.isDingTalk) && NSWorkspace.shared.frontmostApplication?.processIdentifier == host.pid
     }
 
-    func noteChatActivity() {
+    func noteChatActivity(by kind: DingTalkLooks.Event = .switching) {
         guard holdsChatPlace, !stuckChatApp else { return }
         if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == dingTalkBundle {
-            // A click in DingTalk may have opened another chat: ask its name once the pane has changed. No capture, no timer.
-            for delay in [0.15, 0.8] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.wake() } }
+            // A press in DingTalk may have opened another chat: ask its name at once and when the pane has changed; typing asks once when it
+            // pauses, a scroll never, and only the latest event's looks are made (`DingTalkLooks`). No capture, no timer.
+            for look in dingTalkLooks.after(kind) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + look.delay) { [weak self] in
+                    guard let self, self.dingTalkLooks.due(look) else { return }
+                    self.wake()
+                }
+            }
             return
         }
         guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == weChatBundle else { return }

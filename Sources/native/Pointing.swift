@@ -86,7 +86,9 @@ extension Controller {
         if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type) { noteArrival() }
         if type == .flagsChanged || type == .leftMouseDown { wakeLoop("tap") }   // ⌃ pointing shows its ink on the next frame
         // A press on the chat app's own window may open another chat; typing or scrolling there may too (a search), but only a press says so at once.
-        if [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(type) { noteHeaderActivity(switching: type == .leftMouseDown && pointerOnTarget) }
+        if [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(type) {
+            noteHeaderActivity(switching: type == .leftMouseDown && pointerOnTarget, by: type == .scrollWheel ? .scroll : type == .keyDown ? .quiet : .switching)
+        }
         if [.leftMouseDown, .leftMouseDragged, .rightMouseDown, .rightMouseDragged, .otherMouseDown, .otherMouseDragged, .scrollWheel].contains(type) { speaking.pointerActivity() }
         if [.leftMouseDown, .rightMouseDown].contains(type) { speaking.pressed(at: at) }   // a press elsewhere puts an answer away
         switch type {

@@ -78,6 +78,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     var headerRoundBand = 0, sentBand = 0      // the strip as last read in this round, and as last told to the brain
     var headerClickAt: CFTimeInterval = 0, headerDue: CFTimeInterval = 0, headerLate = 0, headerLooking = false
     var headerSeq = 0, openChat = ""           // reads told to the brain, numbered; the chat it settled on (WeChatHeader.swift)
+    var dingTalkLooks = DingTalkLooks(), dingTalkReads = 0   // when DingTalk's open chat is asked for, and how many times it was (DingTalk.swift)
     let headerRun = UUID().uuidString
     var listEnds: [Int: CGFloat] = [:]        // per WeChat window, where its chat list ends, as of the last time its search box showed. A chat opened in a window of its own has no list,
                                               // and the main window's edge cut its whole title off as list
@@ -379,7 +380,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         if pressed != wasPressed {
             wasPressed = pressed
             stackUntil = CACurrentMediaTime() + 0.5
-            if !pressed { noteHeaderActivity(switching: pointerOnTarget) }   // some lists open a chat on release: read from then, not from the press
+            if !pressed { noteHeaderActivity(switching: pointerOnTarget, by: .switching) }   // some lists open a chat on release: read from then, not from the press
         }
         // The window it is on: every frame while something is pressed or moving, a few times a second otherwise, once a second at a slow pace.
         if pressed || moving > 0 || goo.mode == .grabbed || now - lastRefresh >= (slow ? 1 : 0.1) { lastRefresh = now; refresh() }

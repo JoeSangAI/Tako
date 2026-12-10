@@ -15,17 +15,21 @@ extension Controller {
     // A click on the stuck chat app's window, or the app coming forward, may change it: the brain hears `looking` at once and nothing goes under the
     // chat before. Then the strip is read until two reads agree (WeChat may still be drawing the chat just clicked), at most 2.5 s; a read that already
     // names a chat the brain knows is sent straight away. Each read is one-shot and follows an event: no timer runs while nothing happens.
-    func noteHeaderActivity(switching: Bool = false) {
+    // `by`: what kind of event it was. DingTalk is asked only when that may have changed its chat (`DingTalkLooks`).
+    func noteHeaderActivity(switching: Bool = false, by kind: DingTalkLooks.Event = .quiet) {
         let front = NSWorkspace.shared.frontmostApplication
         guard [weChatBundle, dingTalkBundle].contains(front?.bundleIdentifier) else { return }
-        entrusted.noteChatActivity()
+        entrusted.noteChatActivity(by: switching ? .switching : kind)
         guard isWeChat || isDingTalk, (goo.mode == .attached || goo.mode == .open), front?.processIdentifier == pid, !desktopPanel else { return }
         let now = CACurrentMediaTime()
         if switching { tellChat(["looking": true, "bundle": bundle]) }
         if isDingTalk {
             // DingTalk tells through Accessibility, in milliseconds: look right after the click and once more when its pane has redrawn.
+            // Typing looks once when it pauses, a scroll never, and an earlier press's looks are not made (`DingTalkLooks`).
+            let looks = dingTalkLooks.after(switching ? .switching : kind == .scroll ? .scroll : .quiet)
+            guard !looks.isEmpty else { return }
             headerClickAt = now
-            for delay in [0.12, 0.6] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.followDingTalk(last: delay > 0.5) } }
+            for look in looks { DispatchQueue.main.asyncAfter(deadline: .now() + look.delay) { [weak self] in self?.followDingTalk(look) } }
             return
         }
         // Typing or scrolling only starts a round when none is under way; a click starts a new one, and reads from before it don't count.
@@ -77,14 +81,15 @@ extension Controller {
     }
 
     /// The chat open in the DingTalk window it is stuck to; the brain hears of a change, and of a name it can't read once the pane has settled.
-    func followDingTalk(last: Bool = false) {
-        guard isDingTalk, goo.mode == .attached || goo.mode == .open, !desktopPanel else { return }
+    func followDingTalk(_ look: DingTalkLooks.Look) {
+        guard dingTalkLooks.due(look), isDingTalk, goo.mode == .attached || goo.mode == .open, !desktopPanel else { return }
         let began = CACurrentMediaTime()
         let name = DingTalk.openChat(pid: pid) ?? ""
+        dingTalkReads += 1
         // The first look says a name it reads (the same one too: that settles a click inside the chat); the last one says whatever it found, nothing included.
-        guard last || !name.isEmpty else { return }
+        guard look.last || !name.isEmpty else { return }
         tellChat(["bundle": dingTalkBundle, "chat": name],
-                 timing: "chat dingtalk since-click=\(Int((began - headerClickAt) * 1000))ms read=\(Int((CACurrentMediaTime() - began) * 1000))ms")
+                 timing: "chat dingtalk since-click=\(Int((began - headerClickAt) * 1000))ms read=\(Int((CACurrentMediaTime() - began) * 1000))ms reads=\(dingTalkReads)")
     }
 
     /// `title`: the time has come to look at an ordinary window's title again (every couple of seconds while stuck on).

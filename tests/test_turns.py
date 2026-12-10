@@ -1329,6 +1329,71 @@ class TheRecord(Base):
         self.assertTrue(seen["rows"][0]["asked"].startswith("〔Claude 转来〕查一下"), "who handed it over, not what the model was told")
         self.assertTrue(seen["records"].endswith("对话记录"))
 
+    def test_a_stopped_ask_and_one_with_no_answer_each_say_which(self):
+        self.tako.ask("停下这件 " + steps({"hang": True}))
+        self.tako.until(lambda s: s["busy"], "busy")
+        self.tako.call("/stop", {})
+        self.tako.idle(3)
+        self.tako.until(lambda s: self.tako.call("/history")["rows"][0]["ended"] != "在做", "its ending", 4)
+        self.tako.ask("这件没有回答 " + steps())
+        self.tako.until(lambda s: not s["busy"] and s["error"], "a word about it", 4)
+        self.tako.until(lambda s: self.tako.call("/history")["rows"][0]["ended"] != "在做", "its ending", 4)
+        rows = self.tako.call("/history")["rows"]
+        self.assertEqual([(r["asked"][:6], r["ended"]) for r in rows], [("这件没有回答", "无回答"), ("停下这件 @", "已停止")])
+        self.assertIn("> 结局：已停止", self.records())
+        self.assertIn("> 结局：无回答", self.records())
+
+    def test_an_ask_stopped_before_its_turn_came_is_in_the_record_too(self):
+        """It waited behind another and was stopped there, so it never ran: every ask has its ending all the same."""
+        first = self.tako.agent("/agent/ask", {"text": "先做这件 " + steps({"until": "go"}, {"say": "第一件好了"}), "from": "Claude"})
+        self.tako.agent_until(first["id"], lambda s: s["state"] == "working" and self.tako.owner_turns(), "the first running")
+        second = self.tako.agent("/agent/ask", {"text": "再做这件", "from": "Claude"})
+        self.tako.agent_until(second["id"], lambda s: s["state"] == "queued", "the second waiting its turn")
+        self.tako.agent("/agent/stop", {"id": second["id"]})
+        (self.tako.home / "go").write_text("")
+        self.tako.agent_until(first["id"], lambda s: s["state"] == "done", "the first done")
+        self.tako.agent_until(second["id"], lambda s: s["state"] == "stopped", "the second over")
+        self.assertEqual(len(self.tako.owner_turns()), 1, "the stopped one never reached the model")
+        rows = self.tako.call("/history")["rows"]
+        self.assertEqual([(r["asked"], r["ended"]) for r in rows if "再做这件" in r["asked"]], [("〔Claude 转来〕再做这件", "已停止")])
+        self.assertEqual([r["ended"] for r in rows if "先做这件" in r["asked"]], ["答完了"])
+
+    def test_an_ask_that_could_not_start_is_in_the_record_too(self):
+        """No thread to put it on (the brain is logged out, or gone): the owner is told why, and the record says how it ended."""
+        self.tako.restart(lambda: (self.tako.home / "no_thread").write_text(""))  # from the start: the shared thread is made before the first word
+        self.tako.stick()
+        self.tako.call("/ask", {"text": "这件开不了头"})
+        self.tako.until(lambda s: not s["busy"] and s["error"], "a word about it", 8)
+        self.assertEqual(self.tako.owner_turns(), [], "nothing reached the model")
+        rows = self.tako.until(lambda s: self.tako.call("/history")["rows"], "its record", 4) and self.tako.call("/history")["rows"]
+        self.assertEqual([(r["asked"], r["ended"]) for r in rows], [("这件开不了头", "出错")])
+
+    def test_what_the_last_run_left_under_way_gets_its_ending_at_the_start(self):
+        """Killed, updated or quit in the middle: the record said 在做 for ever. The next start closes it, with the reason, once."""
+        self.tako.ask("这件做到一半 " + steps({"hang": True}))
+        self.tako.until(lambda s: s["busy"] and self.tako.owner_turns(), "under way")
+        self.tako.until(lambda s: "这件做到一半" in self.records(), "its beginning in the record", 4)
+        self.assertNotIn("结局", self.records())
+
+        def from_before():  # an ask an older Tako stopped, in the words it used then
+            at = time.time() - 3600
+            day = next((self.tako.output / "对话记录").glob("*.md"))
+            meta = {"r": "job", "id": at, "k": "window:com.apple.iWork.Keynote:1", "n": "稿子", "asked": "以前停掉的一件", "folder": "", "ended": "停了", "done": at + 5, "files": [], "touched": []}
+            with open(day, "a") as out:
+                out.write(f"<!-- tako {json.dumps(meta, ensure_ascii=False)} -->\n\n> 结局：停了\n\n")
+        self.tako.restart(from_before)
+        self.assertEqual(self.records().count("> 结局：未完成（Tako 在这件事做完前退出了）"), 1)
+        rows = self.tako.call("/history")["rows"]
+        self.assertEqual([(r["asked"][:6], r["ended"]) for r in rows], [("这件做到一半", "未完成"), ("以前停掉的一件"[:6], "已停止")])
+        marks = [json.loads(line[len("<!-- tako "):line.rindex("-->")]) for line in self.records().split("\n") if line.startswith("<!-- tako ")]
+        last = {}
+        for mark in marks:
+            if mark.get("r") == "job":
+                last[mark["id"]] = mark
+        self.assertNotIn("在做", [mark["ended"] for mark in last.values()], "whoever reads the file itself sees no ask still under way")
+        self.tako.restart()
+        self.assertEqual(self.records().count("结局：未完成"), 1, "closed once, not at every start")
+
     def test_a_new_folder_takes_everything_along(self):
         self.tako.ask(steps({"make": "方案.docx"}, {"say": "写好了"}))
         self.tako.until(lambda s: "写好了" in self.tako.said(s), "the answer", 4)

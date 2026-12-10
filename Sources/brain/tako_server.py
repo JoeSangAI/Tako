@@ -381,6 +381,8 @@ async def main():
         outputs.tidy_runtime()
     with contextlib.suppress(OSError):
         WORKING.write_text("[]")
+    with contextlib.suppress(Exception):
+        records.close_unfinished()  # What the last run left under way gets its ending: nothing says 在做 for ever.
 
     companion = Companion(None)
     companion.loop = asyncio.get_running_loop()

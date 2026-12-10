@@ -16,6 +16,7 @@ What a turn does is written in its own text as @@[...steps...]@@; with no steps 
   {"note": text}                a commentary message on the way, as the model reports progress
   {"change": path}              a file change there, asking for approval the way the real server does
 A file `steer_fails` in $FAKE_CODEX_HOME makes every turn/steer fail, as when the turn has just ended or the brain can't steer.
+A file `no_thread` there makes every thread/start fail, as when the brain can't take anything on (not logged in, say).
 Everything received is written to $FAKE_CODEX_LOG, one JSON object per line.
 """
 import itertools
@@ -143,6 +144,8 @@ def handle(message):
         note("clock", tz=os.environ.get("TZ"))
         send({"id": request_id, "result": {"userAgent": "fake"}})
     elif method == "thread/start":
+        if os.path.exists(os.path.join(HOME, "no_thread")):
+            return send({"id": request_id, "error": {"code": -32000, "message": "Authentication required"}})
         thread = str(uuid.uuid4())
         loaded.add(thread)
         instructions[thread] = params.get("developerInstructions") or ""

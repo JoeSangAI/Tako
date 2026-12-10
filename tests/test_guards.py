@@ -257,6 +257,9 @@ class WhatTheOwnerAsked(unittest.TestCase):
         """The records in Tako's folder hold what the panel showed and each ask's ending, never a chat or a window by itself."""
         self.assertIn("records.begin, conversation_key(chat, events), (chat or {}).get(\"name\") or (window or {}).get(\"app\"), instruction, output)", TURNS)
         self.assertEqual(TURNS.count("records.begin"), 1)
+        # An ask that never began is recorded with the same words, from the one other place.
+        self.assertIn("records.never_began, conversation_key(chat, events), (chat or {}).get(\"name\") or (window or {}).get(\"app\"), instruction,", TURNS)
+        self.assertEqual(TURNS.count("records.never_began"), 1)
         kept = source("records")
         for private in ("render", "read_wechat", "_said_since", "screenshot", "import chats", "look_at"):
             self.assertNotIn(private, kept.split('"""')[2])
@@ -1541,6 +1544,90 @@ assert(DingTalk.header(Array(header.prefix(1)), pane: pane)?.about == "")
             binary = pathlib.Path(folder, "test")
             subprocess.run(["swiftc", "-module-cache-path", _swift_cache, str(NATIVE / "DingTalk.swift"), str(main), "-o", str(binary)], check=True, capture_output=True)
             subprocess.run([str(binary)], check=True, capture_output=True)
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
+    def test_dingtalk_is_asked_only_when_its_chat_may_have_changed(self):
+        '''Every key, press and scroll tick used to ask DingTalk twice which chat is open, each a walk through its Accessibility tree on the
+        main thread and a word to the brain. The same stretch of use, played through the rule: a sentence typed, a pane scrolled, three chats opened.
+        What a look reads is still said to the brain every time: only the looks became fewer.'''
+        harness = r'''
+import Foundation
+var looks = DingTalkLooks()
+var now = 100.0, reads = 0, told: [String] = []
+var pending: [(at: Double, look: DingTalkLooks.Look)] = []
+var open = "甲"
+func run(until time: Double) {
+    for due in pending.filter({ $0.at <= time }).sorted(by: { $0.at < $1.at }) where looks.due(due.look) {
+        reads += 1
+        if due.look.last || !open.isEmpty { told.append(open) }
+    }
+    pending.removeAll { $0.at <= time }
+    now = time
+}
+func happen(_ event: DingTalkLooks.Event, after gap: Double) {
+    run(until: now + gap)
+    for look in looks.after(event) { pending.append((now + look.delay, look)) }
+}
+// Stuck to it: one look sequence, as a press on the window starts it.
+happen(.switching, after: 0); run(until: now + 2)
+assert(reads == 2 && told == ["甲", "甲"], "stuck: \(reads) \(told)")
+// A sentence typed: fifty keys, five a second. Nothing is asked until the typing pauses; then the brain hears the chat once more,
+// which is what brings it back if it had left this chat meanwhile.
+reads = 0; told = []
+for _ in 0..<50 { happen(.quiet, after: 0.2) }
+run(until: now + 2)
+assert(reads == 1 && told == ["甲"], "typing: \(reads) \(told)")
+// The pane scrolled: forty ticks. A scroll opens no chat.
+reads = 0
+for _ in 0..<40 { happen(.scroll, after: 0.016) }
+run(until: now + 2)
+assert(reads == 0, "scrolling: \(reads)")
+// Three other chats clicked open, press and release each: looked at once and again when the pane has redrawn, by the release alone.
+reads = 0; told = []
+for name in ["乙", "丙", "丁"] {
+    happen(.switching, after: 3); open = name; happen(.switching, after: 0.08)
+}
+run(until: now + 2)
+assert(reads == 6 && told == ["乙", "乙", "丙", "丙", "丁", "丁"], "clicking: \(reads) \(told)")
+// A chat opened from the keyboard (a search, then Return): the look after the last key finds it.
+told = []
+for _ in 0..<6 { happen(.quiet, after: 0.15) }
+open = "戊"; happen(.quiet, after: 0.15); run(until: now + 2)
+assert(told == ["戊"], "keyboard: \(told)")
+// A pane still redrawing reads as nothing at first: not said then, said by the last look whatever it found.
+told = []; open = ""
+happen(.switching, after: 3); run(until: now + 0.3); assert(told.isEmpty); run(until: now + 2)
+assert(told == [""], "unreadable: \(told)")
+// Typing right after a press takes none of the press's looks away, and gets one of its own once it pauses:
+// a key that opened another chat half a second after the press is seen after the pane had time to redraw.
+reads = 0; told = []; open = "己"
+happen(.switching, after: 3); happen(.quiet, after: 0.2); open = "庚"; happen(.quiet, after: 0.3); run(until: now + 0.2)
+assert(reads == 2 && told == ["己", "庚"], "press then keys, the press's looks: \(reads) \(told)")
+run(until: now + 2)
+assert(reads == 3 && told == ["己", "庚", "庚"], "press then keys, the pause's look: \(reads) \(told)")
+// A press after typing: the pause's look is not made as well.
+reads = 0
+happen(.quiet, after: 3); happen(.switching, after: 0.3); run(until: now + 2)
+assert(reads == 2, "keys then press: \(reads)")
+// What it was before: two looks for every event, none dropped.
+print((50 + 40 + 3 * 2) * 2, 1 + 0 + 6)
+'''
+        with tempfile.TemporaryDirectory(prefix="tako-dingtalk-") as folder:
+            main = pathlib.Path(folder, "main.swift"); main.write_text(harness)
+            binary = pathlib.Path(folder, "test")
+            subprocess.run(["swiftc", "-module-cache-path", _swift_cache, str(NATIVE / "DingTalk.swift"), str(main), "-o", str(binary)], check=True, capture_output=True)
+            counted = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual(counted, ["192", "7"], "looks for the same use, before and now")
+        # Every way DingTalk's open chat is asked for on an event goes through that rule; the owner speaking and a fill's check ask for themselves.
+        header, held = native("WeChatHeader"), native("Entrusted")
+        self.assertIn("guard dingTalkLooks.due(look), isDingTalk", header.split("func followDingTalk(_ look: DingTalkLooks.Look)", 1)[1].split("\n    }", 1)[0])
+        self.assertNotIn("for delay in [0.12, 0.6]", header)
+        note = held.split("func noteChatActivity(", 1)[1].split("guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == weChatBundle", 1)[0]
+        self.assertIn("dingTalkLooks.after(kind)", note)
+        self.assertIn("self.dingTalkLooks.due(look)", note)
+        asked = [name for name, code in ((f.stem, f.read_text()) for f in NATIVE.glob("*.swift")) if "DingTalk.openChat(" in code or "DingTalk.read(" in code]
+        self.assertEqual(sorted(asked), ["Entrusted", "Hands", "WeChatHeader"])
+        self.assertIn("type == .scrollWheel ? .scroll : type == .keyDown ? .quiet : .switching", native("Pointing"))
 
     # Source reminder: this inspects code structure and does not by itself prove runtime behavior.
     def test_dingtalk_is_read_through_accessibility_only(self):
