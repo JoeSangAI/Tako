@@ -316,6 +316,22 @@ class Incremental(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(memory.journal)
         self.assertFalse((self.root / "ontology.jsonl").exists())
 
+    async def test_who_a_chat_is_with_comes_from_the_ontology_not_the_index(self):
+        # A partner showed up only beside a client's to-do and a draft took him for that client's customer.
+        rows = {"Ana": {"id": "Ana", "kind": "subject", "name": "Ana", "note": "Partner at the Lisbon office",
+                        "organization": "Lisbon office"},
+                "client": {"id": "client", "kind": "action", "name": "Shop｜ask Ana for the campaign data", "status": "open"},
+                "Bo": {"id": "Bo", "kind": "subject", "name": "Bo", "aliases": ["Ana"]}}
+        class Source:
+            async def read(self):
+                return ontology.OntologyView(dict(rows))
+        memory = ontology.Memory(source=Source(), root=self.root)
+        self.assertEqual(await memory.who("Bo"), "")
+        rows.pop("Bo")
+        self.assertEqual(await memory.who("Ana"), "Partner at the Lisbon office")
+        self.assertEqual(await memory.who("Shop"), "")
+        self.assertEqual(await memory.who("Someone else"), "")
+
     async def test_unavailable_external_source_does_not_build_a_second_ontology(self):
         class Source:
             async def read(self):

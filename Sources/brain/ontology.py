@@ -354,6 +354,23 @@ class Memory:
                          if any(row.get("direct") for row in fields.values())}
             return summary({**items, **actions}, corrected=corrected)
 
+    async def who(self, name):
+        """Who a chat is with, as the ontology records them: said beside the chat, since a short index can leave people out
+        and a draft's voice starts from who the other side is. One clear person or nothing; never a guess."""
+        if not name:
+            return ""
+        async with self.correcting:
+            view = await self._external_view() if self.external else OntologyView(self.items, self.journal.state["redirects"])
+        ids = [identity for identity in view.find(name) if view.items[identity].get("kind") == "subject"]
+        if len(ids) != 1:
+            return ""
+        item, facts = view.items[ids[0]], []
+        for key in ("note", "organization", "client"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip() and not any(value.strip() in fact for fact in facts):
+                facts.append(value.strip())
+        return "；".join(facts)[:240]
+
     def traces(self):
         """Only panel words, read in place. Stable positions survive output-folder moves."""
         fresh, positions = [], {}

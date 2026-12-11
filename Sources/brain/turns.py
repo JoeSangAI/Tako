@@ -455,6 +455,9 @@ class Turns:
             parts += [local_now(), *self._news_for_brain(brain)]
             if window:
                 within = f"｜{CHAT_APPS.get(chat.get('kind', 'wechat'), '微信')}对话：{chat['name']}" + (f"（{chat['about']}）" if chat.get("about") else "") if chat and chat.get("kind") not in ("window", "desktop") else ""
+                who = await self.memory.who(chat["name"]) if within and not chat.get("unknown") else ""
+                if who:  # The other side as recorded, so a draft never takes them for someone a to-do merely mentions them beside.
+                    within += f"｜对方是谁（本体记录，称呼和语气按这个来）：{who}"
                 if chat and chat.get("unknown"):  # Said plainly, never guessed: the chat before is not where this was said.
                     within = "｜开着的是哪段对话没认出来，别猜是谁；要用就 look_at_window 看一眼，看不清就照实说"
                 parts.append(f"当前窗口：{window.get('app')}｜{window.get('title') or '无标题'}{within}" + await self._what_it_is_about(job, pointed_at_paths))
