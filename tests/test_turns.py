@@ -61,6 +61,8 @@ class Tako:
                 pathlib.Path(value.replace("{home}", str(self.home))).mkdir(parents=True, exist_ok=True)
         if (env or {}).get("FAKE_AGENT_START_FAILURE"):
             (self.home / "agent_dies_on_start").write_text(environment.pop("FAKE_AGENT_START_FAILURE"))
+        if environment.pop("FAKE_AGENT_LOGGED_OUT", ""):
+            (self.home / "agent_logged_out").write_text("")
         self.environment = environment
         self._start()
 
@@ -3836,6 +3838,12 @@ def noise_png(width, height):
 class QoderAsTheBrain(Base):
     config = {"office": {"agent": "qoder", "cli": "{home}/bin/agent"}}
 
+    def setUp(self):
+        # session/new can run as soon as the server starts warming the shared conversation.
+        if self._testMethodName == "test_not_logged_in_says_how":
+            self.env = {"FAKE_AGENT_LOGGED_OUT": "1"}
+        super().setUp()
+
     def test_a_finished_thread_leaves_no_record_with_the_agent(self):
         self.tako.ask("你好")
         self.tako.until(lambda s: "好的" in "".join(self.tako.said(s)), "an answer")
@@ -3848,11 +3856,21 @@ class QoderAsTheBrain(Base):
             self.assertTrue(deleted())
 
     def test_not_logged_in_says_how(self):
-        (self.tako.home / "agent_logged_out").write_text("")
         self.tako.call("/ask", {"text": "你好"})
         seen = self.tako.until(lambda s: s.get("error"), "the reason")
         self.assertIn("Qoder", seen["error"])
         self.assertIn("登录", seen["error"])
+        self.assertFalse(self.tako.requests("session/prompt"))
+
+    def test_login_expires_during_an_existing_conversation(self):
+        self.tako.ask("你好")
+        self.tako.until(lambda s: "好的" in self.tako.said(s), "a signed-in answer")
+        self.tako.idle()
+        self.tako.ask(steps({"fail": "Authentication required: Authentication is required."}))
+        seen = self.tako.until(lambda s: s.get("error"), "the reason")
+        self.assertIn("Qoder", seen["error"])
+        self.assertIn("登录", seen["error"])
+        self.assertEqual(self.tako.said(seen), ["好的"])
 
 
 class ClaudeAsTheBrain(Base):
