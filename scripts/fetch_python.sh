@@ -7,9 +7,21 @@ RELEASE="20261026"
 NAME="cpython-3.12.16+$RELEASE-aarch64-apple-darwin-install_only_stripped.tar.gz"
 SHA256="353d5f1b4fd2715e7053f12f068435d5bbad16b91e057006b5d01e0925709a7e"
 OUT="$ROOT/.build/python"
-STAMP="$OUT/.tako-$SHA256-small"
+OLD_STAMP="$OUT/.tako-$SHA256-small"
+STAMP="$OLD_STAMP-relative"
 
 [ -f "$STAMP" ] && exit 0
+
+# Python stores its source path in every code object. Compile from inside the runtime
+# so the archives carry relative names. The new stamp also retires the old signing cache.
+compile_library() {
+  (cd "$OUT" && bin/python3 -IB -m compileall -q -f --invalidation-mode unchecked-hash lib/python3.12)
+}
+if [ -f "$OLD_STAMP" ]; then
+  compile_library
+  mv "$OLD_STAMP" "$STAMP"
+  exit 0
+fi
 
 mkdir -p "$ROOT/.build"
 ARCHIVE="$ROOT/.build/$NAME"
@@ -31,5 +43,5 @@ rm -rf "$LIB/test" "$LIB/idlelib" "$LIB/tkinter" "$LIB/turtledemo" "$LIB/ensurep
 find "$OUT" -name '__pycache__' -type d -prune -exec rm -rf {} +
 find "$LIB" -name '*.a' -delete
 # Compiled ahead: nothing may be written inside a signed app, and startup shouldn't pay for it every time.
-"$OUT/bin/python3" -m compileall -q --invalidation-mode unchecked-hash "$LIB" >/dev/null || true
+compile_library
 touch "$STAMP"

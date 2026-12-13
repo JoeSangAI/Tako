@@ -853,6 +853,37 @@ class OwnerNamedPaths(unittest.TestCase):
 
 
 class NeverSends(unittest.TestCase):
+    def test_public_archives_reject_a_compiled_in_checkout_path(self):
+        import py_compile
+        import zipfile
+
+        checker = ROOT / "scripts/check_release_paths.py"
+        module = BRAIN / "tako_server.py"
+        with tempfile.TemporaryDirectory() as folder:
+            cache = pathlib.Path(folder) / "code.pyc"
+
+            def package(name, filename):
+                py_compile.compile(str(module), cfile=str(cache), dfile=filename, doraise=True)
+                with zipfile.ZipFile(pathlib.Path(folder) / name, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.write(cache, cache.name)
+
+            def check():
+                return subprocess.run([sys.executable, "-IB", str(checker), folder], capture_output=True, text=True)
+
+            names = ("Tako.zip", "Tako-update.zip")
+            for name in names:
+                package(name, module.name)
+            self.assertEqual(check().returncode, 0)
+            for name in names:
+                with self.subTest(name=name):
+                    package(name, str(module))
+                    result = check()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(name, result.stderr)
+                    self.assertNotIn(str(ROOT), result.stderr)
+                    package(name, module.name)
+            self.assertEqual(check().returncode, 0)
+
     def test_public_check_reads_pushed_objects_and_requires_a_word_list(self):
         with tempfile.TemporaryDirectory(prefix="tako-public-") as folder:
             root = pathlib.Path(folder)

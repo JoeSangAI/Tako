@@ -61,6 +61,7 @@ json.dump({"version": os.environ["VERSION"], "sha256": os.environ["SHA"], "notes
                      "python": open(f"{dist}/Tako.app/Contents/Resources/python.id").read().strip()}},
           open(f"{dist}/latest.json", "w"), ensure_ascii=False, indent=1)
 PY
+    "$ROOT/.build/python/bin/python3" -IB "$ROOT/scripts/check_release_paths.py" "$DIST"
     echo "built Tako $VERSION: $(du -h "$DIST/Tako.zip" | cut -f1), update $(du -h "$DIST/Tako-update.zip" | cut -f1)"
     ;;
   publish)
@@ -69,6 +70,7 @@ PY
     # and the whole app follows with retries.
     # Until it lands, latest.json sends new installs and a changed Python to the previous whole app, which then offers this update.
     # Safe to run again: it picks up where it stopped.
+    "$ROOT/.build/python/bin/python3" -IB "$ROOT/scripts/check_release_paths.py" "$DIST"
     COMMIT="$(git -C "$ROOT" rev-parse "$2")"
     for _ in $(seq 1 90); do
       [ "$(git -C "$ROOT" ls-remote origin refs/heads/main | cut -f1)" = "$COMMIT" ] && break
@@ -170,6 +172,7 @@ for name, entry in (("Tako.zip", found), ("Tako-update.zip", found["patch"])):
     entry["zip"] = f"{base}/{name}"
 json.dump(found, open(f"{files}/latest.json", "w"), ensure_ascii=False, indent=1)
 PY
+    "$ROOT/.build/python/bin/python3" -IB "$ROOT/scripts/check_release_paths.py" "$FILES"
     ssh -o BatchMode=yes "$HOST" "mkdir -p '$FOLDER/v$VERSION'"
     scp -q -o BatchMode=yes "$FILES/Tako.zip" "$FILES/Tako-update.zip" "$HOST:$FOLDER/v$VERSION/"
     scp -q -o BatchMode=yes "$ROOT/install.sh" "$HOST:$FOLDER/install.sh.part"
