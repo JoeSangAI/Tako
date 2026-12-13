@@ -117,10 +117,21 @@ def _recent(back=KEEP_DAYS):
             yield day, meta, text
 
 
-def entrust(item, text=""):
+def memory_entrust(item):
+    """A disabled or incomplete memory service can still own a local promise.
+    Older records from before the separate role only have the original destination.
+    """
+    target = item.get("entrust_endpoint")
+    return item.get("r") == "entrusted_memory" or ("entrust_endpoint" in item and (
+        target is None or isinstance(target, str) and target.partition("#")[0].endswith("/api/memory")))
+
+
+def entrust(item, text="", *, memory=False):
     """A hand-over and its outcome, appended to the very same daily conversation record."""
     meta = {k: v for k, v in item.items() if k != "outcomes"}
-    meta["r"] = "entrusted"
+    # Earlier clients automatically hand every held "entrusted" item to a legacy
+    # endpoint. Keep the readable note but give memory promises their own role.
+    meta["r"] = "entrusted_memory" if memory or memory_entrust(item) else "entrusted"
     labels = {"keep": "记下提醒", "change": "改了", "cancel": "删除", "offered": "递回", "done": "做完了", "looked": "打开", "later": "稍后", "ignored": "没理会", "ask": "问过要不要提醒", "unanswered": "没回"}
     with _lock:
         label = labels.get(meta["action"])
@@ -128,10 +139,18 @@ def entrust(item, text=""):
         _append(_day(meta["at"]), _block(meta, body=f"> {label}：{actor}{text}" if label else ""))
 
 
-def entrust_exposure(identity, shown_at, now):
+def entrust_exposure(identity, shown_at, now, *, memory=False):
     """Keep the display time with the promise without changing its last action or outcome."""
+    role = "entrusted_memory_exposure" if memory else "entrusted_exposure"
     with _lock:
-        _append(_day(now), _block({"r": "entrusted_exposure", "id": identity, "place_shown_at": shown_at}))
+        _append(_day(now), _block({"r": role, "id": identity, "place_shown_at": shown_at}))
+
+
+def entrust_delivery(identity, endpoint, **metadata):
+    """Remember transport state with the existing promise, scoped to the configured hub."""
+    now = time.time()
+    with _lock:
+        _append(_day(now), _block({"r": "entrust_delivery", "id": identity, "endpoint": endpoint, **metadata}))
 
 
 def entrusted():
@@ -140,16 +159,42 @@ def entrusted():
     with _lock:
         for path in sorted(folder().glob("*.md")):
             for meta, _ in _parse(path):
-                if meta.get("r") == "entrusted_exposure":
-                    if item := found.get(meta.get("id")):
+                role = meta.get("r")
+                if role in ("entrusted_exposure", "entrusted_memory_exposure"):
+                    item = found.get(meta.get("id"))
+                    if item and role == item["r"] + "_exposure":
                         item["place_shown_at"] = meta.get("place_shown_at")
                     continue
-                if meta.get("r") != "entrusted" or not meta.get("id"):
+                if role == "entrust_delivery":
+                    item, endpoint = found.get(meta.get("id")), meta.get("endpoint")
+                    if item and isinstance(endpoint, str):
+                        delivery = item.setdefault("entrust_delivery", {}).setdefault(endpoint, {})
+                        delivery.update({key: meta[key] for key in ("mode", "receipt", "closed_request") if key in meta})
                     continue
-                outcomes = found.get(meta["id"], {}).get("outcomes", [])
+                if role not in ("entrusted", "entrusted_memory") or not meta.get("id"):
+                    continue
+                item = found.get(meta["id"], {})
+                start = meta.get("action") in ("ask", "keep")
+                if item and not start and role != item["r"] and memory_entrust(item) != (role == "entrusted_memory"):
+                    # A downgraded client can still edit an older legacy item with this id.
+                    continue
+                if (item and start and (item.get("entrust_endpoint") != meta.get("entrust_endpoint")
+                                        or memory_entrust(item) != memory_entrust(meta))):
+                    # The local id can recur after a move. Only receipts have their own
+                    # destination keys. Never replay another center's revisions or close
+                    # under the new keep, even if the app crashed before queuing it.
+                    item = {"entrust_delivery": item.get("entrust_delivery", {})}
+                outcomes = item.get("outcomes", [])
                 if meta.get("action") in ("done", "looked", "later", "ignored"):
-                    outcomes = [*outcomes, {"action": meta["action"], "reason": meta.get("reason", found.get(meta["id"], {}).get("reason")), "at": meta.get("at")}][-8:]
-                found[meta["id"]] = {**found.get(meta["id"], {}), **meta, "outcomes": outcomes}
+                    outcomes = [*outcomes, {"action": meta["action"], "reason": meta.get("reason", item.get("reason")), "at": meta.get("at")}][-8:]
+                if event := meta.get("entrust_event"):
+                    history = item.setdefault("entrust_events", [])
+                    if not history or history[-1]["event_id"] != event["event_id"]:
+                        history.append(event)
+                merged = {**item, **meta, "outcomes": outcomes}
+                if role == "entrusted_memory":
+                    merged.setdefault("entrust_endpoint", None)  # Never infer a legacy route from partial history.
+                found[meta["id"]] = merged
     return found
 
 

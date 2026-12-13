@@ -13,6 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import wechat_reader as reader
+from memory_engine import MemoryEngine
 
 HERE = Path(__file__).resolve().parent
 RUNTIME = Path(os.environ.get("TAKO_HOME") or Path.home() / "Library" / "Application Support" / "Tako")
@@ -30,6 +31,7 @@ def load_config():
 
 
 CONFIG = load_config()
+MEMORY_ENGINE = MemoryEngine.configured(CONFIG, os.environ)
 
 
 def configured_path(value):
@@ -90,7 +92,8 @@ BACKGROUND = configured_path(CONFIG.get("background_file")) or RUNTIME / "about-
 WORKBENCH_SETTING = CONFIG.get("workbench") if isinstance(CONFIG.get("workbench"), dict) else {}
 WORKBENCH = os.environ.get("TAKO_WORKBENCH") or WORKBENCH_SETTING.get("url")  # Write tests point this at an isolated copy.
 WORKBENCH_CARDS = configured_path(WORKBENCH_SETTING.get("cards"))
-HAS_WORKBENCH = bool(WORKBENCH and WORKBENCH_CARDS and WORKBENCH_CARDS.is_file())
+HAS_WORKBENCH = (MEMORY_ENGINE.configured_for_requests if MEMORY_ENGINE is not None
+                 else bool(WORKBENCH and WORKBENCH_CARDS and WORKBENCH_CARDS.is_file()))
 HAS_WECHAT = reader.enable(CONFIG.get("wechat_export"))
 # A folder that is set but can no longer be read (moved, or its keys gone): WeChat is one window again, and the panel says why,
 # so chats that used to have their own conversation don't just seem to have run together.
@@ -100,7 +103,7 @@ DINGTALK = "com.alibaba.DingTalkMac"  # read through Accessibility only: no setu
 POLL_SECONDS = 3         # While a draft waits to be sent. Only looks at file stats; the heavy read waits until this chat really changed.
 FULL_READ_SECONDS = 60   # In case the session list misses a message.
 SENT_SETTLE_SECONDS = 45 # The owner often sends one reply in several messages.
-COMPACT_AT = 120_000     # Input tokens per request at which a standing thread gets summarized.
+COMPACT_AT = 120_000     # Fallback when a standing thread reports no reliable model context window.
 COMPACT_PICTURES_AT = 3_000_000  # Bytes of screenshots on the thread. They cost few tokens, but a reconnect uploads every one of them again.
 # Each conversation (a window, a chat, the desktop) on a standing thread of its own; off, every conversation is on one shared thread as before (turns.Brain).
 PER_CONVERSATION = CONFIG.get("per_conversation_threads", True) is not False

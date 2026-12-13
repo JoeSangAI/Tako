@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 import brain
-from settings import LIGHT_MODEL, MODEL
+from settings import CONFIG, LIGHT_MODEL, MODEL
 ENV = "TAKO_PROVIDER_KEY"
 # All of them answer OpenAI's Responses API, which is all Codex speaks. `page` is where the owner makes a key.
 # DeepSeek and Qwen were run through Tako's scenes; Kimi and GLM only by their documentation until someone with a key tries.
@@ -58,6 +58,17 @@ def model():
         return found["model"]
     own = brain.current()  # the owner's Codex: a model named in brain.json, else config.json's
     return (own.get("model") if own["kind"] == "codex" else None) or MODEL
+
+
+def owner_effort():
+    """No override on the owner's own Codex. A separate provider keeps its existing budget."""
+    own = brain.current()
+    if own["kind"] != "codex":
+        return "medium" if own["kind"] == "provider" else None
+    for effort in (own.get("effort"), CONFIG.get("effort")):
+        if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
+            return effort
+    return None
 
 
 def light_model():

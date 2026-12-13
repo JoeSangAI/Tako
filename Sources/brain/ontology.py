@@ -19,7 +19,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 import records
 from ontology_journal import Journal, journal_fields
-from settings import CONFIG, RUNTIME
+from settings import CONFIG, MEMORY_ENGINE, RUNTIME
 from vendor.ontology_engine import ontology as engine
 
 KINDS = engine.KINDS
@@ -129,7 +129,7 @@ class OntologyView:
     redirects: dict = field(default_factory=dict)
 
     @classmethod
-    def decode(cls, data):
+    def decode(cls, data, *, kinds=KINDS):
         if not isinstance(data, dict) or data.get("schema_version", 1) != 1:
             raise ValueError("unsupported ontology schema")
         rows = data.get("items")
@@ -140,7 +140,7 @@ class OntologyView:
         items = {}
         for row in rows:
             if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
-                    or row.get("kind") not in KINDS or row["id"] in items
+                    or row.get("kind") not in kinds or row["id"] in items
                     or any(not isinstance(row.get(key, 0), (int, float))
                            for key in ("at", "source_updated_at"))
                     or not isinstance(row.get("sources", []), list)):
@@ -173,6 +173,19 @@ class OntologySource(Protocol):
     async def read(self) -> OntologyView: ...
 
     async def correct(self, change: dict) -> None: ...
+
+
+class CentralOntology:
+    """A configured central source remains authoritative even when it is unavailable."""
+    def __init__(self, client):
+        self.client = client
+
+    async def read(self):
+        data = await asyncio.to_thread(self.client.call, "show", {"view": "ontology"}, timeout=1)
+        return OntologyView.decode(data, kinds=(*KINDS, "statement"))
+
+    async def correct(self, change):
+        await asyncio.to_thread(self.client.correct, change)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -249,7 +262,9 @@ class Memory:
         self.receipt = ""
         workbench = CONFIG.get("workbench")
         setting = CONFIG.get("ontology_source", workbench.get("ontology") if isinstance(workbench, dict) else None)
-        if isinstance(setting, dict) and setting.get("enabled", bool(setting.get("url") or setting.get("snapshot"))) is True:
+        if MEMORY_ENGINE is not None:
+            source = source or CentralOntology(MEMORY_ENGINE)
+        elif isinstance(setting, dict) and setting.get("enabled", bool(setting.get("url") or setting.get("snapshot"))) is True:
             snapshot, url = setting.get("snapshot"), setting.get("url")
             source = source or FileOntology(snapshot if isinstance(snapshot, str) else None,
                                            url if isinstance(url, str) else None)
@@ -343,12 +358,15 @@ class Memory:
             self.receipt = receipt
         return ""
 
-    async def context(self):
+    async def context(self, *, current_job=None):
         async with self.correcting:
             if self.external:
                 view = await self._external_view()
                 return summary({key: prompt_item(item) for key, item in view.items.items()})
             actions = await asyncio.to_thread(owner_actions)
+            if current_job is not None:
+                # A replacement thread gets this request directly, not again as a pending action.
+                actions.pop(f"action:job:{current_job}", None)
             items = {identity: prompt_item(item, records.current_citation) for identity, item in self.items.items()}
             corrected = {identity for identity, fields in self.journal.state["field_records"].items()
                          if any(row.get("direct") for row in fields.values())}

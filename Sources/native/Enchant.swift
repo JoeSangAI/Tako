@@ -320,7 +320,7 @@ final class Enchant {
         let grip = contact
         Task.detached { [weak self] in
             guard let image = await Hands.capture(windowID: id, size: frame.size, scale: 1) else { return }
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self, self.host.target?.id == id else { return }
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)

@@ -152,12 +152,14 @@ class Entrusted:
                 fields["after"] = max(0, int(time.time() - item.get("at", time.time())))
         settings.note_metric(**fields)
 
-    def append(self, item, action, **changes):
+    def append(self, item, action, *, mirrored=False, **changes):
         self._measure(item, action, changes.get("reason", ""))
         if item.get("from"):  # the owner's own Reminders, or their hub's to-dos: kept where they live, never written down here
             next_item = {**item, **changes, "action": action, "at": time.time()}
-            if self.hub and item["from"] == "hub":
-                self.hub.responded(item, action, changes.get("reason", ""), next_item["at"])
+            if item["from"] == "hub":
+                queued = self.hub and self.hub.responded(item, action, changes.get("reason", ""), next_item["at"])
+                if action in ("done", "cancel") and not queued:
+                    return None  # no local record for a hub-only item, so keep the original on screen
             if action in ("done", "looked", "later", "filled", "ignored"):
                 next_item["outcomes"] = [*item.get("outcomes", []), {"action": action, "at": next_item["at"]}][-8:]
             identity = item["id"][2:]
@@ -171,19 +173,51 @@ class Entrusted:
             self.outside[item["id"]] = next_item
             return next_item
         next_item = {**item, **changes, "action": action, "at": time.time(), "revision": self.revision + 1}
-        delta = {**({k: v for k, v in item.items() if k != "outcomes"} if action == "keep" else {}),
-                 **{k: v for k, v in changes.items() if action == "keep" or item.get(k) != v},
+        if (next_item.get("source") == "owner" and next_item.get("state") == "held"
+                and ((action == "keep" and item.get("state") != "held" and not next_item.get("draft")
+                      and next_item.get("quote"))
+                     or (action == "change" and item.get("entrust_event") and changes.get("quote")))):
+            revision = item.get("entrust_event", {}).get("revision", 0) + 1
+            changes["entrust_event"] = next_item["entrust_event"] = hubs.entrust_packet(
+                next_item, revision=revision, event_id=uuid.uuid4().hex
+            )
+            next_item["entrust_events"] = [*item.get("entrust_events", []), next_item["entrust_event"]]
+        # Keep the original destination through acceptance, draft delivery and later
+        # edits, even if a different service is configured by then. An ask alone is
+        # never queued: the owner's confirmation is still required.
+        owner = next_item.get("source") == "owner"
+        center = self.hub is not None and self.hub.engine is not None
+        memory_ask = action == "ask" and owner and center
+        first_keep = action == "keep" and item.get("state") != "held"
+        if (owner and (memory_ask or first_keep) and "entrust_endpoint" not in item
+                and self.hub and (self.hub.enabled or center)):
+            scoped = not center or next_item.get("entrust_event") or (memory_ask and not next_item.get("draft"))
+            changes["entrust_endpoint"] = next_item["entrust_endpoint"] = self.hub.destination if scoped else None
+        memory = records.memory_entrust(next_item)
+        # A missing endpoint and an explicit local-only destination are different.
+        full = action == "keep" or memory_ask
+        delta = {**({k: v for k, v in item.items() if k not in ("outcomes", "entrust_events", "entrust_delivery")}
+                    if full else {}),
+                 **{k: v for k, v in changes.items() if full or item.get(k) != v},
                  "id": next_item["id"], "action": action, "at": next_item["at"], "revision": next_item["revision"]}
-        records.entrust(delta, text=changes.get("offered_text", next_item.get("text", "")))
+        # The close and its delivery intent share the same append. Even a crash before
+        # the outbox rename must not separate them. No inference from old local history.
+        response = None
+        confirmed = next_item.get("entrust_endpoint") and next_item.get("entrust_event")
+        if self.hub and not mirrored and (not memory or confirmed):
+            response = self.hub.response_packet(next_item, action, changes.get("reason", ""), next_item["at"])
+        if response and response.get("_endpoint") and action in ("done", "cancel"):
+            delta["hub_close"] = response
+        records.entrust(delta, text=changes.get("offered_text", next_item.get("text", "")), memory=memory)
         self.revision = next_item["revision"]
         if action in ("done", "looked", "later", "ignored"):
             next_item["outcomes"] = [*item.get("outcomes", []), {k: next_item.get(k) for k in ("action", "reason", "at")}][-8:]
         self.items[next_item["id"]] = next_item
-        if self.hub:
+        if self.hub and not mirrored:
             if action in ("keep", "change", "restored") and next_item.get("state") == "held":
-                self.hub.entrusted(next_item)
+                self.hub.entrusted(next_item, fresh=action == "keep" and item.get("state") != "held")
             else:
-                self.hub.responded(next_item, action, changes.get("reason", ""), next_item["at"])
+                self.hub.queue_response(response)
         return next_item
 
     def _save_reminder_pacing(self, item):
@@ -212,7 +246,7 @@ class Entrusted:
             self.outside[identity] = {**item, "place_shown_at": shown_at}
             self._save_reminder_pacing(self.outside[identity])
         else:
-            records.entrust_exposure(identity, shown_at, now)
+            records.entrust_exposure(identity, shown_at, now, memory=records.memory_entrust(item))
             self.items[identity] = {**item, "place_shown_at": shown_at}
 
     def _words(self, args, job, *, draft=False):
@@ -277,6 +311,10 @@ class Entrusted:
             raise ValueError("托付动作应为 keep、change 或 cancel")
         quote, (words, asked_at) = self._words(args, job)
         item = self.items.get(str(args.get("id") or ""))
+        if item and item.get("source") == "owner" and getattr(job, "agent_source", None):
+            raise ValueError("这条提醒由主人交办，需要主人直接确认修改。")
+        if action == "keep" and item and item.get("state") != "asked":
+            raise ValueError("这个编号已用过。修改现有提醒请用 change。")
         if action == "keep" and item and item.get("state") == "asked":
             # 好, said instead of tapped: the promise it asked about, as it was put.
             if not self.accept(item["id"]):
@@ -399,11 +437,26 @@ class Entrusted:
         before = [(i["id"], i.get("due"), i.get("text")) for i in self.pending()]
         self.outside = {**{k: v for k, v in self.outside.items() if v.get("from") != "hub"}, **found}
         for local in list(self.hub.closed):  # ended somewhere else: Tako puts it down by itself
-            self.hub.closed.discard(local)
+            state = self.hub.closed.pop(local)
             item = self.items.get(local)
             if item and item.get("state") == "held":
-                self.append(item, "done", state="done", reason="elsewhere")
-        if self.offering and not self.get(self.offering["id"]):
+                if self.hub.engine is not None:
+                    receipt = self.hub.delivery.get(local, {}).get("receipt", {})
+                    if (item.get("entrust_endpoint") != self.hub.destination
+                            or item.get("entrust_event", {}).get("revision") != receipt.get("revision")):
+                        continue  # the owner edited it while the status was being read
+                self.append(item, "done" if state == "done" else "cancel", state=state, reason="elsewhere", mirrored=True)
+        if self.hub.engine is not None:
+            # An undo elsewhere restores just the same confirmed twin. Never undo a local decision
+            # on the strength of a stale read, or echo an observed change as a new owner command.
+            opened = {row.get("id") for row in outlet["items"] if isinstance(row, dict)
+                      and row.get("origin") == "entrusted" and row.get("open") is True}
+            for local, remote in self.hub.twins.items():
+                item = self.items.get(local)
+                if (remote in opened and item and item.get("entrust_endpoint") == self.hub.destination
+                        and item.get("state") != "held" and item.get("reason") == "elsewhere"):
+                    self.append(item, "restored", state="held", reason="", mirrored=True)
+        if self.offering and (self.get(self.offering["id"]) or {}).get("state") != "held":
             self.offering = None
         return before != [(i["id"], i.get("due"), i.get("text")) for i in self.pending()]
 
@@ -421,11 +474,10 @@ class Entrusted:
         if not item or item.get("state") != "held":
             return False
         reason = (self.offering or {}).get("reason") if (self.offering or {}).get("id") == identity else item.get("reason") or ("due" if item.get("due") else "transition")
-        if action == "done":
-            self.append(item, "done", state="done", reason=reason)
-            self.hand = bool(self.shown())
-        elif action == "cancel":
-            self.append(item, "cancel", state="cancelled", reason=reason)
+        if action in ("done", "cancel"):
+            state = "done" if action == "done" else "cancelled"
+            if self.append(item, action, state=state, reason=reason) is None:
+                return False
             self.hand = bool(self.shown())
         elif action == "looked":
             # Taken to it: not ended, and not to be handed over again straight away.

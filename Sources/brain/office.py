@@ -11,14 +11,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import fcntl
 import json
 import mimetypes
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections import defaultdict, deque
@@ -141,6 +144,8 @@ def current():
     model = {"model": str(found.get("model") or known["model"])} if "model" in known else {}
     if model and found.get("light_model"):  # throwaway threads (greetings, notes, feedback) on a cheaper tier, as Codex's `light_model`
         model["light_model"] = str(found["light_model"])
+    if found["agent"] == "claude" and found.get("effort") in ("low", "medium", "high", "xhigh", "max"):
+        model["effort"] = found["effort"]
     return {**known, "id": found["agent"], **model, **({"cli": found["cli"]} if found.get("cli") else {})}
 
 
@@ -186,19 +191,30 @@ def sign_in_action(found):
     return "登录一次" if found["id"] == "workbuddy" else None
 
 
+def _record_home(found):
+    """Find the same home for cleanup without locating an executable or preparing a login."""
+    if found.get("cli"):
+        return RUNTIME / "office-agent"
+    if found["id"] == "claude":
+        return CLAUDE_HOME
+    if found["id"] == "workbuddy":
+        return RUNTIME / "workbuddy-agent"
+    return QODER_HOME
+
+
 def command(found, *, tools, own=None):
     """How to start the agent: (argv, environment, the folder it keeps its records in). `tools` False: none at all, not even a search."""
+    home = _record_home(found)
     keep = KEPT if tools else ()
     if found.get("cli"):  # A stand-in: told which agent it plays, nothing else.
-        return [found["cli"], "--acp", "--plays", found["id"], *(["--keep", *keep] if keep else [])], {}, RUNTIME / "office-agent"
+        return [found["cli"], "--acp", "--plays", found["id"], *(["--keep", *keep] if keep else [])], {}, home
     if found["id"] == "claude":
         # Its tools, model and system prompt go with each session (`session_meta`); here only which `claude` to run, on its own login.
         env = _claude_env() | {"CLAUDE_CODE_EXECUTABLE": _claude_cli() or "claude", "CLAUDE_AGENT_ACP_PROTOCOL": "v1"}
         # `--acp` means nothing to it; it is how Tako's watcher and `end_agents` know an agent of Tako's own.
-        return [_node() or "node", str(CLAUDE_ACP), "--acp"], env, CLAUDE_HOME
+        return [_node() or "node", str(CLAUDE_ACP), "--acp"], env, home
     if found["id"] == "workbuddy":
         # Its own copy of node, as the desktop app runs it; a folder of Tako's own for its records, so nothing lands in the owner's WorkBuddy.
-        home = RUNTIME / "workbuddy-agent"
         # WorkBuddy 5.11 ships one build of its agent, the desktop app's own, and that build only speaks ACP on stdin beside its
         # local server (loopback, behind a password it makes up and keeps in `home`); started the old way it finds nothing to run.
         desktop_only = (not (WORKBUDDY_CLI.parents[1] / "dist/codebuddy-headless.js").exists()
@@ -212,7 +228,7 @@ def command(found, *, tools, own=None):
             env["HOME"] = str(WORKBUDDY_OWN)  # where the agent looks for its login, and the only thing this changes for it
         return argv, env | ({"CODEBUDDY_FORCE_LITE_WB_BUNDLE": "1"} if desktop_only else {}), home
     cli = str(_qoder_cli() or QWENWORK_CLI)
-    return [cli, "--acp", "--setting-sources", "project", "--tools", *(keep or ("",))], {}, QODER_HOME
+    return [cli, "--acp", "--setting-sources", "project", "--tools", *(keep or ("",))], {}, home
 
 
 def session_meta(found, system, tools):
@@ -225,6 +241,8 @@ def session_meta(found, system, tools):
     keep = list(KEPT) if tools else []
     options = {"tools": keep, "allowedTools": keep + (["mcp__tako", *(f"mcp__{name}" for name in READ_ONLY_TOOLS)] if tools else []), "settingSources": [], "extraArgs": {"strict-mcp-config": None},
                **({"model": found["model"] if tools else found.get("light_model") or found["model"]} if found.get("model") else {})}
+    if tools and found.get("effort") and dialect == "claudeCode":
+        options["effort"] = found["effort"]
     return {"_meta": {dialect: {"options": options}, **({"systemPrompt": system} if system else {})}}
 
 
@@ -285,22 +303,80 @@ def stale_login(found):
     return f"{found['name']} 的登录过期了：打开 {found['app']} 重新登录，然后再说一次。"
 
 
-def clear_records(found):
-    """The agent keeps a record of every session by the folder it ran in; Tako's ran in `SESSIONS`, and none of them should outlive the app."""
-    if not found:
-        return
-    _, _, home = command(found, tools=False)
-    marker = re.sub(r"[^A-Za-z0-9]", "-", SESSIONS.name)
-    for folder in (home / "projects").glob(f"*{marker}"):
-        for path in folder.iterdir():
-            with contextlib.suppress(OSError):
-                if path.is_dir():
-                    for inner in sorted(path.rglob("*"), reverse=True):
-                        inner.rmdir() if inner.is_dir() else inner.unlink()
-                    path.rmdir()
-                else:
-                    path.unlink()
+@contextlib.contextmanager
+def _record_directory(root, *parts):
+    """Open from / one component at a time. Never resolve a link, even above the agent's home."""
+    if not root.is_absolute() or ".." in root.parts:
+        raise PermissionError
+    with contextlib.ExitStack() as stack:
+        parent = None
+        for index, part in enumerate((*root.parts, *parts)):
+            fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if index >= len(root.parts) - 1 and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+                raise PermissionError
+            if index >= len(root.parts) and info.st_dev != os.fstat(parent).st_dev:
+                raise PermissionError
+            parent = fd
+        if sys.platform == "darwin":
+            # APFS may open a differently spelled directory. Check the descriptor without scanning sibling projects.
+            actual = fcntl.fcntl(parent, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+            if actual != os.fsencode(root.joinpath(*parts)):
+                raise PermissionError
+        yield parent
 
+
+def _record_info(parent, name):
+    entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if entry.st_uid != os.getuid() or entry.st_dev != os.fstat(parent).st_dev or entry.st_mode & 0o022:
+        raise PermissionError
+    if not (stat.S_ISDIR(entry.st_mode) or (stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1)):
+        raise PermissionError
+    return entry
+
+
+def _remove_record(parent, name, entry):
+    if stat.S_ISDIR(entry.st_mode):
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            if not os.path.samestat(entry, os.fstat(child)):
+                raise PermissionError
+            for part in os.listdir(child):
+                _remove_record(child, part, _record_info(child, part))
+        finally:
+            os.close(child)
+    if not os.path.samestat(entry, _record_info(parent, name)):
+        raise PermissionError
+    remove = os.rmdir if stat.S_ISDIR(entry.st_mode) else os.unlink
+    remove(name, dir_fd=parent)
+
+
+def clear_records(found):
+    """Only this agent's project for the exact, existing working directory."""
+    if not found or found.get("id") not in AGENTS or SESSIONS != RUNTIME / "office-sessions":
+        return
+    # sessions_folder() would create a missing directory and resolve links. Neither can prove ownership.
+    project = re.sub(r"[^A-Za-z0-9]", "-", str(SESSIONS))
+    destination = _record_directory(_record_home(found), "projects", project)
+    with contextlib.suppress(OSError), _record_directory(RUNTIME, SESSIONS.name), destination as folder:
+        names = set(os.listdir(folder))
+        for name in names:
+            with contextlib.suppress(OSError, RecursionError):
+                record = _record_info(folder, name)
+                if found["id"] == "claude":
+                    # Only the transcript identifies its companion directory. Leave unrelated files and orphans alone.
+                    if not stat.S_ISREG(record.st_mode) or not name.endswith(".jsonl"):
+                        continue
+                    session = name.removesuffix(".jsonl")
+                    if not re.fullmatch(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", session):
+                        continue
+                    if session in names:
+                        tree = _record_info(folder, session)
+                        if not stat.S_ISDIR(tree.st_mode):
+                            continue
+                        _remove_record(folder, session, tree)
+                _remove_record(folder, name, record)
 
 
 SOCKET = RUNTIME / "office-tools.sock"
@@ -397,6 +473,9 @@ class WorkBuddyLogin:
 
     def cancel(self):
         self.cancelled = True
+        self._stop()
+
+    def _stop(self):
         process = self.process
         if process and process.poll() is None:
             with contextlib.suppress(OSError):
@@ -414,7 +493,17 @@ class WorkBuddyLogin:
             return False
         _remember(process.pid, True)
         lines = queue.Queue()
-        threading.Thread(target=lambda: [lines.put(line) for line in process.stdout] or lines.put(None), daemon=True).start()
+
+        def read():
+            try:
+                with process.stdout:
+                    for line in process.stdout:
+                        lines.put(line)
+            finally:
+                lines.put(None)  # EOF can follow a successful initialize without an authenticate reply.
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
         try:
             for number, method, params in ((1, "initialize", {"protocolVersion": 1}), (2, "authenticate", {"methodId": "external"})):
                 process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n")
@@ -446,7 +535,11 @@ class WorkBuddyLogin:
             self.failed = "WorkBuddy 没能完成登录，再点一次试试。"
             return False
         finally:
-            self.cancel()
+            self._stop()  # normal cleanup is not a user cancellation
+            with contextlib.suppress(OSError):
+                process.stdin.close()
+            process.wait()
+            reader.join(timeout=1)
             _remember(process.pid, False)
 
 
@@ -494,22 +587,31 @@ class Agent:
         while chunk := await self.process.stderr.read(8192):
             self.last_said = (self.last_said + chunk)[-4096:]
 
-    async def send(self, message):
-        if self.dead:
-            raise RuntimeErrorCode("runtime_disconnected")
+    async def send(self, message, *, before_write=None):
         async with self.write_lock:
-            self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode() + b"\n")
+            if self.dead:
+                raise RuntimeErrorCode("runtime_disconnected")
+            # Stop can arrive while another request owns the pipe. No await between this check and the write.
+            if before_write:
+                before_write()
             try:
+                self.process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode() + b"\n")
                 await self.process.stdin.drain()
             except (BrokenPipeError, ConnectionResetError) as exc:
                 raise RuntimeErrorCode("runtime_disconnected") from exc
 
-    async def request(self, method, params, timeout=60):
+    async def request(self, method, params, timeout=60, *, before_write=None):
         self.next_id += 1
         ident = self.next_id
-        future = self.pending[ident] = asyncio.get_running_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
+
+        def register():
+            if before_write:
+                before_write()
+            self.pending[ident] = future
+
         try:
-            await self.send({"id": ident, "method": method, "params": params})
+            await self.send({"id": ident, "method": method, "params": params}, before_write=register)
             return await (asyncio.wait_for(future, timeout) if timeout else future)
         except asyncio.TimeoutError as exc:
             raise RuntimeErrorCode("rpc_outcome_unknown") from exc
@@ -606,6 +708,7 @@ class AcpRuntime:
         self._accepted = defaultdict(set)
         self._workers = set()
         self.server = None
+        self.socket_path, self.socket_dir = SOCKET, None
         self.closed, self.failure = True, None
         self.last_gone = None  # the last process that went away, for why
         self.owner = OWNER
@@ -618,11 +721,23 @@ class AcpRuntime:
             raise RuntimeErrorCode("unauthorized")
         await asyncio.to_thread(end_agents)
         await asyncio.to_thread(clear_records, self.found)
-        SOCKET.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            SOCKET.unlink()
-        self.server = await asyncio.start_unix_server(self._serve_tools, path=str(SOCKET), limit=64 * 1024 * 1024)
-        os.chmod(SOCKET, 0o600)
+        if self.server:
+            await self._close_tools()
+        # Darwin's sun_path holds 104 bytes including the terminator. A long home
+        # can exceed this even when it contains fewer than 104 characters.
+        if len(os.fsencode(SOCKET)) >= 104:
+            self.socket_dir = tempfile.TemporaryDirectory(prefix="tako-acp-", dir="/tmp")
+            self.socket_path = Path(self.socket_dir.name) / SOCKET.name
+        else:
+            SOCKET.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                SOCKET.unlink()
+        try:
+            self.server = await asyncio.start_unix_server(self._serve_tools, path=str(self.socket_path), limit=64 * 1024 * 1024)
+            os.chmod(self.socket_path, 0o600)
+        except BaseException:
+            await self._close_tools()
+            raise
         self.closed = False
         return {}
 
@@ -671,7 +786,7 @@ class AcpRuntime:
         if tools:  # The agent lists them while the session is still being made.
             self.tools_of[token] = [{"name": t["name"], "description": t["description"], "inputSchema": t["inputSchema"]} for t in dynamic_tools] + list(codex_tools.TOOLS)
         servers = [{"name": "tako", "command": sys.executable, "args": ["-I", str(HERE / "tako_mcp.py")],
-                    "env": [{"name": "TAKO_TOOLS_SOCKET", "value": str(SOCKET)}, {"name": "TAKO_TOOLS_TOKEN", "value": token}]}, *acp_servers()] if tools else []
+                    "env": [{"name": "TAKO_TOOLS_SOCKET", "value": str(self.socket_path)}, {"name": "TAKO_TOOLS_TOKEN", "value": token}]}, *acp_servers()] if tools else []
         try:
             result = await agent.request("session/new", {"cwd": sessions_folder(), "mcpServers": servers,
                                                           **session_meta(self.found, agent.system, agent.tools)}, timeout=120)
@@ -700,13 +815,22 @@ class AcpRuntime:
         self.later(self._prompt(agent, thread_id, turn, prompt))
         return {"turn": {"id": turn, "status": "inProgress"}}
 
+    def _current_turn(self, agent, thread, turn):
+        current = self.turns.get(thread)
+        if not current or current["id"] != turn or self.session_agent.get(thread) is not agent:
+            raise _Cancelled()
+        return current
+
     async def _prompt(self, agent, thread, turn, prompt):
+        def sending():
+            current = self._current_turn(agent, thread, turn)
+            if current["cancelled"]:
+                raise _Cancelled()
+            current["sent"] = True
+
         error, status = None, "completed"
         try:
-            if (self.turns.get(thread) or {}).get("cancelled"):
-                raise _Cancelled()  # stopped before it went out: it never goes
-            self.turns[thread]["sent"] = True
-            result = await agent.request("session/prompt", {"sessionId": thread, "prompt": prompt}, timeout=None)
+            result = await agent.request("session/prompt", {"sessionId": thread, "prompt": prompt}, timeout=None, before_write=sending)
             stop = (result or {}).get("stopReason")
             said = (self.turns.get(thread) or {}).get("text", "")
             spent = (result or {}).get("usage")
@@ -751,11 +875,15 @@ class AcpRuntime:
 
     async def interrupt(self, thread_id, turn_id):
         agent, turn = self.session_agent.get(thread_id), self.turns.get(thread_id)
-        if turn and not turn["sent"]:
+        if not turn or turn["id"] != turn_id:
+            return {}
+        if not turn["sent"]:
             turn["cancelled"] = True
         elif agent and not agent.dead:
-            with contextlib.suppress(RuntimeErrorCode):
-                await agent.send({"method": "session/cancel", "params": {"sessionId": thread_id}})
+            # ACP cancels a session, so a queued cancellation must never catch the next turn.
+            with contextlib.suppress(RuntimeErrorCode, _Cancelled):
+                await agent.send({"method": "session/cancel", "params": {"sessionId": thread_id}},
+                                 before_write=lambda: self._current_turn(agent, thread_id, turn_id))
         return {}
 
     async def let_go(self, thread_id):
@@ -794,17 +922,33 @@ class AcpRuntime:
                 return self._events[thread_id].popleft()
         return await asyncio.wait_for(take(), timeout)
 
+    def discard_temporary_socket(self):
+        # Also used by the server just before os._exit, when finalizers won't run.
+        if self.socket_dir:
+            self.socket_dir.cleanup()
+
+    async def _close_tools(self):
+        try:
+            if self.server:
+                self.server.close()
+                with contextlib.suppress(Exception):
+                    await self.server.wait_closed()
+        finally:
+            if self.server:
+                self.server = None
+                with contextlib.suppress(OSError):
+                    self.socket_path.unlink()
+            self.discard_temporary_socket()
+            self.socket_path, self.socket_dir = SOCKET, None
+
     async def close(self):
         self.closed = True
-        for agent in list(self.agents.values()):
-            await agent.close()
+        try:
+            for agent in list(self.agents.values()):
+                await agent.close()
+        finally:
+            await self._close_tools()
         self.agents.clear()
-        if self.server:
-            self.server.close()
-            with contextlib.suppress(Exception):
-                await self.server.wait_closed()
-            with contextlib.suppress(OSError):
-                SOCKET.unlink()
         for task in list(self._workers):
             task.cancel()
         with contextlib.suppress(OSError):

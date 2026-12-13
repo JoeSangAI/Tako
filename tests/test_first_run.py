@@ -343,6 +343,57 @@ class FakeSignIn:
         self.cancelled = True
 
 
+class OfficeSocket(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        home = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory(prefix="tako-", dir="/tmp")))
+        self.long_path = home / ("长" * 36) / "office-tools.sock"
+        self.assertLess(len(str(self.long_path)), 104)
+        self.assertGreater(len(os.fsencode(self.long_path)), 103)
+        self.enterContext(patch.multiple(office, SOCKET=self.long_path, SESSIONS=home / "sessions",
+                                         clear_records=lambda _: None, end_agents=lambda: None,
+                                         problem=lambda _: None))
+
+    async def test_long_home_keeps_tool_sockets_private_and_removes_them_at_exit(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        sockets = []
+        for _ in range(2):
+            runtime = office.AcpRuntime({})
+            self.addAsyncCleanup(runtime.close)
+            await runtime.start()
+            agent = SimpleNamespace(system="", tools=True, request=AsyncMock(return_value={"sessionId": "one"}))
+            await runtime._session(agent, [{"name": "test", "description": "list only", "inputSchema": {}}])
+            server = agent.request.await_args.args[1]["mcpServers"][0]
+            env = {row["name"]: row["value"] for row in server["env"]}
+            path = pathlib.Path(env["TAKO_TOOLS_SOCKET"])
+            self.assertEqual(path.parent.stat().st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            sockets.append((runtime, path, env["TAKO_TOOLS_TOKEN"]))
+        self.assertNotEqual(sockets[0][1].parent, sockets[1][1].parent)
+        for runtime, path, token in sockets:
+            for _, _, key in sockets:
+                reader, writer = await asyncio.open_unix_connection(path)
+                writer.write(json.dumps({"op": "list", "token": key}).encode() + b"\n")
+                answer = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                writer.close()
+                await writer.wait_closed()
+                self.assertEqual("tools" in answer, key == token)
+            await runtime.close()
+            self.assertFalse(path.parent.exists())
+
+    async def test_failed_socket_start_leaves_no_temporary_directory(self):
+        from unittest.mock import patch
+        runtime = office.AcpRuntime({})
+        with patch("office.asyncio.start_unix_server", side_effect=OSError("cannot listen")) as listen:
+            with self.assertRaises(OSError):
+                await runtime.start()
+        path = pathlib.Path(listen.await_args.kwargs["path"])
+        self.assertFalse(path.parent.exists())
+
+
 class OfficeLogin(unittest.TestCase):
     """Someone with WorkBuddy or Qoder and nothing else uses its login: no Codex, no key. Whether it is logged in is read from disk."""
 
@@ -486,6 +537,8 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"authMethods": [{"id": "external"}]}}), flush=True)
     elif m["method"] == "authenticate":
         print(json.dumps({"jsonrpc": "2.0", "method": "_codebuddy.ai/authUrl", "params": {"authUrl": "https://example.invalid/login?state=1"}}), flush=True)
+        if os.environ.get("FAKE_SIGN_IN") == "exit":
+            sys.exit(1)
         if os.environ.get("FAKE_SIGN_IN") == "fails":
             print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "TimeoutError"}}), flush=True)
         else:
@@ -525,6 +578,16 @@ for line in sys.stdin:
         self.assertFalse(signing.run())
         self.assertIn("没能完成登录", signing.failed)
         self.assertFalse(office.workbuddy_own())
+
+    def test_agent_exit_after_initialize_reports_failure_and_closes_pipes(self):
+        os.environ["FAKE_SIGN_IN"] = "exit"
+        signing = office.WorkBuddyLogin()
+        signing.PATIENCE = 3
+        self.assertFalse(signing.run())
+        self.assertFalse(signing.cancelled)
+        self.assertIn("没能完成登录", signing.failed)
+        self.assertIsNotNone(signing.process.returncode)
+        self.assertTrue(signing.process.stdin.closed and signing.process.stdout.closed)
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ from ladder import place_command
 from lecture import Lectures
 from prompts import point_label
 from routes import serve
-from settings import DINGTALK, HAS_WECHAT, HAS_WORKBENCH, INBOX, RUNTIME, WECHAT, WECHAT_LOST, WORKING, ZONE, app_version, clock, conversation_key, local_today, output_root, set_output_root
+from settings import DINGTALK, HAS_WECHAT, HAS_WORKBENCH, INBOX, MEMORY_ENGINE, RUNTIME, WECHAT, WECHAT_LOST, WORKING, ZONE, app_version, clock, conversation_key, local_today, output_root, set_output_root
 
 SAME_THING_SECONDS = 600
 
@@ -101,8 +101,8 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         self.saved = records.load()  # conversations already visited, so returning to one keeps its thread; a week of them outlives a restart
         self.entrusted = Entrusted()
         self.memory = Memory()
-        # The owner's hub is the same loopback source their memory reads (`hub.py`); none configured, nothing changes.
-        self.entrusted.hub = Hub(getattr(self.memory.source, "url", None), RUNTIME)
+        self.entrusted.hub = Hub(getattr(self.memory.source, "url", None), RUNTIME,
+                                 items=self.entrusted.items.values(), engine=MEMORY_ENGINE)
         self.hub_wake = None
         self.keeping = False   # a save of the conversations is on its way
         self.offered = set()   # files the owner dragged or picked, which the panel may preview before they send them
@@ -165,10 +165,16 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
             held = [i for i in self.entrusted.own_pending() if i.get("source") == "owner"]
             try:
                 outlet = await asyncio.to_thread(hub.exchange, held)
-                if outlet is not None and self.entrusted.from_hub(outlet):
-                    self._later(self.native("entrustedSync", **self.entrusted.native_state(), timeout=30))
+                changed = outlet is not None and self.entrusted.from_hub(outlet)
             except Exception:
-                pass  # the hub is the owner's own service: whatever it answers, the hand keeps working
+                outlet, changed = None, False
+            if outlet is None and hub.engine is not None:
+                # A lost grant must remove the service's cards, including any active offer.
+                # Locally entrusted promises and the pending delivery queue stay intact.
+                hub.closed.clear()
+                changed = self.entrusted.from_hub({"items": []})
+            if changed:
+                self._later(self.native("entrustedSync", **self.entrusted.native_state(), timeout=30))
             try:
                 await asyncio.wait_for(self.hub_wake.wait(), timeout=300)
             except asyncio.TimeoutError:
@@ -386,29 +392,32 @@ async def main():
 
     companion = Companion(None)
     companion.loop = asyncio.get_running_loop()
-    if args.with_app:
-        leaving = threading.Lock()
+    leaving = threading.Lock()
 
-        def leave(*_):
-            """The app quitting (SIGTERM) or gone (stdin closed): whichever comes first, once."""
-            if not leaving.acquire(blocking=False):
-                return
+    def leave(*_):
+        """The app quitting (SIGTERM) or gone (stdin closed): whichever comes first, once."""
+        if not leaving.acquire(blocking=False):
+            return
+        if args.with_app:
             companion.setup.cancel()
-            companion.keep_now()
+        companion.keep_now()
+        if args.with_app:
             with contextlib.suppress(Exception):  # A day of trying Tako out, sent as it quits if nothing went out today. Never holds the quit up for long.
                 companion.feedback.send_due(timeout=3)
             with contextlib.suppress(Exception):  # An office agent keeps a record of every session, and its process doesn't follow ours out: neither outlives the app.
                 end_agents()
                 office.clear_records(office.current())
-            os._exit(0)
+        if isinstance(companion.runtime, office.AcpRuntime):
+            with contextlib.suppress(OSError):
+                companion.runtime.discard_temporary_socket()
+        os._exit(0)
 
+    signal.signal(signal.SIGTERM, leave)
+    if args.with_app:
         def leave_with_app():
             sys.stdin.buffer.read()
             leave()
-        signal.signal(signal.SIGTERM, leave)
         threading.Thread(target=leave_with_app, daemon=True).start()
-    else:
-        signal.signal(signal.SIGTERM, lambda *_: (companion.keep_now(), os._exit(0)))
     # Pasted images and whatever else was handed over last time do not outlive the app.
     shutil.rmtree(INBOX, ignore_errors=True)
     with contextlib.suppress(OSError, RuntimeErrorCode):  # Not fatal: the next question tries again and says what is wrong.

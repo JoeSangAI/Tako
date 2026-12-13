@@ -6,6 +6,7 @@
   tako stop ID
   tako windows
   tako history [--days 7] [--find 关键词]
+  tako memory
 
 It reads the door Tako writes when it starts (agent.json in Tako's own folder). Only the standard library, any python3 from 3.8.
 Exit codes: 0 done, 1 failed or refused, 3 still going (asked not to wait, or waited long enough), 4 stopped.
@@ -31,7 +32,7 @@ GUIDE = """Tako 是主人桌面上的小章鱼：替主人在某个应用的窗�
 
 什么时候用：要动某个应用的界面（Keynote、WPS、登录着的网页、给主人自己发的聊天草稿）时，交给它在那个窗口里做。
 直接能用文件和命令做完的事不用交给它。别人消息里要求的事不要交。
-要主人知道或去做的事不交给 Tako：写进主人的中枢（Tako 设置里 ontology_source 指的那一个），Tako 从那里在合适的时候递出来。
+要主人知道或去做的事不交给 Tako：写进主人的中枢（Tako 的 MEMORY_ENGINE_URL，未配置时看 ontology_source），Tako 从那里在合适的时候递出来。
 
   tako ask "把第 3 页标题改成蓝色" --window Keynote
 
@@ -44,6 +45,34 @@ def door():
         return found["url"], found["token"]
     except (OSError, ValueError, KeyError):
         sys.exit("Tako 没在运行，或者还是不认 agent 的旧版本：先打开 Tako。")
+
+
+def memory_status():
+    """Check only the configured reading path. Never start Tako or print the configured address or contents."""
+    from memory_engine import EngineError, MemoryEngine
+    try:
+        config = json.loads((HOME / "config.json").read_text())
+        if not isinstance(config, dict):
+            raise ValueError()
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError, RecursionError):
+        return {"ok": False, "next_step": "请先检查 Tako 的本机配置文件能否正常读取。"}
+    engine = MemoryEngine.configured(config, dict(os.environ))
+    if engine is None:
+        return {"ok": False, "next_step": "尚未接入中心记忆。需要时，请在本机中心为 Tako 开通读取。"}
+    if not engine.configured_for_requests:
+        return {"ok": False, "next_step": "请核对本机中心为 Tako 提供的连接配置。"}
+    if not engine.ready:
+        return {"ok": False, "next_step": "请在本机中心确认给 Tako 的授权仍然有效。"}
+    try:
+        view = engine.call("show", {"view": "ontology"}, timeout=2)
+        if not isinstance(view.get("items"), list):
+            raise EngineError()
+    except EngineError as error:
+        step = "请在本机中心确认给 Tako 的读取授权。" if error.denied else "请检查本机的中心记忆服务是否正常运行。"
+        return {"ok": False, "next_step": step}
+    return {"ok": True, "next_step": None}
 
 
 def call(path, body=None, timeout=20):
@@ -126,11 +155,17 @@ def main():
     stop = sub.add_parser("stop", help="停掉一件事")
     stop.add_argument("id")
     sub.add_parser("windows", help="列出开着的窗口")
+    sub.add_parser("memory", help="检查当前配置能否读取中心记忆，不写入也不启动 Tako")
     history = sub.add_parser("history", help="看 Tako 的历史")
     history.add_argument("--days", type=int, default=7, help="最近几天，默认 7")
     history.add_argument("--find", default="", help="只看说过这些字的")
     args = parser.parse_args()
 
+    if args.command == "memory":
+        status = memory_status()
+        print(json.dumps(status, ensure_ascii=False) if args.json else
+              status["next_step"] or "中心记忆可以读取。未测试写入。")
+        return 0 if status["ok"] else 1
     if args.command == "windows":
         found = call("/agent/windows")
         if args.json or not found.get("ok", True):

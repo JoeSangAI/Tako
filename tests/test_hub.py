@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import pathlib
+import secrets
 import shutil
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 if "TAKO_HOME" not in os.environ:
@@ -72,6 +74,86 @@ class FakeHub:
         return [(b["id"], b["response"]) for b in self.posts if b["op"] == "respond"]
 
 
+class OutboxIsolation(unittest.TestCase):
+    """An older client sends every dictionary in hub-outbox.json, ignoring _endpoint."""
+    legacy = "http://127.0.0.1:8800/api/ontology"
+    center = "http://127.0.0.1:8800/api/memory"
+
+    def setUp(self):
+        import records
+        from entrusted import Entrusted
+        from hub import Hub
+        from memory_engine import MemoryEngine
+        self.root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(records, "folder", return_value=self.root / "records"))
+        self.Entrusted, self.Hub = Entrusted, Hub
+        self.engine = MemoryEngine(self.center, secrets.token_hex(20), instance=secrets.token_hex(32))
+
+    def start(self, engine):
+        hand = self.Entrusted()
+        hand.hub = self.Hub(self.legacy, self.root, items=hand.items.values(), engine=engine)
+        return hand
+
+    @staticmethod
+    def keep(hand, key):
+        return hand.append({"id": key, "source": "owner", "created": 1}, "keep", state="held",
+                           text="样稿的事", quote="见到林青提醒我样稿的事")
+
+    def test_center_edits_and_hub_only_answers_never_enter_the_old_clients_queue(self):
+        from memory_engine import MemoryEngine
+        old_path = self.root / "hub-outbox.json"
+        for engine in (self.engine, MemoryEngine(self.center, secrets.token_hex(20))):
+            with self.subTest(bound=bool(engine.instance)):
+                hand = self.start(engine)
+                item = self.keep(hand, "bound" if engine.instance else "unbound")
+                hand.append(item, "change", text="Edited", quote="Edit now")
+                hand.outside["h:remote"] = {"id": "h:remote", "hub": "remote", "from": "hub", "state": "held"}
+                self.assertTrue(hand.respond("h:remote", "done"))
+                self.assertFalse(old_path.exists())
+                queued = hand.hub.outbox
+                self.assertEqual([p["op"] for p in queued[-3:]], ["entrust", "entrust", "respond"])
+                self.assertEqual([p["revision"] for p in queued[-3:-1]], [1, 2])
+                self.assertEqual(self.start(engine).hub.outbox, queued)
+                legacy = self.start(None)
+                with patch.object(legacy.hub, "_open", return_value={"items": []}) as wire:
+                    legacy.hub.exchange(legacy.own_pending())
+                    wire.assert_called_once_with()
+                self.assertFalse(old_path.exists())
+
+    def test_answer_while_switched_stays_with_original_queue_in_both_directions(self):
+        old = self.start(None)
+        self.keep(old, "legacy")
+        old_path = self.root / "hub-outbox.json"
+        initial = old_path.read_bytes()
+        center = self.start(self.engine)
+        self.keep(center, "central")
+        self.assertEqual(old_path.read_bytes(), initial)
+        self.assertTrue(center.respond("legacy", "later"))
+        legacy = self.start(None)
+        self.assertEqual([p.get("response") for p in legacy.hub.outbox], [None, "later"])
+        before = old_path.read_bytes()
+        self.assertTrue(legacy.respond("central", "later"))
+        self.assertTrue(legacy.respond("central", "done"))
+        self.assertEqual(old_path.read_bytes(), before)
+        pending = self.start(self.engine).hub.outbox
+        self.assertEqual([p.get("response") for p in pending], [None, "later", "done"])
+        self.assertTrue(all(p["_endpoint"] == center.hub.destination for p in pending))
+
+    def test_unreadable_dormant_queue_is_not_replaced_or_rerouted(self):
+        center = self.start(self.engine)
+        self.keep(center, "central")
+        saved = center.hub.path.read_bytes()
+        center.hub.path.write_bytes(saved[:-1])
+        legacy = self.start(None)
+        self.assertTrue(legacy.respond("central", "done"))
+        self.assertFalse(legacy.hub.path.exists())
+        self.assertEqual(center.hub.path.read_bytes(), saved[:-1])
+        center.hub.path.write_bytes(saved)
+        # The close was recorded with the local item and recovers at its original destination.
+        restored = self.start(self.engine).hub.outbox
+        self.assertEqual([p.get("response") for p in restored], [None, "done"])
+
+
 class HubScenes(unittest.TestCase):
     def setUp(self):
         import records
@@ -86,6 +168,8 @@ class HubScenes(unittest.TestCase):
         settings.OUTPUT_ROOT = pathlib.Path(self.directory.name)
         self.addCleanup(setattr, settings, "OUTPUT_ROOT", old)
         self.fake = FakeHub()
+        if hasattr(self.fake.server, "server_close"):  # The in-memory replay has no listening socket.
+            self.addCleanup(self.fake.server.server_close)
         self.addCleanup(self.fake.server.shutdown)
         self.Hub, self.Entrusted = Hub, Entrusted
         self.hand = Entrusted()

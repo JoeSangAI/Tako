@@ -24,7 +24,8 @@ from guards import LOCAL_NAMES, SCRIPTABLE, clipped, full_chat_name, lasting_com
 from outputs import back_up, change_problem, file_in_title, file_pictures, output_roots, replace_file
 from file_access import protected_denial
 from entrusted import display_time
-from settings import CONFIG, DINGTALK, HAS_WECHAT, conversation_key, OWNER, WECHAT, WORKBENCH, WORKBENCH_CARDS, ZONE, local_today, note_metric
+from memory_engine import EngineError
+from settings import CONFIG, DINGTALK, HAS_WECHAT, conversation_key, MEMORY_ENGINE, OWNER, WECHAT, WORKBENCH, WORKBENCH_CARDS, ZONE, local_today, note_metric
 
 FEEDBACK_KINDS = {"bug": "出了问题", "rough": "不好用", "wish": "想用的场景"}
 COMING_BACK_SECONDS = 1800  # How long the last step of a job waits for the owner to come back to its window.
@@ -34,6 +35,8 @@ PICK_UPS = 2  # Turns a step that needs the window in front may start by itself 
 
 
 class Hands:
+    desk_wake = None  # Only set while the optional desk is in use.
+
     def _back_observer(self):
         if not hasattr(self, "_back_watch"):
             self._back_watch = BackWatch(self.native)
@@ -219,20 +222,22 @@ class Hands:
 
     async def _follow_hands(self, job):
         """While it works, the owner going to the window its hands are on finds Tako there, once each time they go: put somewhere else, it stays put."""
-        was_front = False
+        front_window = None
         try:
             while job in self.active:
                 window = job.hands_on["id"]
                 seen = await self.native("isBack", timeout=5, window=window)
+                if job.hands_on["id"] != window:
+                    continue  # Even "closed" only applies to the window that was probed.
                 if seen.get("error") and not seen.get("noAnswer"):  # the window has gone
                     return
                 front = bool(seen.get("front"))
                 # Only the owner's own going there: a window that came up by itself (an app opened for the job) is no reason, and they get only the result.
-                went = front and not was_front and float(seen.get("input", 99)) < OWNER_WENT_SECONDS
+                went = front and front_window != window and float(seen.get("input", 99)) < OWNER_WENT_SECONDS
                 if went and job in self.active and (await self.native("followTo", timeout=5, window=window)).get("ok"):
                     await asyncio.sleep(0.4)  # the panel moves over with the goo before it opens there
                     await self.native("followDone", timeout=5)
-                was_front = front
+                front_window = window if front else None
                 await asyncio.sleep(1)
         finally:
             job.following = False
@@ -287,8 +292,9 @@ class Hands:
                     async with self.placing:
                         if self.held.get(key) is not mark:
                             return
-                        mark["placing"] = True
-                        result = await self._place(text, files, window, chat, job)
+                        result = await self._place(text, files, window, chat, job, pending=(key, mark))
+                        if self.held.get(key) is not mark or (job and job.stopping):
+                            return
                     if not result.get("needsFront"):  # The owner's hand came back: not a failure, only not yet.
                         await self._placed(mark, result, ending)
                         return
@@ -457,7 +463,7 @@ class Hands:
         if name == "run_in_app":
             return await self._script(str(args.get("script") or ""), str(args.get("app") or ""), job)
         if name == "tell_workbench":
-            return await self._tell_workbench(args)
+            return await self._tell_workbench(args, job)
         if name == "report_feedback":
             return await self._report_feedback(args, job)
         if name == "listen":
@@ -568,11 +574,31 @@ class Hands:
             return self._reply("没发出去，可能是网络问题。可以稍后再说一次。", ok=False)
         return self._reply("发给作者了。")
 
-    async def _tell_workbench(self, args):
+    async def _tell_workbench(self, args, job=None):
         try:
             packet = workbench_packet(args, self.said, local_today())
         except ValueError as exc:
             return self._reply(str(exc), ok=False)
+        try:
+            return await self._write_workbench(packet, job)
+        finally:
+            # A conflict, lost receipt or revoked access makes the previous list unreliable too.
+            self.desk = None
+            if self.desk_wake is not None:
+                self.desk_wake.set()
+
+    async def _write_workbench(self, packet, job=None):
+        if job and job.stopping:
+            return self._reply("这一步已取消。", ok=False)
+        if MEMORY_ENGINE is not None:
+            try:
+                result = await asyncio.to_thread(MEMORY_ENGINE.workbench, packet, stopped=lambda: job and job.stopping)
+                if result is None:  # cancelled before dispatch, never an ambiguous receipt
+                    return self._reply("这一步已取消。", ok=False)
+            except EngineError as exc:
+                reason = "写入结果还没确认，先核对事项，不要直接重试。" if exc.retryable else "这次写入没有通过，请核对最新事项和操作权限。"
+                return self._reply(reason, ok=False)
+            return self._reply("外部事项服务收到了。")
         # The external task service's client owns its session check and idempotency; TAKO keeps no copy of either.
         done = await asyncio.to_thread(subprocess.run, [sys.executable, str(WORKBENCH_CARDS), "respond", "--base", WORKBENCH, "--packet", "-"],
                                        input=json.dumps(packet, ensure_ascii=False), capture_output=True, text=True, timeout=70)
@@ -634,7 +660,7 @@ class Hands:
             return None, f"{app} 没有回应" + (f"：{str(result.get('error')).strip()[:200]}" if result.get("error") else "")
         return run
 
-    async def _fill_page(self, text, field, shown, window):
+    async def _fill_page(self, text, field, shown, window, job=None):
         """Into a field of a web page, behind the owner's back (`webfill`). None: the page code can't run here, and why, for the usual way to go on."""
         app, bundle = webfill.BROWSERS[shown["bundle"]], shown["bundle"]
         text = text.rstrip("\r\n")  # a line break at the end becomes an empty paragraph in a rich editor
@@ -650,6 +676,8 @@ class Hands:
         mark = secrets.token_hex(4)
 
         async def step(name):
+            if job and job.stopping:
+                return {"error": "script", "why": "这一步已取消。"}
             output, why = await run(webfill.run_script(app, page, name, field, text, mark))
             return webfill.answer(output) if why is None else {"error": "script", "why": why}
 
@@ -702,10 +730,15 @@ class Hands:
         mark = secrets.token_hex(4)
 
         async def step(name, data=None):
+            # Reading the next piece (including EOF) yields. Stop must still allow cleanup.
+            if job.stopping and name not in ("drop", "check"):
+                return {"error": "script", "why": "这一步已取消。"}
             output, why = await run(webfill.upload_script(app, page, name, field, data, mark))
             return webfill.answer(output) if why is None else {"error": "script", "why": why}
 
         # A chooser opened by an earlier click would sit over the page for nothing: close it (it is the Cancel button, nothing chosen).
+        if job.stopping:
+            return {"ok": False, "error": "这一步已取消。"}, None
         closed = await self.native("closeFileChooser", window=window)
         said = await step("find", {"kind": webfill.kind_of(paths)})
         if said.get("error") == "button":
@@ -721,6 +754,9 @@ class Hands:
         if len(paths) > 1 and not said.get("multiple"):
             return {"ok": False, "error": f"「{box}」一次只收一个文件：一个一个传，每次 files 只给一个"}, None
         # The one card: these files, to this site. Once said yes to, the rest of this job's files for the same site go ahead.
+        if job.stopping:
+            await step("drop")
+            return {"ok": False, "error": "这一步已取消。"}, None
         allowed = job.uploads_allowed
         if site not in allowed:
             listed_files = "\n".join(f"{p.name}（{size / 1e6:.1f} MB）" for p, size in zip(paths, sizes))
@@ -778,7 +814,8 @@ class Hands:
                 await earlier["placed"].wait()
                 if (earlier.get("result") or {}).get("ok"):
                     return {"ok": True, "message": "刚才排着的那一步刚放好，没有再放一次。"}
-            self.held.pop(key, None)
+            if self.held.get(key) is earlier:
+                self.held.pop(key, None)
         if chat and HAS_WECHAT:
             known = await asyncio.to_thread(lambda: [found["name"] for found in reader.find_chats(chat)[:40]])
             chat, others = full_chat_name(chat, known, ((job.chat if job else self.chat) or {}).get("name"))
@@ -788,6 +825,8 @@ class Hands:
         # A web page fills from inside, in the background, whatever editor it uses: nothing to wait for.
         if job and not chat:
             shown = await self.native("resolve", window=window)
+            if job.stopping:
+                return {"ok": False, "error": "这一步已取消。"}
             if shown.get("ok") and shown.get("bundle") in webfill.BROWSERS:
                 self._hands_on(job, shown)
                 if files:  # a page's upload box takes the files from inside too: the system's file chooser is never opened (GitHub issue 3)
@@ -796,20 +835,32 @@ class Hands:
                         return result
                     return {"ok": False, "error": f"没有上传：{why}。不要去点上传按钮：系统的文件选择框后台选不了。{OWNER} 打开那个开关后再调一次就行；"
                                                   f"要是TA宁愿自己选，告诉TA在选择框里选哪个文件（{'、'.join(files)}），选好说一声你再接着做"}
-                result, why = await self._fill_page(text, field, shown, str(shown.get("id") or window or ""))
+                result, why = await self._fill_page(text, field, shown, str(shown.get("id") or window or ""), job)
                 if result is not None:
                     return result
+        if job and job.stopping:
+            return {"ok": False, "error": "这一步已取消。"}
         result = await self._place(text, files, window, chat, job)
-        if job and result.get("needsFront"):
+        if job and not job.stopping and result.get("needsFront"):
             result = self._hold_fill(key, text, files, WECHAT if result.get("bundle") == WECHAT else str(result.get("id") or window or ""), chat, job, result.get("app") or "那个窗口", result.get("why"))
         if why:  # the model hears why the page's own way was missed, and can tell the owner the one thing that turns it on
             told = "message" if result.get("ok") else "error"
             result = {**result, told: f"{result.get(told) or ''}（网页里的后台填法没用上：{why}）"}
         return result
 
-    async def _place(self, text, files, window, chat, job):
+    async def _place(self, text, files, window, chat, job, *, pending=None):
         """WeChat must be showing the conversation this was written for, checked again every time: the owner may have moved on since it was asked."""
-        hand = self.native if job else lambda command, **args: self._unless_needs_front(None, command, **args)
+        async def hand(command, **args):
+            if not job:
+                return await self._unless_needs_front(None, command, **args)
+            # Resolving a window and reading its title both yield. A cancelled or superseded
+            # draft must never open a chat or paste, even if that title was the right one.
+            if job.stopping or (pending and self.held.get(pending[0]) is not pending[1]):
+                return {"ok": False, "error": "这一步已取消。"}
+            if pending and command == "fill":
+                pending[1]["placing"] = True
+            return await self.native(command, **args)
+
         shown = await self.native("resolve", window=window or (WECHAT if chat else None))
         # A chat is a WeChat chat, whichever window it was asked in. Left to the job's own window, the file goes into the document.
         if chat and shown.get("bundle") != WECHAT:

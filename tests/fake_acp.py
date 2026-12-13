@@ -13,7 +13,7 @@ in its own text as @@[...steps...]@@, as for `fake_codex.py`; with no steps it s
   {"die": true}                  the process goes away
   {"usage": n}                   reports n tokens used
   {"spend": [n, usd]}            reports n tokens of context and what the turn cost, as Claude Code's adapter does, and the turn's usage with its answer
-$FAKE_CODEX_HOME/agent_dies_on_start ("n" or "always", then a line for stderr): it goes away while making a session.
+$FAKE_CODEX_HOME/agent_dies_on_start ("n" or "always", then a line for stderr): it goes away while making an owner session.
 Everything is written to $FAKE_CODEX_LOG, one JSON object per line.
 """
 import base64
@@ -145,7 +145,9 @@ def handle(message):
         sessions = {"delete": {}, "close": {}} if PLAYS != "workbuddy" else {}
         send({"id": ident, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "sessionCapabilities": sessions, "promptCapabilities": {"image": True}}}})
     elif method == "session/new":
-        dying = os.path.join(HOME, "agent_dies_on_start") if HOME else ""
+        # Only the owner's session gets Tako's MCP server. A simultaneous tool-free greeting must not take its fault.
+        owner = any(server.get("name") == "tako" for server in params.get("mcpServers") or [])
+        dying = os.path.join(HOME, "agent_dies_on_start") if HOME and owner else ""
         if dying and os.path.exists(dying):
             # Goes away while a session is being made, this many times more ("always" every time), with these last words on stderr.
             times, _, last_words = open(dying).read().partition("\n")

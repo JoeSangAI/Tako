@@ -1216,6 +1216,351 @@ class ReadOnlyToolsTheOwnerAdds(unittest.TestCase):
             self.assertEqual(settings.read_only_tools(broken), {})
 
 
+class OfficeToolsStdio(unittest.TestCase):
+    """Use the shipped stdio entry and a private socket. The only brain here records calls, never runs them."""
+
+    version = "io.modelcontextprotocol/protocolVersion"
+    capabilities = "io.modelcontextprotocol/clientCapabilities"
+    modern = {version: "2026-07-28", capabilities: {}}
+    old = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+    def setUp(self):
+        import codex_tools, prompts, socketserver, threading
+        self.calls = []
+        self.disconnected = False
+        self.answer = {"content": [{"type": "text", "text": "没有同意。"}], "isError": True}
+        self.tools = [next(t for t in prompts.TOOLS if t["name"] == "entrust"), codex_tools.SHELL]
+        self.release = threading.Event()
+        self.release.set()
+        self.arrived = threading.Event()
+        owner = self
+
+        class Brain(socketserver.StreamRequestHandler):
+            def handle(self):
+                question = json.loads(self.rfile.readline())
+                if owner.disconnected:
+                    return
+                if question.pop("token", None) != "limited-test-session":
+                    answer = {"error": "no session"}
+                elif question["op"] == "list":
+                    answer = {"tools": owner.tools}
+                else:
+                    owner.calls.append(question)
+                    owner.arrived.set()
+                    owner.release.wait(5)
+                    answer = owner.answer
+                self.wfile.write(json.dumps(answer).encode() + b"\n")
+
+        folder = tempfile.TemporaryDirectory(dir="/tmp", prefix="tako-mcp-")
+        self.addCleanup(folder.cleanup)
+        path = str(pathlib.Path(folder.name) / "tools.sock")
+        server = socketserver.ThreadingUnixStreamServer(path, Brain)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        env = {"TAKO_TOOLS_SOCKET": path, "TAKO_TOOLS_TOKEN": "limited-test-session", "HOME": folder.name}
+        self.process = subprocess.Popen([sys.executable, "-B", "-I", str(BRAIN / "tako_mcp.py")], env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self.addCleanup(self.process.__exit__, None, None, None)
+        self.addCleanup(self.process.terminate)
+        self.addCleanup(self.release.set)
+
+    def write(self, value):
+        line = value if isinstance(value, str) else json.dumps(value)
+        self.process.stdin.write(line.encode() + b"\n")
+
+    def read(self):
+        import select
+        self.assertTrue(select.select([self.process.stdout], [], [], 5)[0], "no MCP reply")
+        return json.loads(self.process.stdout.readline())
+
+    def rpc(self, method, params, ident=0):
+        self.write({"jsonrpc": "2.0", "method": method, "id": ident, "params": params})
+        reply = self.read()
+        self.assertEqual(reply["jsonrpc"], "2.0")
+        self.assertEqual(reply["id"], ident)
+        return reply
+
+    def test_discover_optional_and_no_inferred_capabilities(self):
+        for method in ("tools/list", "server/discover", "ping"):
+            result = self.rpc(method, {"_meta": self.modern}, "same-after-reply")["result"]
+            self.assertEqual(result["resultType"], "complete")
+            self.assertEqual(result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "tako")
+            if method == "server/discover":
+                self.assertEqual(result["supportedVersions"], ["2026-07-28", *self.old])
+                self.assertEqual(result["capabilities"], {"tools": {}})
+            if method == "tools/list":
+                self.assertEqual(result["tools"], self.tools)
+        for params in ({}, {"_meta": {}}, {"_meta": {self.version: "2026-07-28"}}):
+            self.assertEqual(self.rpc("tools/call", {**params, "name": "entrust", "arguments": {"action": "list"}})["error"]["code"], -32602)
+        error = self.rpc("tools/call", {"name": "entrust", "_meta": {**self.modern, self.version: "2099-12-31"}})["error"]
+        self.assertEqual(error["code"], -32022)
+        self.assertEqual(error["data"], {"requested": "2099-12-31", "supported": ["2026-07-28", *self.old]})
+        self.assertEqual(self.calls, [])
+
+    def test_direct_modern_call_sends_only_the_tool_and_validated_arguments(self):
+        self.answer = {"content": [{"type": "text", "text": "收到。"}], "isError": False}
+        args = {"action": "keep", "quote": "十分钟后提醒我", "after": {"amount": 10, "unit": "minutes"}}
+        result = self.rpc("tools/call", {"_meta": self.modern, "name": "entrust", "arguments": args})["result"]
+        self.assertEqual(result["content"], self.answer["content"])
+        self.assertFalse(result["isError"])
+        self.assertEqual(result["resultType"], "complete")
+        self.assertEqual(self.calls, [{"op": "call", "tool": "entrust", "arguments": args}])
+
+    def test_legacy_handshake_preserves_tools_and_cannot_downgrade_modern_metadata(self):
+        for wanted in (*self.old, "2099-12-31"):
+            response = self.rpc("initialize", {"protocolVersion": wanted, "capabilities": {}, "clientInfo": {"name": "fake"}})
+            self.assertEqual(response["result"]["protocolVersion"], wanted if wanted in self.old else self.old[0])
+            if wanted not in self.old:
+                self.assertIn("error", self.rpc("tools/list", {}))
+            self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            self.assertEqual(self.rpc("tools/list", {})["result"], {"tools": self.tools})
+        call = {"name": "entrust", "arguments": {"action": "list"}}
+        for broken in (None, [], False, {"protocolVersion": "2099-01-01"}, {self.capabilities: {}}, {**self.modern, self.version: 1},
+                       {**self.modern, self.capabilities: None}, {**self.modern, self.capabilities: {"extensions": []}},
+                       {**self.modern, self.capabilities: {"extensions": {"broken": {}}}}, {**self.modern, "bad key": True},
+                       {**self.modern, self.capabilities: {"sampling": {"tools": 0}}}, {**self.modern, "progressToken": []},
+                       {**self.modern, "io.modelcontextprotocol/clientInfo": {"name": "incomplete"}}):
+            self.assertEqual(self.rpc("tools/call", {**call, "_meta": broken})["error"]["code"], -32602)
+        for version in ("2099-01-01", self.old[0]):
+            req = {**call, "_meta": {**self.modern, self.version: version}}
+            self.assertEqual(self.rpc("tools/call", req)["error"]["code"], -32022)
+        self.assertEqual(self.calls, [])
+        self.assertTrue(self.rpc("tools/call", call)["result"]["isError"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_notifications_bad_envelopes_and_invalid_ids_do_not_call_a_tool(self):
+        call = {"jsonrpc": "2.0", "method": "tools/call", "params": {"_meta": self.modern, "name": "entrust", "arguments": {"action": "list"}}}
+        self.write(call)
+        self.write({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(self.rpc("ping", {"_meta": self.modern})["result"]["resultType"], "complete")
+        for value in (None, True, False, [], {}, 1.5):
+            self.write({**call, "id": value})
+            self.assertEqual(self.read()["error"]["code"], -32600)
+        for broken in ([], 0, {"id": 1, **call, "jsonrpc": "1.0"}, {"id": 1, **call, "result": {}}):
+            self.write(broken)
+            self.assertEqual(self.read()["error"]["code"], -32600)
+        for raw in ("{", '{"id":1,"id":2}', '{"id":NaN}', '{"id":1e999}'):
+            self.write(raw)
+            self.assertEqual(self.read()["error"]["code"], -32700)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.rpc("tools/list", {"_meta": self.modern})["result"]["tools"], self.tools)
+
+    def test_only_current_session_tools_with_matching_arguments_can_reach_the_brain(self):
+        call = {"name": "entrust", "_meta": self.modern}
+        for bad in (None, [], False, {**call, "name": "missing"}, {**call, "arguments": []},
+                    {**call, "arguments": None}, {**call, "name": ""}, {**call, "name": 0}):
+            self.assertEqual(self.rpc("tools/call", bad)["error"]["code"], -32602)
+        for arguments in ({}, {"action": "unknown"}, {"action": "cancel", "id": False}, {"action": "list", "extra": 1},
+                          {"action": "keep", "after": {"amount": True, "unit": "hours"}}, {"action": "keep", "variants": [1]}):
+            self.assertTrue(self.rpc("tools/call", {**call, "arguments": arguments})["result"]["isError"])
+        self.assertEqual(self.calls, [])
+        valid = {**call, "arguments": {"action": "list"}}
+        denied = self.rpc("tools/call", valid)["result"]
+        self.assertEqual(denied["resultType"], "complete")
+        self.assertTrue(denied["isError"])
+        self.assertEqual(denied["content"][0]["text"], "没有同意。")
+        self.tools.clear()
+        self.assertEqual(self.rpc("tools/call", valid)["error"]["code"], -32602)
+        self.assertEqual(self.calls, [{"op": "call", "tool": "entrust", "arguments": {"action": "list"}}])
+
+    def test_inflight_id_cannot_run_twice_and_approval_does_not_block_ping(self):
+        self.release.clear()
+        held = {"jsonrpc": "2.0", "id": "held", "method": "tools/call",
+                "params": {"_meta": self.modern, "name": "entrust", "arguments": {"action": "list"}}}
+        self.write(held)
+        self.assertTrue(self.arrived.wait(5))
+        self.write(held)
+        self.assertEqual(self.read()["error"]["code"], -32600)
+        self.assertIn("result", self.rpc("ping", {"_meta": self.modern}))
+        self.release.set()
+        self.assertEqual(self.read()["id"], "held")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_disconnected_session_cannot_use_a_previous_list_or_leak_its_token(self):
+        meta = {**self.modern, "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                self.capabilities: {"extensions": {"org.example/lookup": {}}}, "progressToken": "job"}
+        self.assertEqual(self.rpc("tools/list", {"_meta": meta})["result"]["tools"], self.tools)
+        self.disconnected = True
+        result = self.rpc("tools/call", {"_meta": meta, "name": "entrust", "arguments": {"action": "list"}})
+        self.assertTrue(result["result"]["isError"])
+        self.assertNotIn("limited-test-session", json.dumps(result))
+        self.assertEqual(self.calls, [])
+        self.disconnected = False
+        self.assertEqual(self.rpc("tools/list", {"_meta": meta})["result"]["tools"], self.tools)
+
+    def test_schema_checker_covers_every_tool_including_optional_ones(self):
+        import codex_tools, runpy, settings, tako_mcp
+        from unittest.mock import patch
+        with patch.object(settings, "HAS_WECHAT", True), patch.object(settings, "HAS_WORKBENCH", True), patch.object(fb, "URL", "offline"):
+            tools = runpy.run_path(str(BRAIN / "prompts.py"))["TOOLS"] + list(codex_tools.TOOLS)
+        self.assertEqual(len({t["name"] for t in tools}), len(tools))
+        self.assertTrue({"tell_workbench", "read_wechat", "report_feedback", "shell", "apply_patch"} <= {t["name"] for t in tools})
+
+        def sample(schema):
+            self.assertFalse(schema.keys() - {"type", "description", "properties", "required", "additionalProperties", "items", "enum"})
+            kind = schema["type"]
+            if kind == "object":
+                return {k: sample(s) for k, s in schema["properties"].items()}
+            if kind == "array":
+                return [sample(schema["items"])]
+            if "enum" in schema:
+                return schema["enum"][0]
+            return {"string": "value", "number": 1.5, "integer": 1, "boolean": False}[kind]
+
+        for tool in tools:
+            schema = tool["inputSchema"]
+            args = sample(schema)
+            self.assertTrue(tako_mcp.matches(args, schema), tool["name"])
+            for key in args:
+                self.assertFalse(tako_mcp.matches({**args, key: None}, schema), (tool["name"], key))
+            for key in schema["required"]:
+                self.assertFalse(tako_mcp.matches({k: v for k, v in args.items() if k != key}, schema), (tool["name"], key))
+
+
+class OfficeSessionRecords(unittest.TestCase):
+    """Only the office agent's temporary records for this runtime may go away."""
+
+    def setUp(self):
+        from unittest.mock import patch
+        import office, re, uuid
+        self.office = office
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.home = pathlib.Path(area.name).resolve() / "test__user"
+        runtime = self.home / "Library/Application Support/Tako"
+        self.cwd = runtime / "office-sessions"
+        self.cwd.mkdir(parents=True)
+        self.projects = self.home / ".claude/projects"
+        self.projects.mkdir(parents=True)
+        self.folder = self.projects / (re.sub("[^A-Za-z0-9]", "-", str(self.home.parent))
+                                       + "-test--user-Library-Application-Support-Tako-office-sessions")
+        self.found = {"id": "claude"}
+        self.session = str(uuid.uuid4())
+        isolated = patch.multiple(office, RUNTIME=runtime, SESSIONS=self.cwd, HOME=self.home, CLAUDE_HOME=self.projects.parent,
+                                  QODER_HOME=self.home / ".qoder-cn", _claude_cli=lambda: None, _node=lambda: None)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+
+    def record(self, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (self.session + ".jsonl")
+        path.touch()
+        return path
+
+    def test_only_its_full_project_name_is_used_and_repeated_cleanup_is_harmless(self):
+        import re
+        self.assertEqual(self.folder.name, re.sub("[^A-Za-z0-9]", "-", self.office.sessions_folder()))
+        own = self.record(self.folder)
+        child = self.record(self.folder / self.session / "subagents")
+        other = self.record(self.projects / ("other" + self.folder.name))
+        self.office.clear_records(self.found)
+        self.assertTrue(other.exists())
+        self.assertFalse(own.exists() or child.exists())
+        self.assertTrue(self.folder.is_dir())
+        self.office.clear_records(self.found)
+        self.assertTrue(other.exists())
+
+    def test_neither_the_project_nor_its_parents_can_redirect_cleanup(self):
+        outside = self.home / "other"
+        record = self.record(outside / self.folder.name)
+        self.folder.symlink_to(record.parent)
+        self.office.clear_records(self.found)
+        self.assertTrue(record.exists() and self.folder.is_symlink())
+        self.folder.unlink()
+        self.projects.rmdir()
+        self.projects.symlink_to(outside)
+        self.office.clear_records(self.found)
+        self.assertTrue(record.exists() and self.projects.is_symlink())
+
+    def test_links_inside_a_session_cannot_leave_the_project_or_be_removed(self):
+        outside = self.record(self.home / "other")
+        own = self.record(self.folder)
+        nested = own.with_suffix("") / "subagents"
+        nested.mkdir(parents=True)
+        (nested / "file").symlink_to(outside)
+        (nested / "directory").symlink_to(outside.parent)
+        (nested / "broken").symlink_to(self.home / "missing")
+        self.office.clear_records(self.found)
+        self.assertTrue(outside.exists())
+        for name in ("directory", "file", "broken"):
+            self.assertTrue((nested / name).is_symlink(), name)
+
+    def test_a_missing_or_linked_working_directory_does_not_authorize_any_cleanup(self):
+        own = self.record(self.folder)
+        self.cwd.rmdir()
+        self.office.clear_records(self.found)
+        self.assertTrue(own.exists())
+        self.assertFalse(self.cwd.exists())
+        other = self.home / "elsewhere" / "office-sessions"
+        other.mkdir(parents=True)
+        self.cwd.symlink_to(other)
+        self.office.clear_records(self.found)
+        self.assertTrue(own.exists())
+
+    def test_ambiguous_and_shared_files_are_preserved(self):
+        orphan = self.record(self.folder / self.session)
+        note = self.folder / "notes.txt"
+        note.touch()
+        shared = self.record(self.home / "other")
+        hard_link = self.folder / shared.name
+        os.link(shared, hard_link)
+        self.office.clear_records(self.found)
+        self.assertTrue(note.exists() and orphan.exists() and hard_link.exists())
+
+    def test_case_aliases_and_a_shared_directory_do_not_establish_ownership(self):
+        shifted = self.folder.with_name(self.folder.name.swapcase())
+        other = self.record(shifted)
+        self.office.clear_records(self.found)
+        self.assertTrue(other.exists())
+        shifted.rename(self.folder)
+        self.folder.chmod(0o777)
+        self.office.clear_records(self.found)
+        self.assertTrue((self.folder / other.name).exists())
+
+    def test_top_level_links_cannot_redirect_cleanup(self):
+        outside = self.record(self.home / "other")
+        own = self.record(self.folder)
+        linked = own.with_suffix("")
+        linked.symlink_to(outside.parent)
+        self.office.clear_records(self.found)
+        self.assertTrue(outside.exists() and linked.is_symlink() and own.exists())
+        linked.unlink()
+        own.unlink()
+        own.symlink_to(outside)
+        self.office.clear_records(self.found)
+        self.assertTrue(outside.exists() and own.is_symlink())
+
+    def test_a_directory_replaced_with_a_link_after_inspection_is_not_followed(self):
+        from unittest.mock import patch
+        outside = self.record(self.home / "other")
+        own = self.record(self.folder)
+        nested = own.with_suffix("")
+        nested.mkdir()
+        original = os.open
+
+        def replaced(name, *args, **kwargs):
+            if name == nested.name and kwargs.get("dir_fd") is not None and not nested.is_symlink():
+                nested.rename(nested.with_name("moved"))
+                nested.symlink_to(outside.parent)
+            return original(name, *args, **kwargs)
+
+        with patch.object(os, "open", replaced):
+            self.office.clear_records(self.found)
+        self.assertTrue(nested.is_symlink() and outside.exists() and own.exists())
+
+    def test_other_office_agents_keep_their_own_project_layouts(self):
+        for agent, home in (("workbuddy", self.office.RUNTIME / "workbuddy-agent"), ("qoder", self.office.QODER_HOME),
+                            ("qwenwork", self.office.QODER_HOME)):
+            with self.subTest(agent=agent):
+                project = home / "projects" / self.folder.name
+                own = self.record(project / self.session)
+                outside = self.record(project.parent / "other-office-sessions")
+                self.office.clear_records({"id": agent})
+                self.assertTrue(outside.exists())
+                self.assertFalse(own.exists())
+
+
 class AnOfficeAgentsOwnTools(unittest.TestCase):
     """With WorkBuddy or Qoder as the brain, only Tako's tools run: the agent's own are refused, and Codex's two are Tako's, sandboxed."""
 
@@ -1227,6 +1572,80 @@ class AnOfficeAgentsOwnTools(unittest.TestCase):
         options = [{"optionId": "a", "kind": "allow_always"}, {"optionId": "o", "kind": "allow_once"}, {"optionId": "r", "kind": "reject_once"}]
         runtime = self.acp.AcpRuntime({"id": "workbuddy", "name": "WorkBuddy"})
         return runtime.permission({"toolCall": {"title": tool, "_meta": {meta_key: tool}}, "options": options})["outcome"]["optionId"]
+
+    def test_stop_while_an_office_prompt_waits_for_the_pipe(self):
+        import asyncio
+
+        async def scenario(folder):
+            queued, released = asyncio.Event(), asyncio.Event()
+
+            class ObservedLock(asyncio.Lock):
+                async def acquire(self):
+                    if self.locked():
+                        queued.set()
+                    return await super().acquire()
+
+                def release(self):
+                    super().release()
+                    released.set()
+
+            runtime = self.office.AcpRuntime({"id": "workbuddy"})
+            runtime.closed = False
+            agent = self.office.Agent(runtime, [], {})
+            agent.write_lock = ObservedLock()
+            log = folder / "requests"
+            process = agent.process = await asyncio.create_subprocess_exec(
+                sys.executable, "-B", str(ROOT / "tests/fake_acp.py"), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                cwd=folder, env={**os.environ, "FAKE_CODEX_HOME": str(folder), "FAKE_CODEX_LOG": str(log)})
+
+            async def finish(turn):
+                while True:
+                    event = await runtime.event(thread)
+                    if event["method"] == "turn/completed":
+                        self.assertEqual(event["params"]["turn"]["id"], turn)
+                        return event["params"]["turn"]["status"]
+
+            try:
+                await agent.send({"id": 0, "method": "session/new", "params": {"cwd": str(folder), "mcpServers": []}})
+                thread = json.loads(await process.stdout.readline())["result"]["sessionId"]
+                runtime.session_agent[thread] = agent
+                async with agent.write_lock:
+                    first = (await runtime.start_turn(thread, "不应发出"))["turn"]["id"]
+                    await queued.wait()
+                    self.assertFalse(runtime.turns[thread]["sent"])
+                    await runtime.interrupt(thread, first)
+                self.assertEqual(await finish(first), "interrupted")
+                self.assertFalse(agent.pending)
+
+                # Its next turn gets through. Keep the completed reply on the pipe until Stop is queued too.
+                released.clear()
+                second = (await runtime.start_turn(thread, "第二次"))["turn"]["id"]
+                await released.wait()
+                async with agent.write_lock:
+                    queued.clear()
+                    late = asyncio.create_task(runtime.interrupt(thread, second))
+                    await queued.wait()
+                    agent.reader = asyncio.create_task(agent._read())
+                    self.assertEqual(await finish(second), "completed")
+                    third = (await runtime.start_turn(thread, "第三次"))["turn"]["id"]
+                    await runtime.interrupt(thread, second)
+                await late
+                self.assertEqual(await finish(third), "completed")
+                self.assertFalse(agent.pending)
+                entries = [json.loads(line) for line in log.read_text().splitlines()]
+                sent = [row for row in entries if row["kind"] == "request"]
+                self.assertEqual([row["method"] for row in sent], ["session/new", "session/prompt", "session/prompt"])
+                self.assertEqual([row["params"]["text"] for row in sent[1:]], ["第二次", "第三次"])
+            finally:
+                process.stdin.close()
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+                if agent.reader:
+                    await agent.reader
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(asyncio.wait_for(scenario(pathlib.Path(folder)), 8))
 
     def test_its_own_tools_are_refused_whatever_they_are_called(self):
         for tool in ("Bash", "Write", "WeChatReply", "WeComReply", "ImageGen", "SendMessage", "SomethingNew"):
@@ -1304,12 +1723,16 @@ class AnOfficeAgentsOwnTools(unittest.TestCase):
                 self.assertIn("/2.10.2/", self.office._claude_cli(), "the newest the Claude app keeps, whatever it is called")
             import brain
             with patch.object(brain, "FILE", pathlib.Path(folder, "brain.json")):
-                brain.FILE.write_text(json.dumps({"kind": "acp", "agent": "claude", "model": "claude-sonnet-9"}))
+                brain.FILE.write_text(json.dumps({"kind": "acp", "agent": "claude", "model": "claude-sonnet-9", "effort": "high"}))
                 found = self.office.current()
+                brain.FILE.write_text(json.dumps({"kind": "acp", "agent": "claude", "effort": "ultra"}))
+                self.assertNotIn("effort", self.office.current())
                 brain.FILE.write_text(json.dumps({"kind": "acp", "agent": "claude"}))
                 self.assertEqual(self.office.current()["model"], "sonnet", "a tier by default, which Claude Code keeps on its newest model")
         options = self.office.session_meta(found, "x", tools=True)["_meta"]["claudeCode"]["options"]
         self.assertEqual(options["model"], "claude-sonnet-9", "any model the owner names goes as it is")
+        self.assertEqual(options["effort"], "high")
+        self.assertNotIn("effort", self.office.session_meta(found, "x", tools=False)["_meta"]["claudeCode"]["options"])
         light = {**found, "light_model": "haiku"}
         self.assertEqual(self.office.session_meta(light, "x", tools=False)["_meta"]["claudeCode"]["options"]["model"], "haiku", "a throwaway thread on the cheaper tier")
         self.assertEqual(self.office.session_meta(light, "x", tools=True)["_meta"]["claudeCode"]["options"]["model"], "claude-sonnet-9")

@@ -986,7 +986,7 @@ extension Controller {
         Task.detached { [weak self] in
             let image = await Hands.capture(windowID: id, size: size, scale: 0.5)
             let skin = image.flatMap { Skin(image: $0, height: size.height) }
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.skinBusy = false
                 if self.skinDirty { self.skinDirty = false; self.sampleSkin() }

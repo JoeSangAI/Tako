@@ -140,7 +140,7 @@ def workbench_packet(args, said, today):
         raise ValueError("kind 只能是 capture、supplement、answer、complete")
     missing = [key for key in ("item", "action", "revision", "date") if args.get(key) in (None, "")]
     if missing:
-        raise ValueError(f"缺 {'、'.join(missing)}，先从 /api/desk 读这个事项")
+        raise ValueError(f"缺 {'、'.join(missing)}，先核对今天事项里的编号、版本和日期")
     return {"target": "action", "source_id": source_id, "id": str(args["item"]), "action_id": str(args["action"]), "revision": args["revision"],
             "date": str(args["date"]), "kind": "text" if kind == "supplement" else kind, "text": text}
 

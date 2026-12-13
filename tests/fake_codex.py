@@ -12,7 +12,7 @@ What a turn does is written in its own text as @@[...steps...]@@; with no steps 
                                 the scene needs it, whatever the machine's load (no clock decides what overlapped what)
   {"every_turn": true}          first step only: the rest also runs for every later turn that has no steps of its own
   {"die": true}                 the process goes away
-  {"usage": n}                  reports n input tokens
+  {"usage": n}                  reports n input tokens, optionally with modelContextWindow
   {"note": text}                a commentary message on the way, as the model reports progress
   {"change": path}              a file change there, asking for approval the way the real server does
 A file `steer_fails` in $FAKE_CODEX_HOME makes every turn/steer fail, as when the turn has just ended or the brain can't steer.
@@ -133,7 +133,10 @@ def run_turn(thread, turn, text):
         elif "die" in step:
             os._exit(1)
         elif "usage" in step:
-            event("thread/tokenUsage/updated", threadId=thread, turnId=turn, tokenUsage={"last": {"inputTokens": step["usage"]}, "total": {"totalTokens": step["usage"]}})
+            usage = {"last": {"inputTokens": step["usage"]}, "total": {"totalTokens": step["usage"]}}
+            if "modelContextWindow" in step:
+                usage["modelContextWindow"] = step["modelContextWindow"]
+            event("thread/tokenUsage/updated", threadId=thread, turnId=turn, tokenUsage=usage)
     finish(thread, turn, "interrupted" if stop.is_set() else "completed")
 
 
