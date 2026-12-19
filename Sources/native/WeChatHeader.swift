@@ -196,7 +196,11 @@ extension Controller {
 
     func setWatching(_ on: Bool) {
         if on { panelPlace = .window }
-        if !on { listener?.stop(); listener = nil }  // peeled off, it stops listening too; the server files what it heard
+        if !on, let active = listener {  // only stop the listener attached to the window just left
+            Task { @MainActor [weak self] in
+                if self?.listener === active { self?.stopListening() }
+            }
+        }
         if on { sentBand = 0; openChat = ""; noteHeaderActivity(switching: true) }
         post(path: "/watching", body: ["on": on])
     }

@@ -261,7 +261,14 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
         if let path = body["revealFile"] as? String { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
         if let link = body["openURL"] as? String, let target = URL(string: link), ["http", "https"].contains(target.scheme ?? "") { NSWorkspace.shared.open(target) }
         // Only these two pages: nothing the page says can open anything else in System Settings.
-        if let pane = body["settings"] as? String {
+        if let pane = body["settings"] as? String, !selfTest {
+            if pane == "accessibility" { askSwitch(pane) }
+            if pane == "screen" {
+                guard trusted else { return }
+                let first = !screenTurn && !UserDefaults.standard.bool(forKey: "askedScreenCapture")
+                askSwitch(pane)
+                if first { return }
+            }
             if pane == "notifications", let page = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") { NSWorkspace.shared.open(page) }
             else if pane == "screen" { openScreenRecordingList() }
             else if let name = ["accessibility": "Privacy_Accessibility", "screen": "Privacy_ScreenCapture", "files": "Privacy_FilesAndFolders"][pane],
@@ -282,6 +289,8 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
             wanted = value
             if sideOpen && dragging { makeRoom(animated: false) }
         }
+        // Opened by itself (an answer, a card): shown without taking the keyboard or the window in front.
+        if body["quiet"] as? Bool == true { openQuietly = true }
         if let open = body["open"] as? Bool {
             if sideOpen && !open { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.teaching.nextStep() } }  // a free moment
             sideOpen = open
@@ -298,6 +307,7 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
                 if !desktopPanel, goo.mode == .attached { goo.mode = .open }
                 side.ignoresMouseEvents = false
                 // The keyboard is the page's: the web view the window's first responder, not only the window key.
+                let quietly = openQuietly
                 if openQuietly { side.orderFront(nil) } else { side.makeKeyAndOrderFront(nil); side.makeFirstResponder(web) }
                 openQuietly = false
                 if desktopPanel, let primary = NSScreen.screens.first {
@@ -311,7 +321,8 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
                 if !desktopPanel, let id = target?.id { side.order(.above, relativeTo: id) }
                 if enchant.panel.isVisible { enchant.panel.order(.above, relativeTo: side.windowNumber) }
                 gooPanel.order(.above, relativeTo: enchant.panel.isVisible ? enchant.panel.windowNumber : side.windowNumber)
-                if !desktopPanel { makeRoom(animated: true); sampleSkin() }
+                // Opened by itself, the window it sits beside moves only once the owner's hands have been still for 3 seconds.
+                if !desktopPanel { if quietly { makeRoomWhenStill() } else { makeRoom(animated: true) }; sampleSkin() }
             } else {
                 if goo.mode == .open { goo.mode = .attached }
                 if !desktopPanel { moveBack() }

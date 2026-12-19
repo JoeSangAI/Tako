@@ -34,7 +34,8 @@ PACE = (
                           rf"|(?:现在|今天)?可以(?:再)?{_TO_ME}){_SOFT}")),
 )
 _CALLED = re.compile(r"^(?:tako|章鱼|小章鱼)[，,：:\s]*", re.I)
-SYSTEM_PACING = ("deferred", "deferred_at", "ignored_streak", "place_shown_at", "said_day")
+SYSTEM_PACING = ("deferred", "deferred_at", "ignored_streak", "place_shown_at", "said_day", "later_until", "put_away")
+ASK_LATER_SECONDS = 2 * 3600  # 稍后 on something only the owner can do: back in two hours, today included
 HUB_DAILY = 3  # things from the hub brought up unasked in a day; the rest wait in the list
 PLACE_WAIT_SECONDS = 4 * 3600  # Prefer a relevant place first; a morning promise can still surface that afternoon.
 PLACE_REPEAT_SECONDS = 30 * 60
@@ -160,7 +161,7 @@ class Entrusted:
                 queued = self.hub and self.hub.responded(item, action, changes.get("reason", ""), next_item["at"])
                 if action in ("done", "cancel") and not queued:
                     return None  # no local record for a hub-only item, so keep the original on screen
-            if action in ("done", "looked", "later", "filled", "ignored"):
+            if action in ("done", "looked", "later", "filled", "ignored", "put_away"):
                 next_item["outcomes"] = [*item.get("outcomes", []), {"action": action, "at": next_item["at"]}][-8:]
             identity = item["id"][2:]
             pacing = self.ladder.state.setdefault("reminder_pacing", {})
@@ -168,7 +169,7 @@ class Entrusted:
                 pacing.pop(identity, None)
                 if item["from"] == "reminders":
                     self.ladder.dismiss(identity)
-            elif action in ("looked", "later", "today", "filled", "ignored", "offered"):
+            elif action in ("looked", "later", "today", "filled", "ignored", "offered", "put_away"):
                 self._save_reminder_pacing(next_item)
             self.outside[item["id"]] = next_item
             return next_item
@@ -489,10 +490,22 @@ class Entrusted:
             # said again today; sending a line does not finish the to-do, and the hub says when it is done.
             if action == "filled" and item.get("kind") != "draft":
                 return False
-            if item.get("from") == "hub":
+            back = {}
+            if item.get("from") == "hub" and item.get("kind") == "ask" and action == "later":
+                # Only the owner can do it, so it is not put off to another day: back in two hours, kept open in the hub.
+                item = {k: v for k, v in item.items() if k != "said_day"}
+                back = {"later_until": time.time() + ASK_LATER_SECONDS}
+            elif item.get("from") == "hub":
                 item = {**item, "said_day": datetime.datetime.fromtimestamp(time.time(), ZONE).date().isoformat()}
             self.append(item, action, due=None, snoozed=True, held_since=time.time(), reason=reason,
-                        deferred=int(item.get("deferred", 0)) + 1, deferred_at=time.time(), ignored_streak=0, place_shown_at=None)
+                        deferred=int(item.get("deferred", 0)) + 1, deferred_at=time.time(), ignored_streak=0, place_shown_at=None, **back)
+            self.completed = False
+        elif action == "put_away":
+            # 收起: this card, as it reads now, is not brought up again; it stays open in the hub and in the list, and comes up
+            # again only once the hub says something new about it. Nothing is sent to the hub: it is not an answer.
+            if item.get("from") != "hub" or item.get("kind") != "ask":
+                return False
+            self.append(item, "put_away", reason=reason, put_away=hubs.card_mark(item), deferred_at=time.time(), ignored_streak=0)
             self.completed = False
         elif action == "ignored":
             if reason == "due":
@@ -576,7 +589,9 @@ class Entrusted:
                 offer["counted"] = True
         if not self.offering and not blocked and (not due or not context.get("typing")):
             candidates, reason, line = due, "due", None
-            ordinary = [i for i in self.pending() if int(i.get("ignored_streak", 0)) < 3 and fresh(i) and i["id"] not in stale] if not due and ordinary_allowed else []
+            # Put off with 稍后 for a while, or put away (收起) until the hub changes it: not brought up by itself until then.
+            waiting = lambda i: now < float(i.get("later_until") or 0) or (i.get("put_away") is not None and i.get("put_away") == hubs.card_mark(i))
+            ordinary = [i for i in self.pending() if int(i.get("ignored_streak", 0)) < 3 and fresh(i) and i["id"] not in stale and not waiting(i)] if not due and ordinary_allowed else []
             if self.ladder.state.get("hub_deliveries", {}).get(today, 0) >= HUB_DAILY:
                 ordinary = [i for i in ordinary if i.get("from") != "hub"]
             # A draft is for that person's chat only: a meeting with them is no place to put it.
@@ -664,6 +679,8 @@ class Entrusted:
         item = self.get(identity) or {}
         if action == "today":
             return "好，今天做。"
+        if item.get("from") == "hub" and item.get("kind") == "ask" and action == "later":
+            return "好，两小时后再提醒你。"
         if item.get("from") == "hub":  # once a day at most: put off, it comes back another day
             return "好，改天再说。" if item.get("kind") in ("day", "stalled") else "好，今天不再提。"
         return later_line(wait_after(int(item.get("deferred", 0))))

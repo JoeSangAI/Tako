@@ -35,6 +35,15 @@ final class TakoWeb: WKWebView {
 }
 
 enum Hands {
+    /// The bearer token and the native command queue belong only to the local brain.
+    static let localSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        return URLSession(configuration: config)
+    }()
+
     static func capture(windowID: Int, size: CGSize, scale: CGFloat, source: CGRect? = nil) async -> CGImage? {
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -263,11 +272,7 @@ enum Hands {
 
     /// A chat by its full name or its short one: 小林 is 小林-市场 助理, because the name stops at a break there, but it is not 小林妈妈.
     static func sameChat(_ want: String, _ line: String) -> Bool {
-        if !normalize(want).isEmpty, normalize(want) == normalize(line) { return true }
-        let tidy = { (text: String) in text.precomposedStringWithCompatibilityMapping.lowercased().trimmingCharacters(in: .whitespaces) }
-        let start = tidy(want), whole = tidy(line)
-        guard !start.isEmpty, whole.hasPrefix(start), let next = whole.dropFirst(start.count).first else { return false }
-        return !(next.isLetter || next.isNumber)
+        sameChatName(want, line)
     }
 
     /// A name WeChat cut short to fit: what is left ends in an ellipsis (often read as a dot or two) and is how the name begins.
@@ -346,7 +351,7 @@ extension Controller {
     }
 
     func post(path: String, body: [String: Any]?, done: ((Data?) -> Void)? = nil) {
-        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        guard let url, url.host == "127.0.0.1", var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         parts.path = path
         guard let endpoint = parts.url else { return }
         var request = URLRequest(url: endpoint, timeoutInterval: 40)
@@ -354,7 +359,7 @@ extension Controller {
             request.httpMethod = "POST"
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }
-        URLSession.shared.dataTask(with: request) { data, _, _ in done?(data) }.resume()
+        Hands.localSession.dataTask(with: request) { data, _, _ in done?(data) }.resume()
     }
 
     func reportStuck(title: String) {
@@ -407,17 +412,33 @@ extension Controller {
         if name == "windows" { return listWindows() }
         if name == "endSteps" { endSteps(); return ["ok": true] }
         if name == "followDone" { followDone(); return ["ok": true] }
-        if name == "listenStop" { stopListening(); return ["ok": true] }
+        if name == "giveFrontBack" { return giveFrontBack(why: command["why"] as? String ?? "done") }
+        if name == "listenStop" { await stopListening()?.value; return ["ok": true, "flushed": true] }
         if name == "closeDocument" { return await closeDocument(command["document"] as? String ?? "", onlyIfHeld: command["held"] as? Bool ?? false) }
         if name == "openDocument" { return openDocument(command["document"] as? String ?? "", in: command["app"] as? String) }
-        guard let win = await resolve(command["window"] as? String) else {
-            return ["ok": false, "error": (command["window"] as? String).map { "没找到窗口“\($0)”，它可能没打开" } ?? "TAKO 现在没有粘在窗口上"]
+        let window = command["window"] as? String ?? (command["window"] as? Int).map(String.init)
+        guard let win = await resolve(window) else {
+            if name == "fill", command["chatProof"] != nil {
+                return ["ok": false, "targetChanged": true, "error": "原微信窗口已关闭，未粘贴。"]
+            }
+            return ["ok": false, "error": window.map { "没找到窗口“\($0)”，它可能没打开" } ?? "TAKO 现在没有粘在窗口上"]
         }
         switch name {
         case "about": return await about(win)
         case "resolve":
             let frame = ["x": win.frame.minX, "y": win.frame.minY, "w": win.frame.width, "h": win.frame.height]
             return ["ok": true, "id": win.id, "app": win.app, "bundle": win.bundle, "title": win.title, "frame": frame, "stuck": win.id == target?.id]
+        case "textSelectionOnly":
+            var raw: CFTypeRef?, role: CFTypeRef?
+            guard win.bundle == "com.apple.TextEdit", win.id == target?.id, window == String(win.id),
+                  let field = verifiedEditor(win),
+                  AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role) == .success,
+                  role as? String == "AXTextArea",
+                  AXUIElementCopyAttributeValue(field, kAXSelectedTextAttribute as CFString, &raw) == .success,
+                  let selection = raw as? String, !selection.isEmpty, selection.utf16.count <= 400 else {
+                return ["ok": false]
+            }
+            return ["ok": true, "text": selection]
         case "look": return await look(win)
         case "listenStart": return await startListening(win)
         case "titles": return await titles(win)
@@ -427,7 +448,15 @@ extension Controller {
             var answer: [String: Any] = ["ok": true, "chat": read.chat, "about": read.about, "rows": read.messages.map { ["me": $0.me, "who": $0.who, "time": $0.time, "text": $0.text] }]
             if let latest = read.latest { answer["latest"] = ["time": latest.time, "text": latest.text] }
             return answer
-        case "fill": return await fill(win, text: command["text"] as? String ?? "", files: command["files"] as? [String] ?? [])
+        case "fill":
+            let proof = command["chatProof"] as? [String] ?? []
+            if win.isWeChat || command["chatProof"] != nil {
+                guard win.isWeChat, !proof.isEmpty, window == String(win.id) else {
+                    return ["ok": false, "targetChanged": true, "error": "微信目标窗口或标题未确认，未粘贴。"]
+                }
+            }
+            return await fill(win, text: command["text"] as? String ?? "", files: command["files"] as? [String] ?? [],
+                              proof: proof, commandID: command["id"] as? String ?? "")
         case "point": return await point(win, at: command["text"] as? String ?? "")
         case "script": return await script(command["script"] as? String ?? "", to: command["bundle"] as? String, within: command["within"] as? Double ?? 80)
         case "closeFileChooser": return closeFileChooser(win)
@@ -437,11 +466,13 @@ extension Controller {
             let typing = side.isKeyWindow && CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 3
             // How long since the owner last clicked or held ⌘/⌃ (⌘Tab): typing on is not going anywhere. Hardware only, so what Tako posts to an app doesn't count.
             let input = min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown), CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .flagsChanged))
-            return ["ok": ownerIsAway(from: win) && !typing, "front": isFront(win) && !coveredByItsOwn(win), "app": win.app, "input": input]
+            // `still`: how long their hands must have rested first (a queued hand-over waits 3 seconds, a step left for them longer).
+            let still = max(1, min(60, command["still"] as? Double ?? 1))
+            return ["ok": ownerIsAway(from: win, still: still) && !typing, "front": isFront(win) && !coveredByItsOwn(win), "app": win.app, "input": input]
         case "followTo": return followTo(win)
+        case "borrowFront": return await borrowFront(win, bundle: command["bundle"] as? String ?? "", still: command["still"] as? Double ?? 5)
         case "bringForward":
             // Only ever for a button the owner pressed: everything else works without being in front.
-            if side.isKeyWindow { side.resignKey() }
             NSRunningApplication(processIdentifier: win.pid)?.activate()
             if let window = axWindow(pid: win.pid, frame: win.frame, id: win.id) { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -581,17 +612,231 @@ extension Controller {
         return ["ok": found != nil, "lines": found?.lines ?? [], "others": found?.others ?? []]
     }
 
-    func clickInput(of frame: CGRect) {
-        // WeChat's text box fills the bottom of the chat pane; its send button and tools sit in the lowest 48 points.
-        let back = cursor()
-        click(at: CGPoint(x: frame.maxX - 200, y: frame.maxY - 76))
-        CGWarpMouseCursorPosition(back)
+    /// The Python side can cancel or replace a hand-over while an OCR request is in flight.
+    @MainActor
+    private func fillCurrent(_ id: String) async -> Bool {
+        guard !id.isEmpty, let base = url, base.host == "127.0.0.1", !Task.isCancelled,
+              var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return false }
+        parts.path = "/native/current"
+        guard let endpoint = parts.url else { return false }
+        var request = URLRequest(url: endpoint, timeoutInterval: 1)
+        request.httpMethod = "POST"
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id])
+        guard let (bytes, response) = try? await Hands.localSession.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let answer = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return false }
+        return answer["ok"] as? Bool == true
+    }
+
+    /// Real clicks and keys cannot be addressed to a window. Check the original window,
+    /// not merely its app. A sibling, a sheet or an intervening owner gesture stops the hand.
+    @MainActor
+    private func chatReady(_ win: Win, at spot: CGPoint, since began: CFTimeInterval, focused: Bool) -> Bool {
+        // Before the click (`focused` false) the panel may still hold the keyboard: the real click into WeChat's input hands it
+        // over. From then on (`focused`) it must not be.
+        guard !Task.isCancelled, trusted, !cardsShown, !focused || !side.isKeyWindow, isFront(win),
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              let index = list.firstIndex(where: { $0[kCGWindowNumber as String] as? Int == win.id }),
+              list[index][kCGWindowOwnerPID as String] as? Int == Int(win.pid),
+              let bounds = list[index][kCGWindowBounds as String] as? NSDictionary,
+              CGRect(dictionaryRepresentation: bounds) == win.frame else { return false }
+        for info in list.prefix(index) {
+            guard let raw = info[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: raw),
+                  let pid = info[kCGWindowOwnerPID as String] as? Int, pid != ProcessInfo.processInfo.processIdentifier else { continue }
+            if pid == Int(win.pid) && frame.intersects(win.frame) { return false }
+            guard frame.contains(spot) else { continue }
+            guard let primary = NSScreen.screens.first, let owner = pid_t(exactly: pid) else { return false }
+            let point = NSPoint(x: spot.x, y: primary.frame.maxY - spot.y)
+            let displaySized = NSScreen.screens.contains { screen in
+                let rect = screen.frame
+                return rect.contains(point) && frame == CGRect(x: rect.minX, y: primary.frame.maxY - rect.maxY,
+                                                             width: rect.width, height: rect.height)
+            }
+            guard WeChatDraft.passThroughDock(bundle: NSRunningApplication(processIdentifier: owner)?.bundleIdentifier,
+                    layer: info[kCGWindowLayer as String] as? Int, displaySized: displaySized,
+                    hit: NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0), target: win.id) else { return false }
+        }
+        let app = AXUIElementCreateApplication(win.pid)
+        var window: CFTypeRef?, value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success, let window {
+            let focusedWindow = window as! AXUIElement
+            var number: CGWindowID = 0
+            guard _AXUIElementGetWindow(focusedWindow, &number) == .success, Int(number) == win.id else { return false }
+            if AXUIElementCopyAttributeValue(focusedWindow, kAXModalAttribute as CFString, &value) == .success,
+               value as? Bool == true { return false }
+            if AXUIElementCopyAttributeValue(focusedWindow, kAXSubroleAttribute as CFString, &value) == .success,
+               ["AXDialog", "AXSystemDialog"].contains(value as? String ?? "") { return false }
+            if AXUIElementCopyAttributeValue(focusedWindow, kAXChildrenAttribute as CFString, &value) == .success,
+               let children = value as? [AXUIElement], children.contains(where: { child in
+                   var role: CFTypeRef?
+                   return AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &role) == .success && role as? String == "AXSheet"
+               }) { return false }
+        } else {
+            // Some WeChat versions expose no focused AX window. Only an unambiguous
+            // frontmost regular window of this app can stand in for it.
+            if list.prefix(index).contains(where: { info in
+                info[kCGWindowOwnerPID as String] as? Int == Int(win.pid) && info[kCGWindowLayer as String] as? Int == 0
+            }) { return false }
+        }
+        if focused {
+            // WeChat can expose just a custom view. Never accept a search box,
+            // another known text field, or a focused button as the composer.
+            if let role = focusedRole(win.pid) {
+                guard ["AXTextArea", "AXTextField", "AXWindow", "AXGroup", "AXUnknown", "AXScrollArea"].contains(role) else { return false }
+                if role == "AXTextArea" || role == "AXTextField" {
+                    guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+                          let value, let frame = frame(of: value as! AXUIElement), frame.contains(spot) else { return false }
+                }
+            }
+            if ["AXSecureTextField", "AXSearchField"].contains(focusedSubrole(win.pid).subrole) { return false }
+        } else if let hit = element(at: spot, in: win),
+                  AXUIElementCopyAttributeValue(hit, kAXRoleAttribute as CFString, &value) == .success,
+                  ["AXButton", "AXLink", "AXMenuItem", "AXSearchField"].contains(value as? String ?? "") { return false }
+        let elapsed = CACurrentMediaTime() - began
+        let events: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .scrollWheel, .keyDown, .flagsChanged]
+        return isFront(win) && NSEvent.pressedMouseButtons == 0 && NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty &&
+            events.allSatisfy { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > elapsed }
+    }
+
+    /// On builds exposing a text editor, its own attachment objects can still
+    /// name files scrolled out of view. Never crawl the message list or a dialog.
+    @MainActor
+    private func composer(_ win: Win, at spot: CGPoint, files: [String]) -> (area: CGRect, lines: [String])? {
+        func attribute(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            return AXUIElementCopyAttributeValue(node, name as CFString, &value) == .success ? value : nil
+        }
+        let app = AXUIElementCreateApplication(win.pid)
+        guard let focus = attribute(app, kAXFocusedUIElementAttribute), CFGetTypeID(focus) == AXUIElementGetTypeID() else { return nil }
+        let field = focus as! AXUIElement
+        guard let role = attribute(field, kAXRoleAttribute) as? String, ["AXTextArea", "AXTextField"].contains(role),
+              let box = frame(of: field), box.contains(spot), win.frame.contains(box), box.height < win.frame.height * 0.65 else { return nil }
+        let text = (attribute(field, kAXValueAttribute) as? String ?? "").replacingOccurrences(of: "\u{fffc}", with: "")
+        var rows = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        if !files.isEmpty {
+            for child in (attribute(field, kAXChildrenAttribute) as? [AXUIElement] ?? []).prefix(64) {
+                if let url = attribute(child, kAXURLAttribute) as? URL, url.isFileURL, files.contains(url.path) {
+                    rows.append(url.lastPathComponent)
+                } else if let title = attribute(child, kAXTitleAttribute) as? String, !title.isEmpty {
+                    rows.append(title)
+                }
+            }
+        }
+        return (box.offsetBy(dx: -win.frame.minX, dy: -win.frame.minY), rows)
+    }
+
+    @MainActor
+    private func fillChat(_ win: Win, draft initial: WeChatDraft, commandID: String) async -> [String: Any] {
+        var draft = initial
+        let frame = win.frame, edge = listEnds[win.id] ?? 0
+        guard let spot = WeChatDraft.spot(in: frame, listEnd: edge),
+              !draft.proof.isEmpty, !SendGuard.weChatSendCorner(true, x: spot.x - frame.minX, y: spot.y - frame.minY,
+                                                               width: frame.width, height: frame.height) else { return draft.result(targetChanged: true) }
+        guard (!draft.files.isEmpty || !draft.text.isEmpty),
+              Set(draft.filenames).count == draft.files.count,
+              draft.files.allSatisfy({ $0.hasPrefix("/") && FileManager.default.isReadableFile(atPath: $0) }) else {
+            return ["ok": false, "error": "内容为空、文件重复或不可读，未粘贴。"]
+        }
+        let began = CACurrentMediaTime()
+        func ready(_ focused: Bool) -> Bool { chatReady(win, at: spot, since: began, focused: focused) }
+        func sameChat() async -> Bool {
+            guard isFront(win), let header = await headerCapture.read(windowID: win.id, width: frame.width, listEnd: edge,
+                                                frontPID: win.pid, notBefore: CACurrentMediaTime()) else { return false }
+            return WeChatDraft.sameHeader(initial.proof, header.lines)
+        }
+        // Prefer the focused editor. Older clients expose only a custom view.
+        // Never send its pixels, previous draft or filenames back to the model.
+        let fallback = CGRect(x: edge, y: frame.height - 200, width: frame.width - edge, height: 152)
+        func editor(blank: Bool = false) async -> [String]? {
+            guard ready(true) else { return nil }
+            let field = composer(win, at: spot, files: draft.files)
+            if let lines = field?.lines, !lines.isEmpty,
+               (draft.files.isEmpty || Set(draft.filenames).isSubset(of: lines) || (blank && draft.alreadyPresent(in: lines))) {
+                return lines
+            }
+            let area = field?.area ?? fallback
+            guard let image = await Hands.capture(windowID: win.id, size: frame.size, scale: 2, source: area),
+                  blank || !Hands.flat(image) else { return nil }
+            let lines = await Task.detached { Hands.recognize(image, size: area.size).map(\.text) }.value
+            guard !lines.contains(where: { ["确认发送", "取消", "发送给", "选择联系人", "Cancel", "Send", "发送"].contains($0) }) else { return nil }
+            return lines
+        }
+
+        // Nothing pasted yet, the same window where it was and the same chat in it: only the owner's hand moved. That is a
+        // moment to wait for (`needsFront`, hand_moving), not a changed target and not a failure.
+        func onlyTheHand() async -> [String: Any]? {
+            guard !draft.filesAttempted, !draft.textAttempted, isFront(win),
+                  let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(win.id)) as? [[String: Any]],
+                  let raw = list.first?[kCGWindowBounds as String] as? NSDictionary, CGRect(dictionaryRepresentation: raw) == frame,
+                  await sameChat() else { return nil }
+            let elapsed = CACurrentMediaTime() - began
+            let events: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .scrollWheel, .keyDown, .flagsChanged]
+            guard NSEvent.pressedMouseButtons != 0 || events.contains(where: { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) <= elapsed }) else { return nil }
+            var waiting = waitForFront(win)
+            waiting["why"] = "hand_moving"
+            return waiting
+        }
+        func stopped(_ stage: String, _ message: String) -> [String: Any] {
+            var reply = draft.result(targetChanged: true)
+            reply["stage"] = stage
+            if !draft.textAttempted && !draft.filesAttempted { reply["error"] = message }
+            return reply
+        }
+        guard await sameChat() else { return stopped("header", "没能再次确认微信对话，未粘贴。请核对聊天对象。") }
+        guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口未就绪或被遮挡，未粘贴。请检查弹窗。") }
+        guard await fillCurrent(commandID) else { return draft.result() }
+        guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口状态变化，未粘贴。") }
+        let home = cursor()
+        click(at: spot)
+        if hypot(cursor().x - spot.x, cursor().y - spot.y) <= 6 { CGWarpMouseCursorPosition(home) }
+        // One click only. Allow focus to leave the panel without a second click or paste.
+        var snapshot: [String]?
+        for delay: UInt64 in [150_000_000, 140_000_000, 280_000_000, 380_000_000] {
+            do { try await Task.sleep(nanoseconds: delay) } catch { return draft.result() }
+            guard isFront(win), !cardsShown, !Task.isCancelled else { break }
+            if ready(true) {
+                snapshot = await editor(blank: true)
+                break  // an ambiguous editor or confirmation dialog is not a slow focus transfer
+            }
+            guard side.isKeyWindow else { break }
+        }
+        guard let before = snapshot else { return await onlyTheHand() ?? stopped("editor", "未确认微信输入框，未粘贴。请点一下输入框再试。") }
+        guard !draft.alreadyPresent(in: before) else {
+            return ["ok": false, "stage": "duplicate", "error": "输入框里已有相同内容，未重复粘贴或发送。"]
+        }
+        var withFiles: [String]?
+        // Never mix types on the pasteboard. Paste every URL together, and only then
+        // paste the message if every filename was actually seen in this same editor.
+        for files in [true, false] {
+            if files ? draft.files.isEmpty : draft.text.isEmpty { continue }
+            guard await sameChat() else { return stopped("header", "微信对话核对不一致，未粘贴。") }
+            guard ready(true) else { return await onlyTheHand() ?? stopped("focus", "微信输入框已失去焦点，未粘贴。") }
+            guard await fillCurrent(commandID) else { return draft.result() }
+            let checked = CACurrentMediaTime()
+            guard await paste(files ? "" : draft.text, files: files ? draft.files : [], whileSafe: {
+                ready(true) && CACurrentMediaTime() - checked < 1
+            }) else { return draft.result(targetChanged: !ready(true)) }
+            if files { draft.filesAttempted = true } else { draft.textAttempted = true }
+            // Large attachments render asynchronously. Re-read only; never paste again.
+            var verified: [String]?
+            for delay: UInt64 in [0, 320_000_000, 700_000_000] {
+                if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+                guard ready(true) else { return draft.result(targetChanged: true) }
+                if let after = await editor(), draft.verified(before: before, after: after, withFiles: withFiles) {
+                    verified = after
+                    break
+                }
+            }
+            guard let verified, await sameChat(), ready(true) else { return draft.result() }
+            if files { withFiles = verified }
+        }
+        return draft.result(verified: true)
     }
 
     /// Into the window's input, the cursor left there; nothing is sent. Words go in behind the owner's back where the app allows it.
     /// WeChat's input and handing over files take the real pointer and clipboard, so they wait for the owner to be back.
     @MainActor
-    func fill(_ win: Win, text: String, files: [String]) async -> [String: Any] {
+    func fill(_ win: Win, text: String, files: [String], proof: [String], commandID: String) async -> [String: Any] {
         guard trusted else { return ["ok": false, "error": "没有辅助功能权限，填不进去"] }
         guard !blockedOwners.contains(win.app) else { return ["ok": false, "error": "这个应用不能操作"] }
         // A paste into a terminal can run what is pasted; these tools go step by step through operate_window, where the owner approves each one.
@@ -621,6 +866,7 @@ extension Controller {
             return ["ok": false, "error": "这个窗口的光标不在输入框里，先点一下输入框"]
         }
         await letTheOwnerFinishTyping(in: win)
+        var receipt: [String: Any]?
         var inserted = false
         if !win.isWeChat, files.isEmpty { inserted = await insertBehindTheOwner(text, in: win) }
         // Nothing but the page itself has the keyboard: the words would go nowhere, in front or not, and saying they went in is the one thing this must not do.
@@ -634,13 +880,19 @@ extension Controller {
                 goo.reachGoal = nil
                 return waitForFront(win)
             }
-            await withRealPointer {
+            await withRealPointer(restoreCursor: !win.isWeChat) {
                 if win.isWeChat {
-                    clickInput(of: frame)
-                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    let draft = WeChatDraft(proof: proof, files: files, text: text)
+                    receipt = await fillChat(win, draft: draft, commandID: commandID)
+                } else {
+                    try? await Task.sleep(nanoseconds: 260_000_000)
+                    if await !paste(text, files: files) { receipt = ["ok": false, "error": "无法写入剪贴板，未粘贴。"] }
                 }
-                try? await Task.sleep(nanoseconds: 260_000_000)
-                await paste(text, files: files)
+            }
+            if let receipt, receipt["ok"] as? Bool != true {
+                goo.reachGoal = nil
+                if here { goo.fumble() }
+                return receipt
             }
         }
         if here {
@@ -648,15 +900,7 @@ extension Controller {
             goo.reachGoal = nil
             goo.celebrate()
         }
-        var seen = false
-        if !text.isEmpty, win.isWeChat, let image = await Hands.capture(windowID: win.id, size: frame.size, scale: 2,
-                source: CGRect(x: 0, y: frame.height - 200, width: frame.width, height: 200)) {
-            let lines = await Task.detached { Hands.recognize(image, size: CGSize(width: frame.width, height: 200)) }.value
-            let want = Hands.normalize(String(text.prefix(40)))
-            let read = Hands.normalize(lines.map(\.text).joined())
-            seen = !want.isEmpty && read.contains(String(want.prefix(6)))
-        }
-        return ["ok": true, "message": seen || !win.isWeChat || text.isEmpty ? "已填入，没有发送，等 用户 自己发。" : "已贴入输入框，没有发送；没从画面上认出这段字，请 用户 看一眼。"]
+        return receipt ?? ["ok": true, "message": "已填入，没有发送，等 用户 自己发。"]
     }
 
     func focusedRole(_ pid: pid_t) -> String? {

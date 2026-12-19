@@ -71,6 +71,9 @@ class Tako:
         self.process = subprocess.Popen([sys.executable, "-B", str(SERVER), "--port", "0"], stdout=subprocess.PIPE, stderr=self.errors, text=True, env=self.environment)
         self.url = self.process.stdout.readline().strip()
         self.base, self.token = self.url.split("/?t=")
+        # The test peer only talks to the local server. Never pass the
+        # ephemeral door token or a long poll through a system HTTP proxy.
+        self.local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.alive = True
         threading.Thread(target=self._play_the_app, daemon=True).start()
 
@@ -96,7 +99,7 @@ class Tako:
 
     def call(self, path, body=None, timeout=10):
         request = urllib.request.Request(f"{self.base}{path}{'&' if '?' in path else '?'}t={self.token}", data=None if body is None else json.dumps(body).encode(), method="GET" if body is None else "POST")
-        with urllib.request.urlopen(request, timeout=timeout) as reply:
+        with self.local.open(request, timeout=timeout) as reply:
             return json.load(reply)
 
     def agent(self, path, body=None, token=None):
@@ -105,7 +108,7 @@ class Tako:
         request = urllib.request.Request(door["url"] + path, data=None if body is None else json.dumps(body).encode(), method="GET" if body is None else "POST",
                                          headers={"Authorization": f"Bearer {token or door['token']}"})
         try:
-            with urllib.request.urlopen(request, timeout=20) as reply:
+            with self.local.open(request, timeout=20) as reply:
                 return json.load(reply)
         except urllib.error.HTTPError as exc:
             return {"code": exc.code, **json.load(exc)}
@@ -1553,6 +1556,18 @@ class ARestart(Base):
         self.assertEqual(self.tako.state()["events"], [])
 
 
+class VerifiedReplace(Base):
+    def test_select_all_and_type_are_bound_only_as_a_pair(self):
+        seen = []
+        self.tako.native['step'] = lambda c: seen.append(c['step']) or {'ok': True, 'did': 'ok'}
+        pair = [{'action':'key','keys':'cmd+a'}, {'action':'type','text':'Checked'}]
+        self.tako.ask(steps({'call':'operate_window','args':{'steps':pair + [pair[1]]}}, {'say':'finished'}))
+        self.tako.until(lambda s: len(seen) >= 3, 'three steps', 5)
+        self.assertTrue(seen[0].get('_replacePair'))
+        self.assertEqual(seen[0]['_replacePair'], seen[1]['_replacePair'])
+        self.assertNotIn('_replacePair', seen[2])
+
+
 class NeedingTheRealPointer(Base):
     DRAG = {"call": "operate_window", "args": {"steps": [{"action": "drag", "x": 1, "y": 1, "x2": 2, "y2": 2}]}}
 
@@ -1646,6 +1661,30 @@ class NeedingTheRealPointer(Base):
         self.tako.until(lambda s: not s["busy"] and self.tako.said(s), "answered", 5)
         reply = json.dumps([r for r in self.tako.codex("tool_reply") if r["tool"] == "look_at_window"][0]["reply"], ensure_ascii=False)
         self.assertIn("不在当前桌面", reply)
+
+    def test_an_app_the_owner_names_comes_to_the_front_and_goes_back_after(self):
+        """Named in their own words, the app is brought forward once their hands rest, and given back when the turn ends."""
+        lent = threading.Event()
+        self.tako.native["borrowFront"] = lambda c: (lent.set(), {"ok": True})[1]
+        self.tako.native["giveFrontBack"] = lambda c: {"ok": True, "restored": True}
+        self.tako.native["step"] = lambda c: {"ok": True, "did": "拖动了"} if lent.is_set() else {"ok": False, "needsFront": True, "why": "not_front", "id": 1, "app": "Keynote", "bundle": "com.apple.iWork.Keynote", "error": "这一步后台做不了"}
+        self.tako.ask("在 Keynote 里拖一下" + steps(self.DRAG, {"say": "拖好了"}))
+        seen = self.tako.until(lambda s: not s["busy"] and "拖好了" in self.tako.said(s), "answered", 8)
+        self.assertEqual(seen["trouble"], "")
+        names = [c["command"] for c in self.tako.commands]
+        self.assertEqual(names.count("borrowFront"), 1)
+        borrowed = [c for c in self.tako.commands if c["command"] == "borrowFront"][0]
+        self.assertEqual((borrowed["bundle"], borrowed["still"]), ("com.apple.iWork.Keynote", 5))
+        self.tako.until(lambda s: "giveFrontBack" in [c["command"] for c in self.tako.commands], "given back", 4)
+        self.assertGreater([c["command"] for c in self.tako.commands].index("giveFrontBack"), names.index("borrowFront"))
+
+    def test_an_app_not_named_stays_where_it_is(self):
+        self.tako.native["borrowFront"] = lambda c: {"ok": True}
+        self.tako.native["step"] = lambda c: {"ok": False, "needsFront": True, "why": "not_front", "id": 1, "app": "Keynote", "bundle": "com.apple.iWork.Keynote", "error": "这一步后台做不了"}
+        self.tako.native["isBack"] = lambda c: {"ok": False}
+        self.tako.ask("把图往右拖一点" + steps(self.DRAG, {"say": "差拖动"}))
+        self.tako.until(lambda s: not s["busy"] and "差拖动" in self.tako.said(s), "answered", 8)
+        self.assertNotIn("borrowFront", [c["command"] for c in self.tako.commands])
 
     def test_the_panels_own_button_may_bring_the_window_forward(self):
         result = self.tako.call("/fill", {"text": "你好"}, timeout=12)
@@ -1831,6 +1870,43 @@ class HandingAFileToAnotherApp(Base):
         self.tako.ask(steps(self.SEND, *(more or [{"say": "切到微信就会放好"}])))
         return self.tako.until(lambda s: not s["busy"] and s["trouble"], "told, and waiting", 6)
 
+    def arrive(self):
+        """The owner gets to WeChat, lets go of the mouse, and presses 现在放 on the waiting line: a chat WeChat doesn't have
+        open is opened only on that press, never by itself under their hands."""
+        self.here.set()
+        self.still.set()
+        pressed = set()
+
+        def press():
+            deadline = time.time() + 8
+            while time.time() < deadline and self.tako.alive:
+                try:
+                    rows = self.tako.state()["others"]
+                except Exception:
+                    return
+                for row in rows:
+                    if row.get("now") and row["now"] not in pressed:
+                        pressed.add(row["now"])
+                        self.tako.call("/place_now", {"id": row["now"]})
+                time.sleep(0.05)
+        threading.Thread(target=press, daemon=True).start()
+
+    def test_a_queued_hand_over_never_opens_another_chat_by_itself(self):
+        self.queued()
+        opened = len(self.sent("openChat"))
+        self.here.set()
+        self.still.set()
+        seen = self.tako.until(lambda s: any(row.get("now") for row in s["others"]), "现在放 offered", 6)
+        self.assertIn("现在放", seen["trouble"])
+        time.sleep(1.5)
+        self.assertEqual(len(self.sent("openChat")), opened, "the chat they have open is not switched under their hands")
+        self.assertEqual(self.sent("fill"), [])
+        self.assertTrue(all(c.get("still") == 3 for c in self.sent("isBack")), "their hands rest 3 seconds first")
+        row = next(row for row in self.tako.state()["others"] if row.get("now"))
+        self.tako.call("/place_now", {"id": row["now"]})
+        self.tako.until(lambda s: any("没有发送" in text for text in self.tako.said(s)), "placed once pressed", 6)
+        self.assertEqual(len(self.sent("openChat")), opened + 1)
+
     def test_a_chat_means_wechat_whatever_window_it_was_asked_on(self):
         self.here.set()
         self.still.set()
@@ -1855,8 +1931,7 @@ class HandingAFileToAnotherApp(Base):
     def test_the_owner_arriving_finishes_it_with_no_model_turn(self):
         self.queued()
         self.assertTrue(all(c["window"] == self.WECHAT for c in self.sent("isBack")), "it watches WeChat, not the window it was asked on")
-        self.here.set()
-        self.still.set()
+        self.arrive()
         seen = self.tako.until(lambda s: any("没有发送" in text for text in self.tako.said(s)), "placed and said", 6)
         self.assertEqual(seen["trouble"], "")
         self.assertEqual(len(self.sent("fill")), 1, "opening the chat is what had to wait, and it goes in once")
@@ -1873,8 +1948,7 @@ class HandingAFileToAnotherApp(Base):
         self.tako.until(lambda s: not s["busy"] and s["trouble"], "told, and waiting", 6)
         said = json.dumps([r for r in self.tako.codex("tool_reply") if r["tool"] == "operate_window"][0]["reply"], ensure_ascii=False)
         self.assertIn("fill_input 的 chat", said, "told the way WeChat takes things behind the owner's back")
-        self.here.set()
-        self.still.set()
+        self.arrive()
         seen = self.tako.until(lambda s: any("没有发送" in text for text in self.tako.said(s)), "placed and said", 6)
         time.sleep(2.5)
         self.assertEqual(len(self.tako.owner_turns()), 1, "the queued hand-over was the whole of it: no model turn to do it again")
@@ -1886,12 +1960,27 @@ class HandingAFileToAnotherApp(Base):
         time.sleep(1.6)
         self.assertEqual(len(self.tako.owner_turns()), 1)
 
+    def test_queued_wechat_fill_then_duplicate_and_pointer_fallback_keeps_one_handoff(self):
+        """A second fill and a failed workaround used to start another model turn."""
+        click = {"call": "operate_window", "args": {"window": "9", "steps": [{"action": "click", "text": "小林"}]}}
+        self.queued(self.SEND, click, {"say": "还在排队"})
+        self.assertFalse(self.sent("step"))
+        self.assertEqual(len(self.sent("openChat")), 1)
+        self.arrive()
+        self.tako.until(lambda s: not s["trouble"] and bool(self.sent("fill")), "one handover")
+        self.assertEqual(len(self.sent("fill")), 1)
+        self.assertEqual(len(self.tako.owner_turns()), 1)
+        log = (self.tako.home / "metrics.jsonl").read_text()
+        handovers = [json.loads(line) for line in log.splitlines() if '"kind": "wechat_fill"' in line]
+        self.assertEqual(len(handovers), 1)
+        self.assertNotIn("小林", log)
+        self.assertNotIn("名单.xlsx", log)
+
     def test_asking_again_replaces_it(self):
         self.tako.native["fill"] = lambda c: {"ok": True, "message": "已填入"} if self.still.is_set() else {"ok": False, "needsFront": True, "id": 9, "app": "微信", "error": "要前台"}
         again = {"call": "fill_input", "args": {"text": "第二版", "files": [], "chat": "小林"}}
         self.queued(again, {"say": "好"})
-        self.here.set()
-        self.still.set()
+        self.arrive()
         self.tako.until(lambda s: not s["trouble"], "done", 6)
         time.sleep(1)
         placed = [c for c in self.sent("fill")][-1]
@@ -1908,8 +1997,7 @@ class HandingAFileToAnotherApp(Base):
         self.queued(other, {"say": "两份都排着"})
         replies = [r["reply"] for r in self.tako.codex("tool_reply") if r["tool"] == "fill_input"]
         self.assertTrue(all(r["success"] and "排着" in json.dumps(r, ensure_ascii=False) for r in replies) and len(replies) == 2, "both wait; neither replaced the other")
-        self.here.set()
-        self.still.set()
+        self.arrive()
         self.tako.until(lambda s: len(self.sent("fill")) == 2 and not s["trouble"], "both placed", 8)
         placed = {tuple(c["files"]): c for c in self.sent("fill")}
         self.assertEqual(set(placed), {("/tmp/名单.xlsx",), ("/tmp/给小王.pptx",)})
@@ -1959,8 +2047,7 @@ class HandingAFileToAnotherApp(Base):
         needs = self.tako.native["openChat"]
         self.tako.native["openChat"] = lambda c: next(taken, None) or needs(c) if self.still.is_set() else needs(c)
         self.queued()
-        self.here.set()
-        self.still.set()
+        self.arrive()
         self.tako.until(lambda s: any("没有发送" in text for text in self.tako.said(s)), "placed on the next try", 6)
 
     def test_wechat_gone_says_where_the_file_is(self):
@@ -1972,8 +2059,7 @@ class HandingAFileToAnotherApp(Base):
     def test_a_chat_not_found_says_where_the_file_is(self):
         self.queued()
         self.tako.native["openChat"] = lambda c: {"ok": False, "error": "微信里没搜到“小林”"}
-        self.here.set()
-        self.still.set()
+        self.arrive()
         seen = self.tako.until(lambda s: not s["trouble"], "the wait over", 5)
         self.assertTrue(any("没搜到" in text and "名单.xlsx" in text for text in self.tako.said(seen)))
         self.assertEqual(self.sent("fill"), [])
@@ -1982,8 +2068,7 @@ class HandingAFileToAnotherApp(Base):
         # After a queued draft fails, the next turn learns that it is no longer queued.
         self.queued()
         self.tako.native["openChat"] = lambda c: {"ok": False, "error": "微信里没搜到“小林”"}
-        self.here.set()
-        self.still.set()
+        self.arrive()
         self.tako.until(lambda s: not s["trouble"], "the wait over", 5)
         self.tako.ask("我已经打开了，你直接粘贴")
         self.tako.until(lambda s: not s["busy"] and len(self.tako.owner_turns()) == 2, "answered", 5)
@@ -1998,8 +2083,7 @@ class HandingAFileToAnotherApp(Base):
         words = json.dumps(self.tako.owner_turns()[-1]["input"], ensure_ascii=False)
         self.assertIn("还排着", words)
         self.assertNotIn("/tmp/名单.xlsx", words, "a path in the instruction would count as the owner's own words")
-        self.here.set()
-        self.still.set()
+        self.arrive()
         self.tako.until(lambda s: any("没有发送" in text for text in self.tako.said(s)), "still placed", 6)
 
     def test_the_model_can_call_it_off(self):
@@ -2095,12 +2179,22 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         cls.log = cls.home / "codex.log"
         cls.saved = dict(os.environ)
         os.environ.update(TAKO_HOME=str(cls.home), PATH=f"{cls.home / 'bin'}{os.pathsep}{os.environ['PATH']}", FAKE_CODEX_LOG=str(cls.log), FAKE_CODEX_HOME=str(cls.home))
+        # Other suites may already have imported the brain with a different TAKO_HOME.
+        # A clean import here is the same boundary as launching tests/test_turns.py by itself.
+        cls.saved_modules = {f.stem: sys.modules.pop(f.stem) for f in SERVER.parent.glob("*.py")
+                             if f.stem in sys.modules and
+                             pathlib.Path(getattr(sys.modules[f.stem], "__file__", "") or ".").resolve() == f.resolve()}
         sys.path.insert(0, str(SERVER.parent))
         cls.server = __import__("tako_server")
         cls.turns, cls.outputs = __import__("turns"), __import__("outputs")
 
     @classmethod
     def tearDownClass(cls):
+        sys.path.remove(str(SERVER.parent))
+        for f in SERVER.parent.glob("*.py"):
+            if pathlib.Path(getattr(sys.modules.get(f.stem), "__file__", "") or ".").resolve() == f.resolve():
+                sys.modules.pop(f.stem, None)
+        sys.modules.update(cls.saved_modules)
         os.environ.clear()
         os.environ.update(cls.saved)
         shutil.rmtree(cls.home, ignore_errors=True)
@@ -2170,6 +2264,154 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         with patch("hands.asyncio.sleep", tick):
             await self.tako._follow_hands(job)
         self.assertEqual(followed, ["2", "3"])
+
+    async def test_current_wechat_group_uses_its_id_without_search_or_duplicate_paste(self):
+        """The same unnamed room can render different member names on two reads."""
+        room = {"username": "project@chatroom", "name": "小林、老王"}
+        job = self.turns.Job(room, [], {"bundle": self.server.WECHAT, "id": 9})
+        files = [str(p) for p in sorted((ROOT / "Sources/brain").glob("*.py"))[:7]]
+        self.assertEqual(len(files), 7)
+        header = ["小林、老王、阿青 (4)"]
+        self.tako._candidates = lambda titles: ("room", [dict(room, name=titles[0])])
+        async def native(command, **args):
+            self.commands.append((command, args))
+            if command == "titles":
+                return {"ok": True, "lines": header, "others": ["小林"]}
+            if command == "fill":
+                return {"ok": False, "attempted": True, "unverified": True,
+                        "filesAttempted": True, "textAttempted": False, "error": "请核对附件"}
+            return {"ok": command == "resolve", "bundle": self.server.WECHAT, "id": "9"}
+        self.tako.native = native
+        with patch("chats.HAS_WECHAT", True), patch("chats.reader.WXEXPORT", self.home):
+            for _ in range(2):
+                outcome = await self.tako.fill("整理好了。", files, window="9", job=job)
+                self.assertFalse(outcome["ok"])
+                self.assertTrue(outcome.get("unverified"))
+        self.assertNotIn("openChat", [c for c, _ in self.commands])
+        accepted = [args for name, args in self.commands if name == "fill"]
+        self.assertEqual(len(accepted), 1)
+        self.assertEqual((accepted[0]["window"], accepted[0]["chatProof"], accepted[0]["files"]), ("9", header, files))
+        self.assertFalse(self.tako.held)
+
+    async def test_current_wechat_group_fails_closed_on_other_room_or_missing_title(self):
+        room = {"username": "project@chatroom", "name": "小林、老王"}
+        job = self.turns.Job(room, [], {"bundle": self.server.WECHAT, "id": 9})
+        self.tako._candidates = lambda titles: ("room", [dict(room, username="another@chatroom")])
+        async def native(command, **args):
+            self.commands.append(command)
+            return {"ok": True, "lines": header, "id": 9, "bundle": self.server.WECHAT}
+        self.tako.native = native
+        with patch("chats.HAS_WECHAT", True), patch("chats.reader.WXEXPORT", self.home), patch("hands.asyncio.sleep"):
+            for header in ([room["name"]], []):
+                result = await self.tako.fill("整理好了。", window="9", job=job)
+                self.assertFalse(result["ok"])
+            header = [room["name"]]
+            other = dict(room, username="another@chatroom")
+            self.tako._candidates = lambda titles: ("room", [room, other])
+            self.tako._sessions = lambda: {room["username"]: time.time()}
+            self.assertFalse(self.tako.fill_target(room["name"], header, [], room))
+            self.assertFalse(self.tako.fill_target(room["name"], header, []))
+            self.assertFalse((await self.tako.fill("整理好了。", window="9", job=job))["ok"])
+            with patch("chats.HAS_WECHAT", False):
+                self.assertFalse((await self.tako.fill("整理好了。", window="9", job=job))["ok"])
+        self.assertNotIn("openChat", self.commands)
+        self.assertNotIn("fill", self.commands)
+
+    async def test_wechat_native_permission_expires_on_stop_completion_or_timeout(self):
+        import hands
+        current = [True]
+        async def start():
+            pending = asyncio.create_task(hands.Hands.native(self.tako, "fill", timeout=2, _current=lambda: current[0]))
+            await asyncio.sleep(0)
+            item = self.tako.outbox.get_nowait()
+            self.assertNotIn("_current", item)
+            self.assertTrue(await self.tako.fill_is_current(item["id"]))
+            self.assertFalse(await self.tako.fill_is_current("other"))
+            return pending, item["id"]
+        task, key = await start()
+        current[0] = False
+        self.assertFalse(await self.tako.fill_is_current(key))
+        self.tako.native_done(key, {"ok": False})
+        self.tako.native_done(key, {"ok": True})
+        self.assertFalse((await task)["ok"])
+        current[0] = True
+        self.assertFalse(await self.tako.fill_is_current(key))
+        task, key = await start()
+        with patch("hands.time.monotonic", return_value=self.tako.live_fills[key][0] + 1):
+            self.assertFalse(await self.tako.fill_is_current(key))
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertNotIn(key, self.tako.waiting)
+        self.assertFalse(self.tako.live_fills)
+
+    async def test_wechat_fill_blocks_a_script_workaround_in_that_turn(self):
+        import codex_tools
+        from types import SimpleNamespace
+        ctx = {"id": "turn"}
+        runtime = SimpleNamespace(turn_context=lambda thread: ctx)
+        job = self.turns.Job(self.window, [], {"id": 1})
+        job.thread = "one"
+        with patch.object(self.tako, "runtime", runtime), patch.object(self.tako, "fill", return_value={"ok": False}):
+            await self.tako._run_tool("fill_input", {"chat": "小林", "text": "已整理好"}, job)
+        with patch("codex_tools._run") as run:
+            for command in ("pbcopy", "osascript -l JavaScript", "import AppKit; NSPasteboard.general"):
+                text, success = await codex_tools.shell(runtime, "one", "turn", {"command": command})
+                self.assertFalse(success)
+                self.assertIn("fill_input", text)
+            run.assert_not_called()
+        self.assertFalse(codex_tools.clipboard_workaround("ls -l"))
+
+    async def test_panel_never_repeats_a_possible_paste(self):
+        for receipt in ({"attempted": True}, {"unverified": True}, {"noAnswer": True}, {"targetChanged": True}):
+            calls = []
+            async def native(command, **kwargs):
+                calls.append(command)
+                return {"needsFront": True, "ok": False, **receipt} if len(calls) == 1 else {"ok": True}
+            self.tako.native = native
+            r = await self.tako._unless_needs_front(None, "fill", chatProof=["小林"], _current=lambda: True)
+            self.assertFalse(r.get("needsFront"))
+            self.assertFalse(r["ok"])
+            self.assertEqual(calls, ["fill"])
+
+    async def test_panel_can_resume_before_a_first_paste(self):
+        calls = []
+        async def native(command, **kwargs):
+            calls.append(command)
+            return {"needsFront": True, "attempted": False, "why": "hand_moving"} if len(calls) == 1 else {"attempted": True, "ok": True}
+        self.tako.native = native
+        r = await self.tako._unless_needs_front(None, "fill", chatProof=["小林"], _current=lambda: True)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(calls), 2)
+
+    async def test_wechat_group_alias_binds_to_same_id_and_lost_receipt_does_not_requeue(self):
+        room = {"username": "project@chatroom", "name": "小黃、老王、阿青"}
+        job = self.turns.Job(room, [], {"bundle": self.server.WECHAT, "id": 9})
+        alias = room["name"].replace("黃", "黄")
+        files = [str(ROOT / "docs/assets/icon.png")]
+        self.tako._candidates = lambda titles: ("room", [dict(room, name=titles[0])])
+        async def native(command, **args):
+            self.commands.append(command)
+            if command == "fill":
+                self.assertTrue(args["_current"]())
+                self.assertEqual(args["window"], "9")
+                return {"ok": False, "noAnswer": True}
+            return {"ok": True, "id": "9", "bundle": self.server.WECHAT, "lines": [room["name"]]}
+        self.tako.native = native
+        with patch("chats.HAS_WECHAT", True), patch("chats.reader.WXEXPORT", self.home), patch("hands.HAS_WECHAT", True):
+            for chat, caption in ((alias, "整理好了。"), (None, "改了配文。")):
+                result = await self.tako.fill(caption, files, chat=chat, job=job)
+                self.assertTrue(result["unverified"])
+                self.assertFalse(result["ok"])
+            self.assertTrue((await self.tako.fill("只重贴文字？", job=job))["unverified"])
+            self.tako._candidates = lambda titles: ("room", [] if len(titles) == 1 else [room])
+            self.assertFalse(self.tako.fill_target(room["name"], [alias], [room["name"]], room))
+        self.assertEqual(self.commands.count("fill"), 1)
+        self.assertNotIn("openChat", self.commands)
+        self.assertFalse(self.tako.held)
+        report = self.outputs.check_handovers(time.time())
+        self.assertEqual(report["violations"], 0)
+        self.assertGreater(report["unverified"], 0)
 
     async def test_cancelling_a_queued_draft_while_checking_the_destination_stops_the_paste(self):
         job = self.turns.Job(self.window, [], {"id": 1})
@@ -3905,6 +4147,18 @@ class ClaudeAsTheBrain(Base):
         line = turns()[-1]
         self.assertEqual((line["model"], line["input"], line["cached"], line["output"], line["total"], line["cost_usd"]), ("sonnet", 5000, 5000, 200, 5300, 0.042))
         self.assertEqual((line["limit_five_hour"], line["limit_seven_day"]), (0.05, 0.6), "how much of the plan's limits is used")
+
+    def test_a_later_turn_counts_only_what_it_spent(self):
+        """Claude Code reports what the whole session has cost so far: the second turn on the same thread is the difference, not the running total."""
+        metrics = self.tako.home / "metrics.jsonl"
+        turns = lambda: [json.loads(line) for line in metrics.read_text().splitlines() if '"turn"' in line] if metrics.exists() else []
+        self.tako.ask(steps({"spend": [5000, 0.042]}, {"say": "第一句"}))
+        self.tako.until(lambda s: "第一句" in "".join(self.tako.said(s)), "the first answer")
+        self.tako.until(lambda s: len(turns()) >= 1, "the first metric line")
+        self.tako.ask(steps({"spend": [6000, 0.05]}, {"say": "第二句"}))
+        self.tako.until(lambda s: "第二句" in "".join(self.tako.said(s)), "the second answer")
+        self.tako.until(lambda s: len(turns()) >= 2, "the second metric line")
+        self.assertEqual([line["cost_usd"] for line in turns()[-2:]], [0.042, 0.008])
 
 
 DINGTALK = "com.alibaba.DingTalkMac"

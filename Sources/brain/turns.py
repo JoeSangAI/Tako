@@ -25,7 +25,8 @@ from outputs import files_in, light_picture, made_since, make_output_dir, make_w
 from prompts import BRAIN_CONFIG, PROMPT, READER_CONFIG, STEP_NAMES, TOOLS, point_label, pointed_at
 from provider import current as provider_now, light_model, model as main_model, owner_effort
 from settings import (COMPACT_AT, conversation_key, COMPACT_PICTURES_AT, IDLE_THREAD_SECONDS, MEMORY_ENGINE, OWNER, PER_CONVERSATION, RUNTIME, STANDING_THREADS, WECHAT, WORKBENCH,
-                      local_now, local_today, note_metric, user_background, voice_block, voice_notes)
+                      local_now, local_today, note_metric, user_background, voice_block, voice_notes,
+                      CLAUDE_GREETING, CODEX_GREETING, everyday)
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic"}
 
@@ -67,6 +68,17 @@ def brain_model(light=False):
     if agent:
         return (light and agent.get("light_model")) or agent.get("model") or agent["id"]
     return light_model() if light else main_model()
+
+
+def reader_model(kind):
+    """What a throwaway thread of this kind runs on. With `everyday_models`, a greeting goes lighter still."""
+    if kind == "greeting" and everyday():
+        agent = office.current()
+        if agent and agent["id"] == "claude":
+            return CLAUDE_GREETING
+        if not agent and not provider_now():
+            return CODEX_GREETING
+    return brain_model(light=True)
 
 
 def usage_fields(usage):
@@ -126,6 +138,8 @@ class Job:
         self.calls_said, self.calls_came = 0, 0
         self.first_text, self.usage, self.pictures = None, None, 0
         self.refused = {}  # (tool, what it said) -> times this turn
+        self.paste_receipts = {}  # last actual/uncertain paste for each file or phrase in this job
+        self.wechat_handoff = False
         self.uploads_allowed = set()  # sites the owner said yes to sending files to, in this job (Hands._upload_page)
         self.left_for_owner = None  # a step needs a window in front, which and whose: when the owner is there, it goes on
         self.trail, self.blocked = [], []  # tools as they went and why a step couldn't go on behind the owner: fixed words only, for the record of how it ended
@@ -146,6 +160,8 @@ class Job:
         self.live = asyncio.Event()  # its turn is running, or it is over: a word waiting to join can tell which
         self.writable, self.late = [], set()  # where its turn may write, fixed when the turn starts; files handed over after that
         self.asked = None  # the one promise this turn asks the owner whether to keep (`Entrusted.ask`): its id
+        self.by_owner = False  # started by the owner's own words in the panel: not an agent's, not a step picked up by itself
+        self.front_lent = False  # the app the owner named was brought to the front once for it (Hands._unless_needs_front)
 
     @property
     def standing(self):
@@ -485,6 +501,48 @@ class Turns:
             brain.used = time.time()
             await self._run(job, instruction, attachments)
 
+    async def _selection_route(self, job, attachments):
+        from settings import CONFIG
+        helper = CONFIG.get('selection_helper')
+        mode = {'润色选区':'润色', '翻译选区':'翻译', '摘要选区':'摘要'}.get(job.owner_words.strip())
+        win = job.window or {}
+        if (not helper or not mode or not job.by_owner or getattr(job,'agent_source',None)
+                or job.points or attachments or job.later or office.current() or provider_now()
+                or win.get('bundle') != 'com.apple.TextEdit' or not win.get('id')):
+            return None
+        if (not isinstance(helper,list) or not all(isinstance(x,str) for x in helper) or len(helper)!=4
+                or helper[0]!='/usr/local/bin/python3' or helper[1]!='-B' or helper[3]!='window-backup'
+                or not Path(helper[2]).is_absolute()):
+            return None
+        async def invoke(request):
+            proc = await asyncio.create_subprocess_exec(*helper, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                env={k:os.environ[k] for k in ('HOME','PATH','USER','LANG','TMPDIR','SHELL') if k in os.environ})
+            try:
+                out,_ = await asyncio.wait_for(proc.communicate(json.dumps(request,ensure_ascii=False).encode()),80)
+                return json.loads(out)
+            finally:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError): proc.terminate()
+                    await proc.wait()
+        status = (await invoke({'probe':True})).get('status')
+        if status == 'available': return None
+        if status != 'backup': return '备用额度或线路暂不可用，未转发选区。'
+        window = str(win['id'])
+        selection = await self.native('textSelectionOnly',window=window)
+        text = selection.get('text')
+        if not selection.get('ok') or not text or len(text)>400:
+            return '请在粘着的文本编辑窗口选择 1–400 字。未发送内容。'
+        if job.stopping or job.later: return '任务已变化，未发送。'
+        if not await self._card({'kind':'approval','text':text,
+                'reason':'GPT 额度已用完，仅将这段非敏感文字交给 DeepSeek 官方'+mode+'。含聊天、会议、家庭或私密资料请拒绝。'}, job):
+            return '已取消，选区未发出。'
+        if await self.native('textSelectionOnly',window=window) != selection or job.stopping or job.later:
+            return '窗口或选区变了，未发送。'
+        result = await invoke({'mode':mode,'text':text})
+        if result.get('status')=='ok': return 'DeepSeek · '+mode+'（原文未改）\n'+result['text']
+        return '未取得可核实的结果，已停止，未自动重试。'
+
     async def _run(self, job, instruction, attachments):
         chat, events, window = job.chat, job.events, job.window
         began = time.time()
@@ -496,11 +554,20 @@ class Turns:
             before = await asyncio.to_thread(files_in, output)
             brain, had = job.brain, job.brain.thread
             prior_context = brain.lost, brain.told.copy()
+            kept = await asyncio.to_thread(records.begin, conversation_key(chat, events), (chat or {}).get("name") or (window or {}).get("app"), instruction, output)
+            job.record_id = kept
+            if job.by_owner and not os.environ.get('TAKO_HOME'):
+                local = await self._selection_route(job, attachments)
+                if local is not None:
+                    if not job.stopping:
+                        job.answer = local
+                        self.add('tako', local, events)
+                        ended = '答完了'
+                    else: ended = records.STOPPED
+                    return
             recap = await self._brain(brain, events, job.asked_at)
             job.thread, job.cold = brain.thread, brain.thread != had
             self.on_thread[job.thread] = job
-            kept = await asyncio.to_thread(records.begin, conversation_key(chat, events), (chat or {}).get("name") or (window or {}).get("app"), instruction, output)
-            job.record_id = kept
             said = await self._said_since(chat, brain.read_up_to, window=window)
             pointed_at_paths = set()
             if window:
@@ -635,6 +702,8 @@ class Turns:
         finally:
             self._dismiss_cards(job)
             job.partial, job.trouble, job.call_waiting = "", "", None
+            if job.front_lent:  # the app that was in front gets it back, unless the owner went somewhere themselves
+                self._later(self.native("giveFrontBack", timeout=5, why="done"))
             if job.left_for_owner and job.left_for_owner["window"] and not job.stopping:
                 self._later(self._pick_up_when_back(job))
             self.on_thread.pop(job.thread, None)
@@ -679,9 +748,12 @@ class Turns:
         """What is going on in the windows the owner is not looking at, each with the window a tap on it goes to."""
         rows = [{"name": job.name, "state": "held" if job.trouble else "working", "trouble": job.trouble, "window": job.goes_to, "chat": job.wechat_chat, "key": job.key}
                 for job in self.active if job.events is not self.events and job.status != "idle"]
-        rows += [{"name": mark["name"], "state": "held", "trouble": mark["trouble"], "window": mark.get("window"), "chat": mark.get("chat"), "key": mark["key"]}
-                 for mark in self.held.values() if mark["events"] is not self.events]
-        return rows + [{**done, "state": "done", "trouble": ""} for done in self.finished.values()]
+        rows += [{"name": mark["name"], "state": "held", "trouble": mark["trouble"], "window": mark.get("window"), "chat": mark.get("chat"), "key": mark["key"],
+                  **({"now": mark["id"]} if mark.get("ask") and not mark.get("go") and mark.get("id") else {})}
+                 for mark in self.held.values() if mark["events"] is not self.events or mark.get("ask")]
+        # A line said for a conversation the owner is not in (`_say_to_owner`): shown here once, never written into this one.
+        return rows + [{**{k: v for k, v in done.items() if k != "said"}, "state": "held" if done.get("said") else "done", "trouble": done.get("said") or ""}
+                       for done in self.finished.values()]
 
     def _trouble_here(self, job):
         # While a turn runs, the panel takes trouble to mean the model can't be reached.
@@ -737,15 +809,16 @@ class Turns:
         await self._alive()
         began = time.time()
         runtime = self.runtime
+        chosen = reader_model(kind)
         result = await runtime.start_thread(str(RUNTIME), sandbox="read-only", approval_policy="never", developer_instructions=instructions,
-                                            model=light_model(), effort=effort, config=READER_CONFIG,
+                                            model=chosen, effort=effort, config=READER_CONFIG,
                                             base_instructions="Follow the supplied instructions and answer directly." if os.environ.get("TAKO_READER_SHORT_BASE", "1") == "1" else None)
         thread = result["thread"]["id"]
         try:
             answer, usage = await self._ask_reader(thread, text)
         finally:
             await runtime.let_go(thread)  # A long-running app makes many of these; none should stay loaded.
-        note_metric(kind=kind, model=brain_model(light=True), seconds=round(time.time() - began, 1), **usage_fields(usage))
+        note_metric(kind=kind, model=chosen, seconds=round(time.time() - began, 1), **usage_fields(usage))
         return answer
 
     async def _ask_reader(self, thread, text):

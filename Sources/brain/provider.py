@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 
 import brain
-from settings import CONFIG, LIGHT_MODEL, MODEL
+from settings import CODEX_LIGHT, CONFIG, LIGHT_MODEL, MODEL, everyday, everyday_codex
 ENV = "TAKO_PROVIDER_KEY"
 # All of them answer OpenAI's Responses API, which is all Codex speaks. `page` is where the owner makes a key.
 # DeepSeek and Qwen were run through Tako's scenes; Kimi and GLM only by their documentation until someone with a key tries.
@@ -57,7 +57,8 @@ def model():
     if found:
         return found["model"]
     own = brain.current()  # the owner's Codex: a model named in brain.json, else config.json's
-    return (own.get("model") if own["kind"] == "codex" else None) or MODEL
+    chosen = (own.get("model") if own["kind"] == "codex" else None) or MODEL
+    return everyday_codex(chosen) if everyday() else chosen  # named even when nothing is set, so Codex's own default never decides
 
 
 def owner_effort():
@@ -76,6 +77,8 @@ def light_model():
     if found:
         return found.get("light_model") or found["model"]
     own = brain.current()
+    if everyday():  # only a light model the owner named as one; never the main job's by inheritance
+        return everyday_codex((own.get("light_model") if own["kind"] == "codex" else None) or CONFIG.get("light_model"), CODEX_LIGHT)
     return (own.get("light_model") or own.get("model") if own["kind"] == "codex" else None) or LIGHT_MODEL
 
 
@@ -135,11 +138,19 @@ def check(service, key, base_url="", model=""):
     code, body = _curl(f"{root}/models", key)
     if not code:
         return f"连不上{' ' * name[0].isascii()}{name}，检查地址和网络后再试。", []
-    if code in (401, 403):
-        return "这个 key 不对，或者已经停用了。", []
+    if code == 401:
+        return "密钥无效或已停用，请确认服务商后重新复制。", []
+    if code == 403:
+        return "账号没有访问权限，请检查服务商授权和地域。", []
+    if code == 402:
+        return "请检查服务商账户余额，充值后重试。", []
+    if code == 429:
+        return "请求过多或额度已用完，请检查配额后再试。", []
     names = []
     with contextlib.suppress(ValueError, AttributeError, TypeError):
         names = sorted(str(m.get("id")) for m in json.loads(body).get("data", []) if m.get("id"))
+    if known and code == 200 and not names:
+        return f"没能从 {name} 读到模型列表，请检查网络和账号权限后重试。", []
     if code != 200 and known:
         return f"{name} 那边出错了（{code}），稍后再试。", []
     wanted = known["model"] if known else model
@@ -149,6 +160,12 @@ def check(service, key, base_url="", model=""):
         answered, _ = _curl(f"{root}/responses", key, "{}")
         if answered in (0, 404, 405, 501):
             return "这个地址不支持 Responses 接口，Tako 用的 Codex 只认它。换一个支持 Responses 的中转站或服务商。", names
+        if answered in (401, 403):
+            return "无法使用这个密钥，请核对地址和权限。", []
+        if answered not in (400, 422):
+            return "暂时无法确认模型接口，请检查地址和配额后再试。", []
+        if wanted and names and wanted not in names:
+            return "这个模型不可用，请重新选择。", names
         if not wanted:
             return ("选一个模型。" if names else "这个地址没列出模型，填上要用的模型名。"), names
     return "", names

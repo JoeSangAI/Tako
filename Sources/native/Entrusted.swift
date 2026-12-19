@@ -7,7 +7,10 @@ import UserNotifications
 
 final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
     unowned let host: Controller
-    var busy = false, pollAgain = false
+    // A look asked for while one is under way (`wake`) needs only another look; a fresh state with its notifications (`poll`) only when
+    // a poll was asked for. Turning every such wake into a poll re-synced the system's notifications up to twice a second while the
+    // owner clicked about, until macOS muted Tako's log for its volume.
+    var busy = false, pollAgain = false, tickAgain = false
     var items: [[String: Any]] = []
     private var recentlyPutDown: [[String: Any]] = []
     private var frontChatItems: [String] = []
@@ -82,7 +85,7 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
     func wake() {
         host.systemSources.refresh()
         guard !items.isEmpty else { return }
-        if busy { pollAgain = true; return }
+        if busy { tickAgain = true; return }
         busy = true
         host.attention.freshen()
         tick()
@@ -336,9 +339,14 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func flushPoll() {
-        guard !busy, pollAgain else { return }
-        pollAgain = false
-        poll()
+        guard !busy else { return }
+        if pollAgain {
+            pollAgain = false; tickAgain = false  // a poll ends in a look of its own
+            poll()
+        } else if tickAgain {
+            tickAgain = false
+            wake()
+        }
     }
 
     func apply(_ state: [String: Any], frame: CGRect?) {
@@ -399,6 +407,11 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
         // Something that has stood still is a question with three answers: 今天做, 改天, 不做了.
         if host.goo.handChoice == "stalled", action == "done" { respondToTap(id, action: "today"); return }
         // Something only the owner can do: its one action, or 打开 (and its words) for its page. It is put down when it is done there.
+        // Its 稍后 (the third button) and 收起 are answered here and keep it open in the hub: back in two hours, or not again until it changes.
+        if host.goo.handChoice == "ask", action == "cancel" || action == "put_away" {
+            respondToTap(id, action: action == "cancel" ? "later" : "put_away")
+            return
+        }
         if host.goo.handChoice == "ask", ["done", "later", "look"].contains(action) {
             guard respondingToTap.insert(id).inserted else { return }
             host.lookAtEntrusted(id, act: action == "done") { [weak self] in self?.respondingToTap.remove(id) }
@@ -454,7 +467,7 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
                 if action != "restore" { self.withdrawNotification(id) }
                 if self.offerID == id {
                     self.offerID = nil
-                    if let line = reply["say"] as? String { self.host.goo.sayThenTuck(line) } else { self.host.goo.takeHandBack(action == "cancel" ? "later" : action) }
+                    if let line = reply["say"] as? String { self.host.goo.sayThenTuck(line) } else { self.host.goo.takeHandBack(action == "cancel" || action == "put_away" ? "later" : action) }
                 }
                 else if action == "later", self.host.goo.heldOpen, let line = reply["say"] as? String {
                     // 稍后 on a row of the list keeps that row held, so nothing would seem to happen: the list goes in and it

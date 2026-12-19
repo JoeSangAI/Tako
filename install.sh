@@ -15,6 +15,12 @@ stop() { printf '没有装好：%s\n' "$1" >&2; exit 1; }
 [ "$(uname -m)" = "arm64" ] || stop "目前只支持 Apple 芯片的 Mac（M1 及以后）。"
 major="$(sw_vers -productVersion | cut -d. -f1)"
 [ "$major" -ge 14 ] || stop "需要 macOS 14 或更新，这台是 $(sw_vers -productVersion)。"
+if [ "${1:-}" = --check ]; then
+  say "这台 Mac 支持 Tako，已内置 Python。体验示例无需模型和窗口权限。"
+  if pgrep -x Tako >/dev/null; then say "Tako 正在运行，建议在应用内检查更新。"; fi
+  exit 0
+fi
+pgrep -x Tako >/dev/null && stop "Tako 正在运行。请右键小章鱼检查更新，或等任务完成后退出再安装。"
 [ -w "$DEST" ] || { DEST="$HOME/Applications"; mkdir -p "$DEST"; }
 
 WORK="$(mktemp -d)"
@@ -39,13 +45,19 @@ codesign --verify --strict "$WORK/unpacked/Tako.app" 2>/dev/null || stop "这份
 signed="$(codesign -dv "$WORK/unpacked/Tako.app" 2>&1 || true)"
 [[ $'\n'"$signed"$'\n' == *$'\n'"TeamIdentifier=$TEAM"$'\n'* ]] || stop "这份安装包不是 Tako 作者签的，没有安装。"
 
-if pgrep -x Tako >/dev/null; then
-  say "先关掉正在运行的 Tako…"
-  pkill -TERM -x Tako || true
-  for _ in $(seq 1 25); do pgrep -x Tako >/dev/null || break; sleep 0.2; done
+pgrep -x Tako >/dev/null && stop "Tako 正在运行，请等任务完成后退出，再重新安装。"
+APP="$DEST/Tako.app"
+[ ! -L "$APP" ] || stop "目标是快捷链接，请先确认安装位置。"
+if [ -e "$APP" ]; then
+  [ -f "$APP/Contents/MacOS/Tako" ] || stop "目标位置有同名文件，未作改动。"
+  mv "$APP" "$WORK/previous.app" || stop "无法保留原版，请检查安装目录权限。"
 fi
-rm -rf "$DEST/Tako.app"
-mv "$WORK/unpacked/Tako.app" "$DEST/Tako.app"
+if ! mv "$WORK/unpacked/Tako.app" "$APP"; then
+  if [ -d "$WORK/previous.app" ]; then
+    mv "$WORK/previous.app" "$APP" || { trap - EXIT; stop "请从 $WORK/previous.app 恢复旧版。"; }
+  fi
+  stop "安装没有完成，原版本已保留。"
+fi
 
 if [ -n "${TAKO_NO_OPEN:-}" ]; then
   say "Tako $VERSION 装好了，在“$DEST”里，打开它就能开始。"
@@ -53,8 +65,8 @@ else
   open "$DEST/Tako.app"
   say "Tako $VERSION 装好了，已经打开。"
 fi
-echo "还剩两步要你自己点："
-echo "1. Tako 的面板会自己打开，问接哪个模型，点一行。"
+echo "可以先点「看个示例」，体验本地示例。"
+echo "1. 优先使用已登录的账号，也可点「用自己的密钥」选择服务商并验证。"
 echo "2. 系统问“辅助功能”和“屏幕录制”时，打开 Tako 的开关。"
-echo "之后点一下小章鱼，说一句要它做什么；想换个窗口，把它拖过去，或者按 ⌃⌥T。"
+echo "之后双击小章鱼，说一句要它做什么；想换个窗口，把它拖过去，或者按 ⌃⌥T。"
 echo "测试版会回传匿名统计（只有数字和固定词表，没有你说的话），不想要就右键小章鱼，在“设置”里去掉“发送匿名使用数据”的勾。"

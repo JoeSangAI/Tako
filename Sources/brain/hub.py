@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import json
 import tempfile
 import threading
@@ -469,6 +470,13 @@ class Hub:
             except (OSError, ValueError, HTTPException):
                 return None
         return outlet if isinstance(outlet, dict) and isinstance(outlet.get("items"), list) else None
+
+
+def card_mark(item):
+    """What a card handed over says now (its title, why, its action): 收起 holds until this changes."""
+    act = item.get("act") or {}
+    words = "\n".join([str(item.get("text") or ""), str(item.get("why") or ""), str(act.get("label") or ""), str(act.get("url") or act.get("command") or "")])
+    return hashlib.sha256(words.encode()).hexdigest()[:16]
 
 
 def _link(entry, base):

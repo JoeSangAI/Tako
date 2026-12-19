@@ -249,6 +249,24 @@ class OwnKey(unittest.TestCase):
         self.assertEqual((seen["step"], seen["service"]), ("ready", "deepseek"))  # Not logged in to ChatGPT, and no need to be.
         self.assertEqual(provider.model(), "deepseek-flash")
 
+    def test_switching_preserves_the_previous_provider_until_confirmed(self):
+        self.assertTrue(self.setup.use_key("deepseek", "sk-good"))
+        self.setup.choose()
+        self.assertFalse(self.setup.use_key("qwen", "wrong"))
+        self.assertEqual(provider.current()["preset"], "deepseek")
+        (self.bin / "fails_with").write_text("Token exchange failed")
+        self.setup.next_step()
+        end = time.monotonic() + 6
+        while self.setup.working and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertFalse(self.setup.working)
+        self.assertTrue(self.setup.state()["choosing"])
+        self.assertEqual(provider.current()["preset"], "deepseek")
+        (self.bin / "logged_in").write_text("")
+        self.setup.next_step()
+        self.assertIsNone(provider.current())
+        self.assertEqual(self.setup.state()["step"], "ready")
+
     def test_a_wrong_key_says_so_and_keeps_nothing(self):
         self.assertFalse(self.setup.use_key("qwen", "wrong"))
         self.assertIsNone(provider.current())

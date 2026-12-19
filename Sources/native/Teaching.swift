@@ -56,8 +56,7 @@ final class Teaching {
 
     // ---- the one next step (`Ladder.next`) ----
     private var asking = false
-    /// Asks the brain for the one next step with what the app knows. A switch is asked of the system when it is the step (once
-    /// each, `askSwitch`); a line is said only when nothing else has the floor, and only then does it count as offered (`take`).
+    /// Asks the brain for the one next step with what the app knows. The panel explains each switch before asking; a line is said only when nothing else has the floor, and only then does it count as offered (`take`).
     /// `lines: false` at launch and when a switch changed: the switches only, the first line waits for its own moment.
     func nextStep(lines: Bool = true) {
         guard !host.selfTest, host.url != nil, !asking else { return }
@@ -72,7 +71,7 @@ final class Teaching {
                 self.asking = false
                 let step = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
                 let id = step["id"] as? String ?? ""
-                if id == "accessibility" || id == "screen" { self.host.askSwitch(id) }
+                // Only the owner tapping the visible permission card opens the system prompt.
                 self.waiting = Self.bubbles.contains(id) && !free
                 if free, let say = step["say"] as? String, !say.isEmpty { self.firstTry(say, feature: id) }
                 self.host.attention.rewatch()

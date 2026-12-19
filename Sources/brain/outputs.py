@@ -5,6 +5,7 @@ import base64
 import contextlib
 import datetime as dt
 import glob
+import json
 import os
 import re
 import shutil
@@ -162,9 +163,27 @@ def _to_trash(path):
     shutil.move(str(path), str(target))
 
 
+def check_handovers(now):
+    """Local release and daily check. Never opens the owner's records or a chat."""
+    from guards import handover_health
+    with settings.METRICS.open("rb") as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 1048576))
+        if stream.tell():
+            stream.readline()
+        def rows():
+            for line in stream:
+                with contextlib.suppress(ValueError):
+                    yield json.loads(line)
+        return handover_health(rows(), now - 86400)
+
+
 def tidy_runtime(now=None):
     """Tako's own leftovers, without asking: scratch after a week is gone, backups after a month go to the Trash. What the owner was handed is theirs to delete."""
     now = now or time.time()
+    with contextlib.suppress(OSError):
+        counts = check_handovers(now)
+        if any(counts.values()):
+            settings.note_metric(kind="wechat_fill_health", **counts)
     with contextlib.suppress(OSError):
         for day in WORK.iterdir():
             if day.is_dir() and now - day.stat().st_mtime > WORK_DAYS * 86400:

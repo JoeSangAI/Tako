@@ -20,7 +20,7 @@ import webfill
 import wechat_reader as reader
 from back_watch import BackWatch
 from chats import render
-from guards import LOCAL_NAMES, SCRIPTABLE, clipped, full_chat_name, lasting_command, normalized, overwritten_paths, plain_command, same_chat, risky_script, unsafe_script, workbench_packet
+from guards import LOCAL_NAMES, SCRIPTABLE, clipboard_workaround, clipped, full_chat_name, lasting_command, normalized, overwritten_paths, plain_command, same_chat, risky_script, unsafe_script, workbench_packet
 from outputs import back_up, change_problem, file_in_title, file_pictures, output_roots, replace_file
 from file_access import protected_denial
 from entrusted import display_time
@@ -31,8 +31,24 @@ FEEDBACK_KINDS = {"bug": "出了问题", "rough": "不好用", "wish": "想用�
 COMING_BACK_SECONDS = 1800  # How long the last step of a job waits for the owner to come back to its window.
 OWNER_WENT_SECONDS = 3  # A window coming to the front this soon after the owner's own click or key is them going there.
 LATE = "这一轮开始后才交来的文件"  # why a card asks: the turn was already running when the owner handed it over (Hands._late)
+PLACE_STILL_SECONDS = 3   # a queued hand-over goes in only after the owner's hands have rested this long
+BORROW_STILL_SECONDS = 5  # The app the owner named comes to the front only after their hands have rested this long.
+RESUME_WAIT_SECONDS = 18  # A picked-up step waits this long for the owner's hand to rest before it is short again.
 PICK_UPS = 2  # Turns a step that needs the window in front may start by itself before it stops asking the model.
 
+
+
+GENERIC_APP_WORDS = {"microsoft", "google", "apple", "office", "app", "the"}
+
+
+def named_app(words, app):
+    """Whether the owner's words name this app: its name, or a distinctive word of it ("Keynote", "WPS" for "WPS Office")."""
+    words, app = str(words or "").lower(), str(app or "").strip().lower()
+    if not app:
+        return False
+    if app in words:
+        return True
+    return any(len(part) >= 3 and part not in GENERIC_APP_WORDS and part in words for part in app.split())
 
 class Hands:
     desk_wake = None  # Only set while the optional desk is in use.
@@ -70,6 +86,8 @@ class Hands:
                 why = LATE if late else str(params.get("reason") or "")[:200]
             else:
                 text = plain_command(params.get("command")) or "运行命令"
+                if getattr(job, "wechat_handoff", False) and clipboard_workaround(text):
+                    return {"decision": "decline"}
                 # The turn's scratch folder comes first in job.writable: clearing its own renders there asks nobody.
                 why = lasting_command(params.get("command") or text, job.writable[0] if job.writable else None, params.get("cwd")) or (LATE if self._late(job, [], params.get("command") or text) else "")
                 if not why:
@@ -129,18 +147,28 @@ class Hands:
         if card and not card["future"].done():
             self.loop.call_soon_threadsafe(card["future"].set_result, accepted)
 
-    async def native(self, command, timeout=30, **args):
+    async def fill_is_current(self, request):
+        """Checked by the app just before using the pointer/clipboard, on the owning event loop."""
+        mark = self.live_fills.get(request)
+        future = self.waiting.get(request)
+        return bool(mark and future and not future.done() and time.monotonic() < mark[0] and mark[1]())
+
+    async def native(self, command, timeout=30, *, _current=None, **args):
         """Ask the app side to do something only it has the permissions for."""
-        request = secrets.token_hex(4)
+        request = secrets.token_hex(16 if command == "fill" else 4)
         future = self.loop.create_future()
+        deadline = time.monotonic() + timeout
         self.waiting[request] = future
-        self.outbox.put({"id": request, "command": command, "expires": time.monotonic() + timeout, **{k: v for k, v in args.items() if v is not None}})
+        if command == "fill" and _current is not None:
+            self.live_fills[request] = deadline, _current
         try:
+            self.outbox.put({"id": request, "command": command, "expires": deadline, **{k: v for k, v in args.items() if v is not None}})
             return await asyncio.wait_for(future, timeout)
         except asyncio.TimeoutError:
             return {"ok": False, "noAnswer": True, "error": "TAKO 那边没有回应"}
         finally:
             self.waiting.pop(request, None)
+            self.live_fills.pop(request, None)
 
     async def _unless_needs_front(self, job, command, timeout=30, **args):
         """Nearly everything happens behind the owner's back. What needs the real pointer never takes it and never asks them over: the model finds another way or finishes the rest, and if they happen on that window later it goes on by itself."""
@@ -149,28 +177,61 @@ class Hands:
             result = await self.native(command, timeout=timeout, **args)
             if job and result.get("noAnswer"):
                 job.blocked.append("no_answer")
+            if command == "fill" and args.get("chatProof"):
+                if result.get("attempted") or result.get("unverified") or result.get("noAnswer"):
+                    return {**result, "needsFront": False}
+                if result.get("needsFront") and (result.get("targetChanged") or not args["_current"]()):
+                    return {"ok": False, "stage": "cancelled", "error": "对话或任务已变化，未粘贴。"}
             if not result.get("needsFront"):
                 return result
+            # A turn that picked the step up because the window came back finds the owner's hand still on it more often than
+            # not: it waits for that hand to rest, up to RESUME_WAIT_SECONDS, before calling the step short again.
+            if (job and self.picked_up.get(self._conversation(job)) and result.get("why") in ("hand_moving", "not_front", "covered")
+                    and result.get("bundle") != WECHAT and time.time() - began < RESUME_WAIT_SECONDS):
+                await asyncio.sleep(1)
+                continue
+            # The one exception to never taking the front: the app the owner named in their own words this turn, once their hands
+            # have rested 5 seconds; the app that was in front gets it back when the turn ends.
+            if job and not job.front_lent and result.get("why") in ("not_front", "covered") and self.may_borrow_front(job, result):
+                job.front_lent = True
+                lent = await self.native("borrowFront", timeout=40, window=str(result.get("id") or args.get("window") or ""),
+                                         bundle=result.get("bundle"), still=BORROW_STILL_SECONDS)
+                if lent.get("ok"):
+                    continue
+            if job and job.front_lent and result.get("why") == "hand_moving":
+                await self.native("giveFrontBack", timeout=5, why="owner_moved")
             if job:
                 job.blocked.append(result.get("why") or "front")
+                if result.get("bundle") == WECHAT and (getattr(job, "wechat_handoff", False) or self._fills(job.key)):
+                    # A second action behind an already queued fill used to wake
+                    # the model on arrival, racing the queue with another paste.
+                    self._bridged(job, args.get("window"), WECHAT)
+                    return {"ok": False, "error": "这次微信填写已有结果或在排队。以 fill_input 回执为准，勿用快捷键、脚本或剪贴板重试。"}
                 job.left_for_owner = {"window": str(result.get("id") or args.get("window") or job.window_id or ""), "app": result.get("app"), "bundle": result.get("bundle")}
                 # WeChat shows little to Accessibility, so a click there wants the real pointer; its own ways behind the owner's back are these two.
-                wechat = "微信里要换对话、放文字或文件，用 fill_input 的 chat，在后台排着、到了自己放；要看对话用 read_wechat。" if result.get("bundle") == WECHAT else ""
-                return {"ok": False, "error": f"{result.get('error')}，先没做。不要让 {OWNER} 切窗口，也不要说在等TA。{wechat}先换条路：文件、命令、脚本接口、聊天记录；换不了就把其余做完，最后说清差什么。"}
+                if result.get("bundle") == WECHAT:
+                    return {"ok": False, "error": "微信需要前台。放文字和文件用一次 fill_input，当前群省略 chat，其他对话用 fill_input 的 chat。要看对话用 read_wechat。勿用脚本、剪贴板或快捷键代填。"}
+                return {"ok": False, "error": f"{result.get('error')}，先没做。不要让 {OWNER} 切窗口，也不要说在等TA。先换条路：文件、命令、脚本接口、聊天记录；换不了就把其余做完，最后说清差什么。"}
             # The owner just pressed a button on the panel: a few seconds for their hand to settle is all this takes.
             if time.time() - began > 8:
                 return {"ok": False, "error": f"{result.get('error')}，这一步没有做"}
             await asyncio.sleep(0.5)
 
     @staticmethod
+    def may_borrow_front(job, result):
+        """Only a turn the owner started with their own words, only for an app those words name, never WeChat (its hand-overs queue)."""
+        return bool(job.by_owner and result.get("bundle") and result.get("bundle") != WECHAT and named_app(job.owner_words, result.get("app")))
+
+    @staticmethod
     def _conversation(job):
         return job.key
 
-    def _say_to_owner(self, events, text):
-        """In the conversation it belongs to, and on the panel in front of them if that is another one."""
+    def _say_to_owner(self, events, text, where=None):
+        """In the conversation it belongs to. If the owner has another one open, there it is only a line above the panel
+        that takes them back (once, gone when seen or tapped), never written into that conversation's record."""
         self.add("tako", text, events)
-        if events is not self.events:
-            self.add("tako", text)
+        if events is not self.events and where and where.get("key"):
+            self.finished[where["key"]] = {k: where.get(k) for k in ("name", "window", "chat", "key")} | {"said": text}
 
     @staticmethod
     def _bridged(job, window, bundle=None):
@@ -187,7 +248,8 @@ class Hands:
         # The window was in front and the step still could not be done: asking the model again only spends money until the owner leaves.
         if self.picked_up[key] > PICK_UPS:
             self.feedback.count("job.gave_up")
-            self._say_to_owner(job.events, "差的这一步在后台没走通，放下了，其余的都在上面。")
+            self._say_to_owner(job.events, "差的这一步在后台没走通，放下了，其余的都在上面。",
+                               {"name": job.name, "window": job.goes_to, "chat": job.wechat_chat, "key": job.key})
             return
         mark = self.held[key] = {"name": job.name, "events": job.events, "key": job.key, "window": window, "chat": job.wechat_chat, "trouble": f"差一步在后台做不了。不用专门切过去，你之后用到 {app} 时我接上。"}
         deadline = time.time() + COMING_BACK_SECONDS
@@ -258,8 +320,8 @@ class Hands:
         """The hand-over itself is known exactly, so no model is needed to finish it: the owner getting to that window is enough."""
         where = f"{app}「{chat}」" if chat else app
         what = "、".join(Path(f).name for f in files) or "这段话"
-        mark = self.held[key] = {"name": job.name, "events": job.events, "key": job.key, "what": what, "where": where, "app": app, "window": window or (WECHAT if chat else None), "chat": chat or job.wechat_chat,
-                                 "trouble": f"{what} 备好了，切到{app}就自动放进去。", "placed": asyncio.Event()}
+        mark = self.held[key] = {"id": secrets.token_hex(4), "name": job.name, "events": job.events, "key": job.key, "what": what, "where": where, "app": app, "window": window or (WECHAT if chat else None), "chat": chat or job.wechat_chat,
+                                 "payload": (text, tuple(files)), "trouble": f"{what} 备好了，切到{app}就自动放进去。", "placed": asyncio.Event()}
         self._later(self._place_when_back(key, mark, text, files, window, chat, job))
         # Report the failed attempt as context. The owner can still direct a retry.
         why = why or f"{app}的输入框要用真鼠标放字"
@@ -272,13 +334,14 @@ class Hands:
         try:
             while self.held.get(key) is mark:
                 if time.time() > deadline:
-                    self._say_to_owner(mark["events"], f"等了半小时{mark['app']}都没到前台，{mark['what']}没放进去。{ending}")
+                    self._say_to_owner(mark["events"], f"等了半小时{mark['app']}都没到前台，{mark['what']}没放进去。{ending}", mark)
                     return
-                seen = await self.native("isBack", timeout=5, window=window)
+                # Their hands rest 3 seconds before anything is put in, not 1.
+                seen = await self.native("isBack", timeout=5, window=window, still=PLACE_STILL_SECONDS)
                 if self.held.get(key) is not mark:
                     return
                 if seen.get("error") and not seen.get("noAnswer"):
-                    self._say_to_owner(mark["events"], f"{mark['app']}的窗口没了，{mark['what']}没放进去。{ending}")
+                    self._say_to_owner(mark["events"], f"{mark['app']}的窗口没了，{mark['what']}没放进去。{ending}", mark)
                     return
                 if seen.get("front") and not here:
                     await self.native("followTo", timeout=5, window=window)
@@ -293,12 +356,16 @@ class Hands:
                         if self.held.get(key) is not mark:
                             return
                         result = await self._place(text, files, window, chat, job, pending=(key, mark))
+                        mark["result"] = result
+                        mark["placing"] = False
                         if self.held.get(key) is not mark or (job and job.stopping):
                             return
                     if not result.get("needsFront"):  # The owner's hand came back: not a failure, only not yet.
                         await self._placed(mark, result, ending)
                         return
-                    mark["placing"] = False
+                    if result.get("chat_not_open"):  # their WeChat shows another chat: the panel's 现在放 opens it, nothing else does
+                        mark["trouble"] = f"{mark['what']} 备好了，微信开着的不是「{chat}」。点「现在放」就打开它放进去，或者你自己点开它。"
+                        await asyncio.sleep(2)
                 await asyncio.sleep(0.7)
         finally:
             mark["placed"].set()
@@ -308,15 +375,29 @@ class Hands:
 
     async def _placed(self, mark, result, ending):
         mark["result"] = result
+        if result.get("unverified") or result.get("attempted") and not result.get("ok"):
+            why = result.get("error") or "微信里还看不清填写结果"
+            self._tell_threads(f"（{why}。没有发送，不要重复粘贴。）", key=mark["key"])
+            self._say_to_owner(mark["events"], why if "未发送" in why else f"{why.rstrip('。')}。没有发送，请核对输入框。", mark)
+            return
         if result.get("ok"):
             said = str(result.get("message") or "").replace(" 用户 ", "你")
             self._tell_threads(f"（刚才排着的一步系统已做完：{mark['what']} 放进了{mark['where']}的输入框，没有发送。不要再放一次。）", key=mark["key"])
-            self._say_to_owner(mark["events"], f"{mark['what']} 放进{mark['where']}了。{said}")
+            self._say_to_owner(mark["events"], f"{mark['what']} 放进{mark['where']}了。{said}", mark)
         else:
             why = result.get('error') or '这一步没走通'
             # The model was told it is queued and not to try again; left at that, "just paste it" next gets nothing done.
             self._tell_threads(f"（刚才排着的一步没做成：{mark['what']} 没放进{mark['where']}，{why}。现在没有排着的了，{OWNER} 再要就重新调 fill_input。）", key=mark["key"])
-            self._say_to_owner(mark["events"], f"{mark['what']} 没放进{mark['where']}：{why}。{ending}")
+            self._say_to_owner(mark["events"], f"{mark['what']} 没放进{mark['where']}：{why}。{ending}", mark)
+
+    async def place_now(self, identity):
+        """现在放 on the panel: the owner lets this waiting hand-over open its chat in WeChat and go in."""
+        for mark in self.held.values():
+            if mark.get("id") == identity and mark.get("ask"):
+                mark["go"] = True
+                mark["trouble"] = f"好，手停下 3 秒就打开「{mark.get('chat') or mark.get('where') or '那段对话'}」放进去。"
+                return True
+        return False
 
     def _waiting_fill_note(self):
         """The owner is talking while a hand-over waits: the model should know, and only it can tell whether this calls it off. No paths here: this reads as the owner's own words."""
@@ -327,9 +408,11 @@ class Hands:
         return f"（系统提示，不是 {OWNER} 说的：还排着：{waiting}，TA切过去就自动放。下面这句话如果是不要了，调 fill_input 传 cancel:true（带 chat 只取消给那个人的）；给同一个地方再调 fill_input 会换掉排着的那条。）\n"
 
     def native_done(self, request, result):
-        future = self.waiting.get(request)
-        if future and not future.done():
-            self.loop.call_soon_threadsafe(future.set_result, result)
+        def resolve():
+            future = self.waiting.get(request)
+            if future and not future.done():
+                future.set_result(result)
+        self.loop.call_soon_threadsafe(resolve)
 
     @staticmethod
     def _reply(text, image=None, ok=True):
@@ -444,6 +527,11 @@ class Hands:
                 dropped = self._drop_fills(self._conversation(job), str(args.get("chat") or "") or None)
                 return self._reply(f"不放了：{'、'.join(mark['what'] for mark in dropped)}。" if dropped else "没有排着的。")
             chat = str(args.get("chat") or "") or None
+            if chat or self._pinned_chat(job, window, chat):
+                job.wechat_handoff = True
+                self._bridged(job, window, WECHAT)
+                if job.thread and hasattr(self.runtime, "turn_context"):
+                    self.runtime.turn_context(job.thread)["wechatHandoff"] = True
             result = await self.fill(str(args.get("text") or ""), [str(f) for f in args.get("files") or []], window, chat, job,
                                      field=str(args.get("field") or "") or None)
             if result.get("ok"):  # placed, or queued to place itself: either way that hand-over is no longer a step short
@@ -520,13 +608,23 @@ class Hands:
         target = await self.native("resolve", window=window)
         if not target.get("ok"):
             return self._reply(target.get("error", "没找到窗口"), ok=False)
+        if target.get("bundle") == WECHAT and self._fills(job.key):
+            return self._reply("微信还有填写在排队，已保留。不要再点输入框或粘贴，需要取消用 fill_input 的 cancel。", ok=False)
         window = str(target.get("id") or "") or window  # Named once, the same window for every step, whatever comes to the front.
         self._hands_on(job, target)
         done = []
         fell_short = False
         run = job.running
         try:
-            for step in steps[:40]:
+            batch = [dict(s) for s in steps[:40]]
+            for item in batch:
+                item.pop('_replacePair', None)
+            if target.get('bundle') != WECHAT:
+                for key, text in zip(batch, batch[1:]):
+                    if (key.get('action') == 'key' and text.get('action') == 'type'
+                            and str(key.get('keys')).lower().replace(' ', '') in ('cmd+a', 'command+a')):
+                        key['_replacePair'] = text['_replacePair'] = secrets.token_hex(12)
+            for step in batch:
                 if job.stopping or job.running != run:
                     done.append(f"{OWNER} 让停下，后面的没有做。")
                     return self._reply("\n".join(done))
@@ -681,6 +779,16 @@ class Hands:
             output, why = await run(webfill.run_script(app, page, name, field, text, mark))
             return webfill.answer(output) if why is None else {"error": "script", "why": why}
 
+        async def settled():
+            """An editor can take the words in a moment late: read back for up to about 1.5 seconds before anything else is tried."""
+            said = {}
+            for _ in range(5):
+                await asyncio.sleep(0.3)
+                said = await step("check")
+                if said.get("ok") or said.get("error") or said.get("dup"):
+                    break
+            return said
+
         said = await step("start")
         if said.get("pending"):
             for again in (False, True):
@@ -688,9 +796,8 @@ class Hands:
                     await step("reselect")
                 await asyncio.sleep(webfill.SETTLE)
                 await step("type" if again else "paste")
-                await asyncio.sleep(0.3)
-                said = await step("check")
-                if said.get("ok") or said.get("error"):
+                said = await settled()
+                if said.get("ok") or said.get("error") or said.get("dup"):
                     break
         name = said.get("name") or field or "输入框"
         errors = {"which": f"页面上不止一个输入框，用 field 说填哪个：{'、'.join(said.get('fields') or [])}",
@@ -702,6 +809,8 @@ class Hands:
                   "script": said.get("why"), "unreadable": f"{app} 回的话看不懂，没有填"}
         if said.get("error"):
             return {"ok": False, "error": errors.get(said["error"], "没有填")}, None
+        if said.get("dup"):
+            return {"ok": False, "error": f"「{name}」里这段话出现了两遍：重复了，已停，勿再填。请 {OWNER} 删掉多的一遍"}, None
         if said.get("ok"):
             return {"ok": True, "message": f"在后台填进了「{name}」，读回核对一致（{said.get('length', 0)} 字）。没有点任何按钮。"}, None
         return {"ok": False, "error": f"填了「{name}」但读回不对，现在框里是：{said.get('now', '')}"}, None
@@ -805,25 +914,56 @@ class Hands:
             return {"ok": True, "message": f"{head}看到：{signs}。上传要一会儿，传完前不要保存或发布；用 look_at_window 核对传完了再接着做"}, None
         return {"ok": True, "message": f"{head}但页面上还看不出开始上传了：look_at_window 看一眼。没开始就说清停在哪一步，不要说传好了"}, None
 
+    @staticmethod
+    def _pinned_chat(job, window, chat):
+        if not job or not job.window_id or (job.window or {}).get("bundle") != WECHAT:
+            return False
+        if chat:
+            return bool(job.wechat_chat and normalized(chat) and normalized(chat) == normalized(job.wechat_chat))
+        return str(window or job.window_id) in (job.window_id, WECHAT)
+
     async def fill(self, text, files=(), window=None, chat=None, job=None, field=None):
         """Into a window's input. `job` left out: the owner pressed the panel's button, right here. A job's fill that needs the window in front waits for the owner to get there, and that is not a failure."""
-        key = self._fill_key(job, window, chat) if job else None
+        generation = self.generation
+        if (chat and job and job.wechat_chat and job.window_id and
+                (job.window or {}).get("bundle") == WECHAT and "、" in chat and
+                (job.chat.get("username") or "").endswith("@chatroom") and
+                normalized(chat) != normalized(job.wechat_chat)):
+            # A model can spell the current room differently from the header.
+            # Only accept an alias resolved to the same room by the local reader.
+            if await asyncio.to_thread(self.fill_target, job.wechat_chat, [chat], [], job.chat):
+                chat = job.wechat_chat
+            elif same_chat(chat, job.wechat_chat):
+                return {"ok": False, "targetChanged": True, "error": "相似的群名无法唯一确认，未搜索或粘贴。"}
+        pinned = self._pinned_chat(job, window, chat)
+        if pinned:
+            window = job.window_id
+        key = self._fill_key(job, window, job.wechat_chat if pinned else chat) if job else None
         if job:
             earlier = self.held.get(key)
+            if earlier and not earlier.get("placing") and earlier.get("payload") == (text, tuple(files)):
+                return {"ok": True, "message": "同一份内容还排着，没重复操作，未发送。"}
             if earlier and earlier.get("placing"):  # Going in right now: another one would make two.
-                await earlier["placed"].wait()
+                # Wait for that native attempt, not for the owner to return
+                # (the queue can remain alive for half an hour).
+                async with self.placing:
+                    pass
+                if (earlier.get("result") or {}).get("unverified"):
+                    return earlier["result"]
                 if (earlier.get("result") or {}).get("ok"):
+                    if earlier["payload"] != (text, tuple(files)):
+                        return {"ok": False, "error": "上一份已填，变更未放。请先核对输入框，未发送。"}
                     return {"ok": True, "message": "刚才排着的那一步刚放好，没有再放一次。"}
             if self.held.get(key) is earlier:
                 self.held.pop(key, None)
-        if chat and HAS_WECHAT:
+        if chat and HAS_WECHAT and not pinned:
             known = await asyncio.to_thread(lambda: [found["name"] for found in reader.find_chats(chat)[:40]])
             chat, others = full_chat_name(chat, known, ((job.chat if job else self.chat) or {}).get("name"))
             if others:
                 return {"ok": False, "error": f"微信里有几个「{chat}」：{'、'.join(others[:5])}。问 {OWNER} 是哪一个，再填，chat 写全名"}
         why = None
         # A web page fills from inside, in the background, whatever editor it uses: nothing to wait for.
-        if job and not chat:
+        if job and not chat and not pinned:
             shown = await self.native("resolve", window=window)
             if job.stopping:
                 return {"ok": False, "error": "这一步已取消。"}
@@ -840,80 +980,152 @@ class Hands:
                     return result
         if job and job.stopping:
             return {"ok": False, "error": "这一步已取消。"}
-        result = await self._place(text, files, window, chat, job)
+        async with self.placing:
+            result = await self._place(text, files, window, chat, job, generation=generation)
         if job and not job.stopping and result.get("needsFront"):
-            result = self._hold_fill(key, text, files, WECHAT if result.get("bundle") == WECHAT else str(result.get("id") or window or ""), chat, job, result.get("app") or "那个窗口", result.get("why"))
+            target = WECHAT if result.get("bundle") == WECHAT and chat and not pinned else str(result.get("id") or window or "")
+            result = self._hold_fill(key, text, files, target, chat, job, result.get("app") or "那个窗口", result.get("why"))
         if why:  # the model hears why the page's own way was missed, and can tell the owner the one thing that turns it on
             told = "message" if result.get("ok") else "error"
             result = {**result, told: f"{result.get(told) or ''}（网页里的后台填法没用上：{why}）"}
         return result
 
-    async def _place(self, text, files, window, chat, job, *, pending=None):
-        """WeChat must be showing the conversation this was written for, checked again every time: the owner may have moved on since it was asked."""
+    async def _place(self, text, files, window, chat, job, *, pending=None, generation=None):
+        """A current chat is pinned to both the window and the conversation.
+        Searching for a named recipient from elsewhere is a separate action."""
+        run = job.running if job else None
+        if generation is None:
+            generation = self.generation
+
+        def current():
+            if job is None:
+                return generation == self.generation
+            if job.stopping:
+                return False
+            if pending:
+                return self.held.get(pending[0]) is pending[1]
+            return job.running == run
+
         async def hand(command, **args):
+            if not current():
+                return {"ok": False, "error": "这一步已取消。"}
+            if command == "fill":
+                if pending:
+                    pending[1]["placing"] = True
+                if args.get("chatProof"):
+                    args["_current"] = current
             if not job:
                 return await self._unless_needs_front(None, command, **args)
-            # Resolving a window and reading its title both yield. A cancelled or superseded
-            # draft must never open a chat or paste, even if that title was the right one.
-            if job.stopping or (pending and self.held.get(pending[0]) is not pending[1]):
-                return {"ok": False, "error": "这一步已取消。"}
-            if pending and command == "fill":
-                pending[1]["placing"] = True
             return await self.native(command, **args)
 
+        asked = job.chat if job else self.chat
+        pinned = self._pinned_chat(job, window, chat)
+        if pinned:
+            window = job.window_id
         shown = await self.native("resolve", window=window or (WECHAT if chat else None))
-        # A chat is a WeChat chat, whichever window it was asked in. Left to the job's own window, the file goes into the document.
+        if pinned and (shown.get("bundle") != WECHAT or str(shown.get("id")) != window):
+            return {"ok": False, "targetChanged": True, "error": "原来的微信窗口已变，没有填，也不会改投别的窗口。"}
         if chat and shown.get("bundle") != WECHAT:
             shown = await self.native("resolve", window=WECHAT)
         if not shown.get("ok"):
             return shown
         window = str(shown.get("id") or "") or window
+        if not current():
+            return {"ok": False, "error": "这一步已取消。"}
         if not job:
             await self.native("bringForward", window=window)
         self._hands_on(job, shown)
-        asked = job.chat if job else self.chat
         waiting = {"needsFront": True, "app": shown.get("app"), "bundle": shown.get("bundle"), "id": shown.get("id")}
-        if shown.get("bundle") == WECHAT:
-            want = chat or ((asked or {}).get("name") if (asked or {}).get("kind", "wechat") != "window" and (job or shown.get("stuck")) else None)
-            # Without the optional reader no draft belongs to a chat: it goes where the owner is looking, and nothing is sent.
-            if not want and HAS_WECHAT:
-                return {"ok": False, "error": "要说清填到微信的哪段对话，没有填"}
-            # Already showing it: nothing to search for, and the owner's pointer stays out of it. "Showing" is decided the way the panel follows the chat.
-            async def header():
-                seen = await self.native("titles", timeout=10, window=window)
-                return [*(seen.get("lines") or []), *(seen.get("others") or [])]
-            if want:
-                showing = await header()
-                # Not showing it, or the header can't be read: open the chat the draft was written for.
-                if not await asyncio.to_thread(self.is_showing, want, showing):
-                    opened = await hand("openChat", timeout=15, window=window, name=want)
-                    if opened.get("needsFront"):
-                        return {**opened, **waiting, "why": f"微信标题读到的是「{(showing or ['看不清'])[0]}」，要先在搜索框里打开「{want}」，这要用真鼠标"}
-                    if not opened.get("ok"):
-                        return opened
-                    # A chat just opened takes a moment to draw its title, and a half-drawn one reads as nonsense: look again before giving up.
-                    for _ in range(3):
-                        seen = await header()
-                        if await asyncio.to_thread(self.is_showing, want, seen):
-                            break
-                        await asyncio.sleep(0.7)
-                    else:
-                        if await asyncio.to_thread(self._could_be_someone_else, seen, want):
-                            return {"ok": False, "error": f"微信标题读到的是「{(seen or ['看不清'])[0]}」，对不上「{want}」，没有填。要是 {OWNER} 说开着的就是它，look_at_window 看一眼，对就不传 chat 再填"}
-        result = await hand("fill", timeout=20, text=text, files=list(files), window=window)
-        if result.get("needsFront"):
+        is_wechat = shown.get("bundle") == WECHAT
+        query = {}
+        receipts = []
+        if is_wechat:
+            here = (asked or {}).get("kind", "wechat") == "wechat" and (pinned or not chat and (job or shown.get("stuck")))
+            want = (asked or {}).get("name") if here else chat
+            if not want or not normalized(want):
+                return {"ok": False, "error": "还无法确认这段微信对话，没有填。"}
+            if not str(window or "").isdigit() or str(window) == "0":
+                return {"ok": False, "error": "微信窗口未确认，没有填。"}
+            if job:
+                # An uncertain paste is a write, too. Never resend a subset,
+                # or replay the same files because the caption changed.
+                scope = (asked or {}).get("username") if here else normalized(want or "") or window
+                if (scope, "uncertain") in job.paste_receipts:
+                    return job.paste_receipts[scope, "uncertain"]
+                receipts = [(scope, "file", os.path.abspath(f)) for f in files]
+                if text:
+                    receipts.append((scope, "text", hashlib.sha256(text.encode()).digest()))
+                earlier = next((job.paste_receipts[r] for r in receipts if r in job.paste_receipts), None)
+                if earlier:
+                    if not earlier.get("ok"):
+                        return earlier
+                    if all(job.paste_receipts.get(r) is earlier for r in receipts):
+                        return {"ok": True, "message": "这份内容刚才已填过，没有重复粘贴，也没有发送。"}
+                    return {"ok": False, "error": "部分内容已经填过。只处理缺少的部分，不要重复粘贴。"}
+
+            async def inspect():
+                seen = await self.native("titles", timeout=8, window=window)
+                lines = [t for t in seen.get("lines") or [] if isinstance(t, str) and t.strip()]
+                alternatives = [t for t in seen.get("others") or [] if isinstance(t, str) and t.strip()]
+                match = bool(seen.get("ok", True) and lines and current() and
+                             await asyncio.to_thread(self.fill_target, want, lines, alternatives, asked if here else None))
+                return lines, match
+
+            lines, match = await inspect()
+            if not match and current() and chat and not here and pending and not pending[1].get("go"):
+                # Waiting for the owner, it never searches WeChat and switches the chat they have open: the panel
+                # offers 现在放, and only that press (or their opening the chat themselves) lets it go on.
+                pending[1]["ask"] = True
+                return {**waiting, "ok": False, "why": "目标对话没开着，等用户点「现在放」", "chat_not_open": True}
+            if not match and current() and chat and not here:
+                opened = await hand("openChat", timeout=15, window=window, name=want)
+                if opened.get("needsFront"):
+                    return {**opened, **waiting, "why": "微信不在前台，尚未打开目标对话"}
+                if not opened.get("ok"):
+                    return opened
+            if not match:
+                # Redraws are transient. Re-read locally, never search the
+                # current room by an OCR spelling or a list of member names.
+                for delay in (0.15, 0.4, 0.7):
+                    if not current():
+                        return {"ok": False, "error": "这一步已取消。"}
+                    await asyncio.sleep(delay)
+                    lines, match = await inspect()
+                    if match:
+                        break
+            if not match:
+                if job and current() and not lines:
+                    seen = await self.native("isBack", timeout=4, window=window)
+                    if seen.get("front") is False and not seen.get("error") and not seen.get("noAnswer"):
+                        return {**waiting, "ok": False, "why": "原微信窗口还不在前台，暂时看不到对话标题"}
+                why = f"对不上「{want}」" if want else "尚未确认当前对话"
+                return {"ok": False, "targetChanged": True, "error": f"微信标题{why}，没有填。不能改用剪贴板、脚本或键盘重试。"}
+            query["chatProof"] = lines
+        fill_started = time.monotonic()
+        result = await hand("fill", timeout=45 if is_wechat else 20, text=text, files=list(files), window=window, **query)
+        if is_wechat and result.get("noAnswer"):
+            result = {**result, "attempted": True, "unverified": True, "ok": False,
+                      "error": "微信没有回传填写结果，请核对输入框。不要重复粘贴。"}
+        if is_wechat:
+            if result.get("unverified") or result.get("attempted") and not result.get("ok"):
+                result = {**result, "ok": False, "needsFront": False, "unverified": True}
+            stage = result.get("stage") or result.get("why")
+            if stage not in ("header", "editor", "focus", "window", "duplicate", "cancelled", "covered", "hand_moving", "not_front"):
+                stage = "verified" if result.get("ok") else "uncertain" if result.get("unverified") else "other"
+            note_metric(kind="wechat_fill", stage=stage, elapsed_ms=round((time.monotonic()-fill_started)*1000), attempted=bool(result.get("attempted")), queued=bool(result.get("needsFront")),
+                        uncertain=bool(result.get("unverified")), verified=bool(result.get("ok")), proof=bool(query.get("chatProof")))
+        if result.get("needsFront") and not result.get("attempted"):
             return {**result, **waiting}
-        if result.get("ok") and shown.get("bundle") == WECHAT and asked and (not chat or same_chat(chat, asked["name"])):
+        if is_wechat and job and (result.get("ok") or result.get("attempted") or result.get("unverified")):
+            if not result.get("ok"):
+                job.paste_receipts[scope, "uncertain"] = result
+            for receipt in receipts:
+                flag = "filesAttempted" if receipt[1] == "file" else "textAttempted"
+                if result.get(flag, True):
+                    job.paste_receipts[receipt] = result
+        if result.get("ok") and is_wechat and text and asked and (not chat or same_chat(chat, asked["name"])):
             self._remember_draft(text, asked, filled=True)
         return result
-
-    def _could_be_someone_else(self, titles, want):
-        """After picking `want` from the search results, a header that still doesn't match. With the contact list it is someone else only if it reads as another chat
-        the list knows; anything else is a title the OCR couldn't read, and the result that was clicked stands. Without the list there is no telling, so it stops."""
-        if not (HAS_WECHAT and reader.WXEXPORT):
-            return True
-        _, chat = self.which_chat(titles)
-        return bool(chat) and normalized(chat["name"]) != normalized(want)
 
     async def _propose(self, original, edited, summary, job):
         source, copy = Path(original).expanduser(), Path(edited).expanduser()

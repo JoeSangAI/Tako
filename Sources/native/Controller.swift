@@ -13,6 +13,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     let backend = Backend()
     let updater = Updater()
     var lastApp: NSRunningApplication?  // the app in front before Tako was, which gets the keyboard back
+    private var floorWindow: Int?, tuckedUnder: Int?, floorWindowCheckedAt: CFTimeInterval = 0, floorWindowLooked = false
     let selfTest: Bool
     var side: SideWindow!
     var web: WKWebView!
@@ -44,11 +45,14 @@ final class Controller: NSObject, NSApplicationDelegate {
     var skinBusy = false, skinDirty = false, lastReported = ""
     var appearanceObservation: NSKeyValueObservation?
     var elements: [Int: [Element]] = [:]   // what could be pressed in each window, as of its last look
+    var pendingReplacement: (id: String, window: Int, field: AXUIElement, before: String)?
     var typingInto: [Int: AXUIElement] = [:]  // the text field last pressed in each window
     var askedForContent: Set<pid_t> = []      // apps already asked to show what is inside them
     var operating = false, lastSummon: CFTimeInterval = 0
+    var frontLoan: FrontLoan?                  // the app the owner named, brought in front for this turn, and whose it was before
     var reopenAfterFollow = false, openQuietly = false  // the panel coming along after a step on another window, not taking the keyboard
     var listener: Listener?
+    var stoppingListener: Task<Void, Never>?
     var cardsShown = false, lastStep: CFTimeInterval = 0   // a card has to be clickable, even in the middle of a run
     let inkFlash = InkFlash()
     var hotKey: EventHotKeyRef?
@@ -609,16 +613,45 @@ final class Controller: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Attached: just above WeChat, so other apps cover both. Free: above everything, a pet on the glass.
+    /// Attached: just above WeChat, so other apps cover both. Free: above everything, a pet on the glass, except resting
+    /// on the screen floor over the front app's window, where it goes just under that window (HandHit.tucksUnderFrontWindow).
     func updateOrder() {
         if attention.hidden { return }
         let free = goo.mode == .free || goo.mode == .grabbed || goo.handHome != nil
-        let level: NSWindow.Level = free ? .floating : .normal
+        let under = free ? floorWindowUnderBody() : nil
+        let level: NSWindow.Level = free && under == nil ? .floating : .normal
+        let behavior: NSWindow.CollectionBehavior = free ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.fullScreenAuxiliary]
+        if gooPanel.collectionBehavior != behavior { gooPanel.collectionBehavior = behavior }
         if gooPanel.level != level {
             gooPanel.level = level
-            gooPanel.collectionBehavior = free ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.fullScreenAuxiliary]
-            if free { gooPanel.orderFront(nil) }
+            if free && under == nil { gooPanel.orderFront(nil) }
         }
+        // Something else may have brought the body forward since (waking from quiet, a job): put it back under on the next look.
+        if let under, under != tuckedUnder || (floorWindowLooked && liesAbove(under)) { gooPanel.order(.below, relativeTo: under) }
+        floorWindowLooked = false
+        tuckedUnder = under
+    }
+
+    /// Whether the body's window is in front of the given one.
+    private func liesAbove(_ window: Int) -> Bool {
+        guard let above = CGWindowListCopyWindowInfo(.optionOnScreenAboveWindow, CGWindowID(window)) as? [[String: Any]] else { return false }
+        return above.contains { ($0[kCGWindowNumber as String] as? Int) == gooPanel.windowNumber }
+    }
+
+    /// The front app's window under the resting body, looked up at most twice a second (the window list is not free).
+    private func floorWindowUnderBody() -> Int? {
+        let resting = goo.mode == .free && goo.handHome == nil && goo.settled && abs(goo.surface - goo.visible.maxY) < 1
+        guard resting else { floorWindow = nil; return nil }
+        let now = CACurrentMediaTime()
+        if now - floorWindowCheckedAt < 0.5 { return floorWindow }
+        floorWindowCheckedAt = now
+        floorWindowLooked = true
+        guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { floorWindow = nil; return nil }
+        let body = CGPoint(x: goo.c.x, y: goo.c.y)
+        let win = openWindows().first { $0.pid == front.processIdentifier && $0.frame.contains(body) }
+        floorWindow = HandHit.tucksUnderFrontWindow(free: true, settled: goo.settled, surface: goo.surface, floor: goo.visible.maxY,
+                                                    overFrontWindow: win != nil) ? win?.id : nil
+        return floorWindow
     }
 
     func showMenu(_ event: NSEvent, in view: NSView) { learn("menu"); NSMenu.popUpContextMenu(menu(), with: event, for: view) }

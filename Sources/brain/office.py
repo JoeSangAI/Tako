@@ -30,7 +30,7 @@ from pathlib import Path
 import brain
 import codex_tools
 from codex_runtime import RuntimeErrorCode
-from settings import CONFIG, HERE, OWNER, READ_ONLY_TOOLS, RUNTIME
+from settings import CONFIG, HERE, OWNER, READ_ONLY_TOOLS, RUNTIME, everyday, everyday_claude
 
 SESSIONS = RUNTIME / "office-sessions"  # The folder every session runs in, so the agent's own record of them can be found and cleared.
 HOME = Path.home()
@@ -144,6 +144,8 @@ def current():
     model = {"model": str(found.get("model") or known["model"])} if "model" in known else {}
     if model and found.get("light_model"):  # throwaway threads (greetings, notes, feedback) on a cheaper tier, as Codex's `light_model`
         model["light_model"] = str(found["light_model"])
+    if found["agent"] == "claude" and everyday():
+        model = {key: everyday_claude(value) for key, value in model.items()}
     if found["agent"] == "claude" and found.get("effort") in ("low", "medium", "high", "xhigh", "max"):
         model["effort"] = found["effort"]
     return {**known, "id": found["agent"], **model, **({"cli": found["cli"]} if found.get("cli") else {})}
@@ -211,6 +213,8 @@ def command(found, *, tools, own=None):
     if found["id"] == "claude":
         # Its tools, model and system prompt go with each session (`session_meta`); here only which `claude` to run, on its own login.
         env = _claude_env() | {"CLAUDE_CODE_EXECUTABLE": _claude_cli() or "claude", "CLAUDE_AGENT_ACP_PROTOCOL": "v1"}
+        if everyday():  # the adapter may put a model from the environment or the owner's Claude settings over the session's: the environment's comes first
+            env["ANTHROPIC_MODEL"] = found["model"]
         # `--acp` means nothing to it; it is how Tako's watcher and `end_agents` know an agent of Tako's own.
         return [_node() or "node", str(CLAUDE_ACP), "--acp"], env, home
     if found["id"] == "workbuddy":
@@ -702,6 +706,7 @@ class AcpRuntime:
         self.agents = {}  # (system prompt, has tools) -> Agent: one process for every brain and limb thread, one per kind of throwaway thread
         self.session_agent = {}
         self.turns, self.tools_of, self.tokens = {}, {}, {}  # session -> (turn id, its answer so far, its context); session -> tool list; token -> session
+        self.cost_so_far = {}  # session -> what Claude Code says the whole session has cost: its figure is a running total, a turn's is the difference
         self._events = defaultdict(deque)
         self._event_failures = {}
         self._changed = asyncio.Condition()
@@ -741,16 +746,18 @@ class AcpRuntime:
         self.closed = False
         return {}
 
-    async def _agent(self, developer_instructions, tools):
+    async def _agent(self, developer_instructions, tools, found):
         """The running process for this system prompt, started once however many threads ask for it at the same moment."""
-        key = (developer_instructions or "", tools)
+        # Per-process environment fixes the model. Never reuse a greeting's
+        # lightweight process for the next reader (or vice versa).
+        key = (developer_instructions or "", tools, found.get("model") if everyday() else None)
         agent = self.agents.get(key)
         if agent is None or agent.dead:
-            argv, env, _ = command(self.found, tools=tools)
-            per_session = bool(self.found.get("per_session"))
+            argv, env, _ = command(found, tools=tools)
+            per_session = bool(found.get("per_session"))
             argv = [*argv, *(["--system-prompt", developer_instructions] if developer_instructions and not per_session else [])]
             agent = self.agents[key] = Agent(self, argv, env)
-            agent.system, agent.tools = developer_instructions, tools
+            agent.system, agent.tools, agent.found = developer_instructions, tools, found
             agent.ready = asyncio.ensure_future(agent.start())
         try:
             await asyncio.shield(agent.ready)
@@ -764,10 +771,15 @@ class AcpRuntime:
     async def start_thread(self, cwd, *, sandbox="read-only", approval_policy="on-request", dynamic_tools=None, developer_instructions=None,
                            model=None, effort=None, config=None, base_instructions=None):
         tools = bool(dynamic_tools)
+        found = self.found
+        if not tools and everyday() and found["id"] == "claude":
+            # A throwaway thread runs on the model asked for it (a greeting's is lighter than the rest).
+            chosen = everyday_claude(model)
+            found = {**found, "model": chosen, "light_model": chosen}
         for attempt in (1, 2):
             # Nothing has gone to the model yet: a process that goes away while starting is started once more before anyone hears of it.
             try:
-                agent = await self._agent(developer_instructions, tools)
+                agent = await self._agent(developer_instructions, tools, found)
                 session = await self._session(agent, dynamic_tools)
                 break
             except RuntimeErrorCode as exc:
@@ -789,7 +801,7 @@ class AcpRuntime:
                     "env": [{"name": "TAKO_TOOLS_SOCKET", "value": str(self.socket_path)}, {"name": "TAKO_TOOLS_TOKEN", "value": token}]}, *acp_servers()] if tools else []
         try:
             result = await agent.request("session/new", {"cwd": sessions_folder(), "mcpServers": servers,
-                                                          **session_meta(self.found, agent.system, agent.tools)}, timeout=120)
+                                                          **session_meta(getattr(agent, "found", self.found), agent.system, agent.tools)}, timeout=120)
         except BaseException:
             self.tools_of.pop(token, None)
             raise
@@ -837,6 +849,10 @@ class AcpRuntime:
             if isinstance(spent, dict) and spent.get("totalTokens"):
                 # What the turn spent, as Codex reports it; `used` from the last update is how full the context is now.
                 cost = (self.turns.get(thread) or {}).get("cost")
+                if cost is not None:
+                    before = self.cost_so_far.get(thread, 0)
+                    self.cost_so_far[thread] = cost
+                    cost = round(cost - before, 6) if cost >= before else cost
                 self.emit(thread, "thread/tokenUsage/updated", turnId=turn, tokenUsage={
                     "last": {"inputTokens": (self.turns.get(thread) or {}).get("used") or spent.get("inputTokens"),
                              "cachedInputTokens": spent.get("cachedReadTokens"), "outputTokens": spent.get("outputTokens")},
@@ -1000,6 +1016,7 @@ class AcpRuntime:
         for session in list(agent.sessions):
             self._event_failures[session] = "runtime_disconnected"
             self.turns.pop(session, None)
+            self.cost_so_far.pop(session, None)
         # Only threads it held are lost with it; one that went while starting had none, and is started again where it was asked for.
         if agent.sessions and any(key[1] and value is agent for key, value in self.agents.items()):
             self.closed, self.failure = True, "runtime_disconnected"

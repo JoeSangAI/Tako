@@ -12,6 +12,7 @@ final class Listener: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var samples: [Float] = []
     private var pieces = 0
+    private var finished = false
     private let onPiece: (String) -> Void
     private let onEnd: (String) -> Void
 
@@ -45,15 +46,32 @@ final class Listener: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    func stop() {
-        stream?.stopCapture(completionHandler: nil)
+    @MainActor
+    func stop() async {
+        let current = stream
         stream = nil
-        queue.async { [self] in cut(at: samples.count) }
+        if let current { try? await current.stopCapture() }
+        // This is the acknowledgment boundary. All accepted buffers and the final
+        // atomic file write must be visible before the server scans for missing callbacks.
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                _ = finish()
+                done.resume()
+            }
+        }
+    }
+
+    /// Hands over the rest, once, however listening ended. False if it had already ended. Only on `queue`.
+    private func finish() -> Bool {
+        if finished { return false }
+        finished = true
+        cut(at: samples.count)
+        return true
     }
 
     /// Hands over what has been heard so far. Cutting in a pause keeps a word from being split between two pieces.
     private func cut(at end: Int) {
-        guard end > Listener.rate else { samples.removeAll(); return }
+        guard end > 0 else { return }
         pieces += 1
         let file = folder.appendingPathComponent("\(UUID().uuidString).f32")
         let data = samples[..<end].withUnsafeBufferPointer { Data(buffer: $0) }
@@ -73,15 +91,21 @@ final class Listener: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, sample.isValid, self.stream != nil, let buffer = Listener.pcm(sample), let channel = buffer.floatChannelData?[0] else { return }
+        guard type == .audio, sample.isValid, !finished, let buffer = Listener.pcm(sample), let channel = buffer.floatChannelData?[0] else { return }
         samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
-        if samples.count >= Listener.rate * 32 { cut(at: quietestPoint(from: Listener.rate * 24, to: Listener.rate * 32)) }
+        // The first piece is short, so the first words show up soon.
+        let (from, to) = pieces == 0 ? (6, 8) : (24, 32)
+        if samples.count >= Listener.rate * to { cut(at: quietestPoint(from: Listener.rate * from, to: Listener.rate * to)) }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        self.stream = nil
-        queue.async { [self] in cut(at: samples.count) }
-        onEnd("声音采集断了：\(error.localizedDescription)")
+        DispatchQueue.main.async { [self] in
+            guard self.stream === stream else { return }
+            self.stream = nil
+            queue.async { [self] in
+                if finish() { onEnd("声音采集断了：\(error.localizedDescription)") }
+            }
+        }
     }
 
     private static func pcm(_ sample: CMSampleBuffer) -> AVAudioPCMBuffer? {
@@ -100,6 +124,7 @@ extension Controller {
     /// The sound of a window's app, from now until told to stop. Calls and meetings are not its to listen to.
     @MainActor
     func startListening(_ win: Win) async -> [String: Any] {
+        await stoppingListener?.value
         if listener != nil { return ["ok": true, "title": win.title, "already": true] }
         let lowered = (win.app + " " + win.bundle).lowercased()
         if messagingNames.contains(where: { lowered.contains($0) }) || ["腾讯会议", "wemeet", "zoom", "teams", "在场"].contains(where: { lowered.contains($0) }) {
@@ -119,8 +144,16 @@ extension Controller {
     }
 
     @MainActor
-    func stopListening() {
-        listener?.stop()
-        listener = nil
+    @discardableResult
+    func stopListening() -> Task<Void, Never>? {
+        if let stoppingListener { return stoppingListener }
+        guard let active = listener else { return nil }
+        let drain = Task { @MainActor [self] in
+            await active.stop()
+            if listener === active { listener = nil }
+            stoppingListener = nil
+        }
+        stoppingListener = drain
+        return drain
     }
 }

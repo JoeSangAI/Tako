@@ -199,7 +199,7 @@ class Chats:
             seen = await self.native("titles", timeout=10, window=str(window.get("id") or ""))
             titles = [str(t) for t in [*(seen.get("lines") or []), *(seen.get("others") or [])]][:12]
             chat = await asyncio.to_thread(self.open_chat, titles) if titles else None
-            if chat and any(normalized(name) == normalized(chat["name"]) or same_chat(name, chat["name"]) for name in names):
+            if chat and any(same_chat(name, chat["name"], allow_typo=False) for name in names):
                 showing = chat
         if not showing:
             self.entrusted.put_back(identity)
@@ -484,6 +484,53 @@ class Chats:
                 if chat:
                     return normalized(chat["name"]) == normalized(want)
         return any(same_chat(want, line) for line in titles)
+
+    def fill_target(self, name, primary, alternatives, current=None):
+        """Bind to the conversation that took the request. Group display names
+        made up of members can change between two reads of the *same* room.
+        Neither a recent chat nor a plausible OCR spelling selects a recipient."""
+        if not primary or not any(normalized(line) for line in primary):
+            return False
+        if not name or not normalized(name):
+            return False
+        requested = (current or {}).get("username", "")
+        stable = requested and not requested.startswith(("title:", "window:"))
+        if HAS_WECHAT and reader.WXEXPORT:
+            try:
+                # A clear first reading cannot be overruled by an alternative.
+                _, choices = self._candidates(primary)
+                # For the current room an OCR alternative must not turn
+                # an unrecognised primary header into permission to write.
+                if not choices and alternatives and not current:
+                    _, choices = self._candidates(primary + alternatives)
+                if choices:
+                    ids = {c.get("username") for c in choices}
+                    if len(ids) > 1:
+                        # The recent list can lag or omit a room. A plausible
+                        # read is never permission to write to a same-named group.
+                        if any(str(uid).endswith("@chatroom") for uid in ids):
+                            return False
+                        listed = self._sessions() or {}
+                        ids = ids.intersection(listed)
+                    if len(ids) != 1 or not next(iter(ids)):
+                        return False
+                    if stable:
+                        return requested in ids
+                    return any(c.get("username") in ids and normalized(c["name"]) == normalized(name)
+                               for c in choices)
+                if stable:
+                    return False
+            except Exception:
+                # A title is not proof of a database identity if the lookup failed.
+                if stable:
+                    return False
+        if stable and requested.endswith("@chatroom"):
+            # Losing the reader cannot downgrade an established group ID
+            # to a comparison of two (possibly shared) display names.
+            return False
+        if current:
+            return any(normalized(name) == normalized(t) for t in primary)
+        return any(same_chat(name, t, allow_typo=False) for t in primary)
 
     def looking(self, bundle, seq=None):
         """A click on the chat app's window, or the app coming forward: the chat may be changing. The answer is unconfirmed until the app says what it read;

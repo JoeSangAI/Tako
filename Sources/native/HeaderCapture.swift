@@ -36,6 +36,101 @@ actor HeaderCapture {
     }
 }
 
+/// A read-back is evidence only in the same editor, relative to what it already held.
+/// The proof is the row the brain actually checked, not a name to match approximately.
+struct WeChatDraft {
+    let proof: [String]
+    let files: [String]
+    let text: String
+    var filesAttempted = false
+    var textAttempted = false
+
+    // Other modifiers do not turn a paste shortcut into a safe key.
+    static func isPaste(key: String, command: Bool) -> Bool { command && key == "v" }
+
+    static func canTypeSearch(role: String, subrole: String, text: String) -> Bool {
+        guard role == "AXSearchField" || (role == "AXTextField" && subrole == "AXSearchField") else { return false }
+        return !text.isEmpty && text.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+    }
+
+    static func sameHeader(_ proof: [String], _ current: [String]) -> Bool {
+        !proof.isEmpty && proof == current && proof.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    // Only the non-interactive, display-sized Dock surface observed on macOS.
+    // A matching process alone is not evidence: the actual hit must be the original window.
+    static func passThroughDock(bundle: String?, layer: Int?, displaySized: Bool, hit: Int, target: Int) -> Bool {
+        bundle == "com.apple.dock" && layer == 20 && displaySized && target > 0 && hit == target
+    }
+
+    static func spot(in frame: CGRect, listEnd: CGFloat) -> CGPoint? {
+        guard frame.width >= 320, frame.height >= 260 else { return nil }
+        let x = frame.width - min(200, frame.width / 3)
+        guard x > listEnd else { return nil }
+        return CGPoint(x: frame.minX + x, y: frame.maxY - 76)
+    }
+
+    var filenames: [String] { files.map { URL(fileURLWithPath: $0).lastPathComponent } }
+
+    func alreadyPresent(in lines: [String]) -> Bool {
+        if !Set(filenames).isDisjoint(with: lines) { return true }
+        let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !wanted.isEmpty && (lines.contains(wanted) || lines.joined(separator: "\n") == wanted)
+    }
+
+    /// Never treat a short prefix, a truncated filename or something already visible as a receipt.
+    func verified(before: [String], after: [String], withFiles: [String]? = nil) -> Bool {
+        guard filesAttempted || textAttempted else { return false }
+        let names = filenames
+        var fresh = after
+        for line in before {
+            if let index = fresh.firstIndex(of: line) { fresh.remove(at: index) }
+        }
+        if filesAttempted {
+            guard !names.isEmpty, Set(names).count == names.count else { return false }
+            for name in names {
+                guard !before.contains(name), fresh.filter({ $0 == name }).count == 1 else { return false }
+                fresh.removeAll { $0 == name }
+            }
+        }
+        if textAttempted {
+            // Sizes or icons that appeared with the files are not part of the caption.
+            // Still require every attachment to be present after the caption lands.
+            if filesAttempted, let withFiles {
+                fresh = after
+                for line in withFiles {
+                    if let index = fresh.firstIndex(of: line) { fresh.remove(at: index) }
+                }
+            }
+            // A wrap is harmless, losing punctuation, a number, or the end of the message is not.
+            let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !wanted.isEmpty, !before.contains(wanted) else { return false }
+            return ["", "\n", " "].contains { fresh.joined(separator: $0) == wanted }
+        }
+        return true
+    }
+
+    func result(verified: Bool = false, targetChanged: Bool = false) -> [String: Any] {
+        let attempted = filesAttempted || textAttempted
+        guard attempted else {
+            return ["ok": false, "attempted": false, "targetChanged": targetChanged,
+                    "error": targetChanged ? "微信窗口或对话已变化，未粘贴。" : "未能安全粘贴，已停下。"]
+        }
+        let complete = verified && (files.isEmpty || filesAttempted) && (text.isEmpty || textAttempted)
+        var reply: [String: Any] = ["ok": complete, "attempted": true, "filesAttempted": filesAttempted, "textAttempted": textAttempted]
+        if complete {
+            reply["message"] = "已核对填入的内容，没有发送。"
+        } else {
+            reply["unverified"] = true
+            reply["targetChanged"] = targetChanged
+            reply["error"] = filesAttempted && !textAttempted && !text.isEmpty
+                ? "已尝试放入 \(files.count) 个文件，未核实齐全，配文还没放。请核对微信，未发送。"
+                : "已尝试粘贴，未能核实全部内容。请核对输入框，未发送。"
+        }
+        return reply
+    }
+}
+
 /// A chat's name the way the brain compares them (`guards.same_chat`, without its near-letter allowance): the same letters and digits, or a short name the
 /// title goes on from after a break (小林 is 小林-市场 助理), never a name merely inside another (小林妈妈), nor one of the names a group nobody named is titled with.
 func sameChatName(_ word: String, _ chat: String) -> Bool {

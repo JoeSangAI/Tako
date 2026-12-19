@@ -9,7 +9,7 @@ import shlex
 import unicodedata
 from pathlib import Path
 
-from settings import OWN_HOSTS, OWNER
+from settings import OWN_HOSTS, OWNER, WECHAT
 
 # Apps with a real scripting interface, by bundle id. Scripts run inside the app, nowhere else.
 SCRIPTABLE = {"com.microsoft.Powerpoint": "Microsoft PowerPoint", "com.microsoft.Excel": "Microsoft Excel",
@@ -46,12 +46,42 @@ def one_letter_off(a, b):
     return short[i:] == long[i + 1:]
 
 
-def same_chat(want, line):
+def clipboard_workaround(command):
+    """Keep a hand-over on one path. This catches common fallbacks, not every shell program."""
+    return bool(re.search(r"(?i)\b(?:pbcopy|pbpaste|NSPasteboard|generalPasteboard|set\s+(?:the\s+)?clipboard|"
+                          r"CGEventPost|System\s+Events|pyperclip|pasteboard|clipboard|"
+                          r"osascript\s+(?:-l\s+JavaScript\b|[^\n]*\b(?:WeChat|微信)\b))\b", command or ""))
+
+
+def handover_health(rows, since):
+    """Only counts. An attempted write must never be both uncertain and queued for replay."""
+    totals = dict(attempts=0, unverified=0, violations=0, followup_actions=0)
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("t")) not in (float, int) or row["t"] < since:
+            continue
+        if row.get("kind") == "wechat_fill":
+            if not any(row.get(k) for k in ("attempted", "queued", "verified", "uncertain")):
+                totals["stopped_before_paste"] = totals.get("stopped_before_paste", 0) + 1
+            totals["attempts"] += int(bool(row.get("attempted")))
+            totals["unverified"] += int(bool(row.get("uncertain")))
+            if ((row.get("attempted") and row.get("queued")) or
+                    (row.get("verified") and (row.get("uncertain") or not row.get("proof")))):
+                totals["violations"] += 1
+        elif row.get("kind") == "scene" and row.get("app") == WECHAT:
+            # Legacy builds logged just this trail. A second action after a
+            # hand-over is diagnostic context, not proof of a second write.
+            trail = row.get("trail")
+            if isinstance(trail, list) and "fill_input:ok" in trail and "operate_window:failed" in trail[trail.index("fill_input:ok")+1:]:
+                totals["followup_actions"] += 1
+    return totals
+
+
+def same_chat(want, line, *, allow_typo=True):
     """Whether a title read off WeChat is the chat asked for. Forgiving of a misread character, not of a sibling chat: 产品讨论组1 is not 产品讨论组2.
     People call a chat by its short name: 小林 is 小林-市场 助理, because the name stops at a break there, but it is not 小林妈妈, and not the group
     nobody named that WeChat titles 小林、老王."""
     key, seen = normalized(want), normalized(line)
-    if seen == key or (digits(seen) == digits(key) and difflib.SequenceMatcher(None, seen, key).ratio() >= 0.9):
+    if seen == key or (allow_typo and digits(seen) == digits(key) and difflib.SequenceMatcher(None, seen, key).ratio() >= 0.9):
         return True
     start, whole = (unicodedata.normalize("NFKC", text).strip().lower() for text in (want, line))
     return bool(start) and whole.startswith(start) and len(whole) > len(start) and not whole[len(start)].isalnum() and "、" not in whole
@@ -95,7 +125,7 @@ def full_chat_name(chat, names, asked=None):
     """The chat a short name means, from the names WeChat has: (name, the others it could equally be). The one the owner is talking about right now wins."""
     if any(normalized(name) == normalized(chat) for name in names):
         return chat, []
-    fits = list(dict.fromkeys(name for name in names if same_chat(chat, name)))
+    fits = list(dict.fromkeys(name for name in names if same_chat(chat, name, allow_typo=False)))
     if asked in fits or len(fits) == 1:
         return (asked if asked in fits else fits[0]), []
     return chat, fits

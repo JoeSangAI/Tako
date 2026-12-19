@@ -144,6 +144,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         self.pending = {}      # cards waiting for the owner: approvals and proposed changes
         self.outbox = queue.Queue()  # commands for the native side
         self.waiting = {}      # native commands waiting for their result
+        self.live_fills = {}   # short-lived validity checks for native paste transactions
         self.mark = None       # what the session list last said about this chat
         self.shard_signature = None
         self.read_at = 0.0
@@ -367,6 +368,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
             if await self._join(words, files, points, asked_at, where[1]):
                 return
             job = Job(*where)
+            job.by_owner = True  # their own words: the one kind of turn that may bring an app they name to the front
             self.active.append(job)  # from now on, what is said here joins this one
         await self.turn(words, attachments=files, where=where, job=job, points=points, asked_at=asked_at)
 

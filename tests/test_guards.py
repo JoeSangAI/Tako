@@ -511,6 +511,7 @@ class FeedbackLeavesOnlyFixedShapes(unittest.TestCase):
                  "微信里有几个“Captain”：Captain Moon Moth、Captain Cloud Rabbit。问 用户 是哪一个，再填，chat 写全名": "several", "微信里没搜到“联系人甲”": "no_chat",
                  "微信标题读到的是「乱码甲17」，对不上「联系人乙」，没有填": "title", "这个窗口的光标不在输入框里，先点一下输入框": "no_cursor",
                  "这里是微信的发送键，留给用户自己按": "send", "没有辅助功能权限，填不进去": "permission", "这一步出错了（KeyError），没有做成。": "broke",
+                 "微信的搜索框没打开，没有输入": "search_box", "微信窗口或对话已变化，未粘贴。": "changed",
                  "随便什么 王总 Acme": "other", "": "other"}
         for reason, kind in cases.items():
             self.assertEqual(fb.failure_kind(reason), kind, reason)
@@ -659,6 +660,8 @@ class WorkbenchTakesOnlyOwnersWords(unittest.TestCase):
         operate = (ROOT / "Sources/native/Operate.swift").read_text()
         hands = (ROOT / "Sources/native/Hands.swift").read_text()
         self.assertNotIn(".activate()", operate)
+        # The one exception, FrontLoan.swift: only an app the owner named, given back after (FocusAndPasteFixes checks it).
+        self.assertIn("borrowFront(win, bundle:", hands)
         self.assertNotIn("frontTarget", operate + hands)
         self.assertEqual(hands.count("?.activate()"), 3, "bringing a window forward is for a button the owner pressed: the file picker and the folder picker they opened")
         # Every use of the real pointer and keyboard in a step goes through the one door, behind the one check that the owner is away.
@@ -1741,6 +1744,23 @@ class AnOfficeAgentsOwnTools(unittest.TestCase):
         self.assertEqual(meta["claudeCode"]["options"]["model"], "opus")
         self.assertEqual(self.office.session_meta({**self.office.AGENTS["qoder"], "id": "qoder"}, "x", tools=True), {}, "the others take theirs on the command line")
 
+    def test_everyday_models_is_the_owners_opt_in(self):
+        from unittest.mock import patch
+        import brain
+        import provider
+        import settings
+        with tempfile.TemporaryDirectory() as folder, patch.object(brain, "FILE", pathlib.Path(folder, "brain.json")):
+            with patch.dict(settings.CONFIG, {"everyday_models": True}):
+                brain.FILE.write_text(json.dumps({"kind": "codex", "model": "gpt-6.2-astra", "light_model": "gpt-6.2-astra"}))
+                self.assertEqual((provider.model(), provider.light_model()), ("gpt-6.2-sol", "gpt-6.1-terra"))
+                brain.FILE.write_text(json.dumps({"kind": "acp", "agent": "claude", "model": "opus", "light_model": "fable"}))
+                found = self.office.current()
+                self.assertEqual((found["model"], found["light_model"]), ("claude-opus-5-5", "claude-sonnet-5-5"))
+                for alias in ("default", "best", "opusplan", "claude-fable-5-2", None):
+                    self.assertEqual(settings.everyday_claude(alias), "claude-sonnet-5-5")
+            with patch.dict(settings.CONFIG, {"everyday_models": False}):
+                self.assertEqual(self.office.current()["model"], "opus", "not opted in: as the owner wrote it")
+
     def test_a_newer_claude_or_model_needs_no_change_here(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as folder:
@@ -1933,6 +1953,18 @@ class EntrustedGuards(unittest.TestCase):
         self.assertIn("if band == previous", header)
         self.assertLess(header.index("if band == previous"), header.index("VNRecognizeTextRequest()"))
         self.assertNotIn("chatName", payload)
+
+    # Source reminder: this inspects code structure and does not by itself prove runtime behavior.
+    def test_a_look_asked_while_busy_is_only_another_look(self):
+        """A wake that comes in while a look is under way (a click in WeChat, a title change) asks for another look, not a poll:
+        a poll re-syncs the system's notifications, and every wake turned into one did that up to twice a second."""
+        swift = native("Entrusted")
+        wake = swift.split("    func wake() {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn("if busy { tickAgain = true; return }", wake)
+        self.assertNotIn("pollAgain", wake)
+        flush = swift.split("private func flushPoll()", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(flush.index("pollAgain"), flush.index("tickAgain"), "a poll asked for still comes first, and ends in a look of its own")
+        self.assertIn("wake()", flush)
 
     @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
     def test_dingtalk_messages_know_who_said_each(self):
@@ -2867,6 +2899,16 @@ def _swift_run(files, harness, prefix):
         return subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
 
 
+class WeChatHandOver(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
+    def test_verified_files_and_caption_in_the_same_editor(self):
+        binary = str(pathlib.Path(_home, "check-wechat"))
+        subprocess.run(["swiftc", "-parse-as-library", "-module-cache-path", _swift_cache,
+                        str(NATIVE / "HeaderCapture.swift"), str(NATIVE / "SendGuard.swift"),
+                        str(ROOT / "tests/wechat_fill.swift"), "-o", binary], cwd=ROOT, check=True)
+        subprocess.run([binary], cwd=ROOT, check=True, timeout=20)
+
+
 class SpeakingShowsWhatItHears(unittest.TestCase):
     """no words appeared while speaking, though the panel got them right afterwards."""
 
@@ -3182,7 +3224,14 @@ console.log(JSON.stringify(cases.map(asidePlain)));
         self.assertIn("speaking.animating", native("Controller"))     # an answer sitting there runs no frames
         self.assertIn("speaking.endReply()", panel.split('if let open = body["open"] as? Bool {', 1)[1].split("} else {", 1)[0])
         # The panel opens by itself for an answer only when the bubble did not take it.
-        self.assertIn("if (!inBubble && !asideOpening) window.setOpen(true)", page)
+        self.assertIn("if (!inBubble && !asideOpening) window.setOpen(true, { quiet: true })", page)
+        # Opened by itself it takes neither the keyboard nor the window in front, and the window beside it waits for still hands.
+        self.assertIn("if (!how.quiet) $('say').focus(", page)
+        self.assertIn("if (!asideOpening) window.setOpen(true, { quiet: true })", page)
+        side = native("SidePanel")
+        self.assertIn('if body["quiet"] as? Bool == true { openQuietly = true }', side)
+        self.assertIn("if quietly { makeRoomWhenStill() }", side)
+        self.assertIn("eventType: CGEventType(rawValue: ~0)!) >= stillFor", native("MakeRoom"))
         # A promise held out waits for the answer to go (brain `busy`), and the job that ended stays its occasion.
         self.assertIn('"replying": host.speaking.replying', native("Entrusted"))
         self.assertIn('bool(body.get("replying"))', (BRAIN / "routes.py").read_text())
@@ -3363,6 +3412,111 @@ class ArrivalCadence(unittest.IsolatedAsyncioTestCase):
         await stream.aclose()
 
 
+class TheBodyOnTheFloor(unittest.TestCase):
+    """free on the screen floor the body lay over the bottom of the window in front (在场's input box) and took its
+    presses; resting there over that window it now goes under it."""
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
+    def test_resting_on_the_floor_over_the_front_window_it_goes_under_it(self):
+        out = _swift_run(["HandHit.swift"], r"""
+print(HandHit.tucksUnderFrontWindow(free: true, settled: true, surface: 900, floor: 900, overFrontWindow: true),
+      HandHit.tucksUnderFrontWindow(free: true, settled: true, surface: 900, floor: 900, overFrontWindow: false),
+      HandHit.tucksUnderFrontWindow(free: true, settled: false, surface: 900, floor: 900, overFrontWindow: true),
+      HandHit.tucksUnderFrontWindow(free: true, settled: true, surface: 400, floor: 900, overFrontWindow: true),
+      HandHit.tucksUnderFrontWindow(free: false, settled: true, surface: 900, floor: 900, overFrontWindow: true))
+""", "tako-floor-")
+        self.assertEqual(out.split("\n")[0], "true false false false false")
+        order = native("Controller").split("func updateOrder()", 1)[1].split("func showMenu(", 1)[0]
+        self.assertIn("HandHit.tucksUnderFrontWindow(", order)
+        self.assertIn("gooPanel.order(.below, relativeTo: under)", order)
+        # The window list is asked at most twice a second, not every frame.
+        self.assertIn("now - floorWindowCheckedAt < 0.5", order)
+        # Brought forward by anything else (waking from quiet, a job), it goes back under on the next look.
+        self.assertIn("liesAbove(under)", order)
+
+
+class AHandedOverCardCanBePutAway(unittest.TestCase):
+    """a card only the owner can act on (a handoff from the hub) had only 打开 and stayed on the body with no way to put it
+    away: it now carries 稍后 and 收起 too, and neither one ends it."""
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
+    def test_its_buttons_answer_later_and_put_away(self):
+        out = _swift_run(["HandHit.swift"], r"""
+import CoreGraphics
+let card = CGRect(x: 0, y: 0, width: 220, height: 80)
+let opening = CGRect(x: 40, y: 5, width: 44, height: 17), later = CGRect(x: 90, y: 5, width: 34, height: 17), away = CGRect(x: 130, y: 5, width: 34, height: 17)
+print([opening, later, away].map { HandHit.action(at: CGPoint(x: $0.midX, y: $0.midY), offered: true, soft: false, card: card, done: .zero, later: opening, drop: later, put: away) ?? "nil" }.joined(separator: " "))
+""", "tako-putaway-")
+        self.assertEqual(out.split("\n")[0], "later cancel put_away")
+        layout = native("HandOver")
+        self.assertIn('(handLater, "打开", 44), (handDrop, "稍后", 34), (handPut, "收起", 34)', layout)
+        tap = native("Entrusted")
+        self.assertIn('respondToTap(id, action: action == "cancel" ? "later" : "put_away")', tap)
+        routes = (BRAIN / "routes.py").read_text() if "BRAIN" in globals() else (pathlib.Path(__file__).resolve().parent.parent / "Sources/brain/routes.py").read_text()
+        self.assertIn('"put_away"', routes)
+
+
+class AWebFillGoesInOnce(unittest.TestCase):
+    """an editor that took a paste a moment late got the same words typed again after it, twice in the box:
+    the read-back waits about 1.5 seconds, the typing goes one way only and not at all when the words are there, and two
+    copies stop it with the owner told."""
+
+    def fill(self, answers):
+        import asyncio
+        import webfill
+        from hands import Hands
+        steps = []
+        old = webfill.run_script, webfill.which_window, webfill.SETTLE
+        webfill.run_script = lambda app, page, name, field, text, mark: "STEP:" + name
+        webfill.which_window = lambda *a: ("1", "https://example.com")
+        webfill.SETTLE = 0
+        self.addCleanup(lambda: setattr(webfill, "run_script", old[0]) or setattr(webfill, "which_window", old[1]) or setattr(webfill, "SETTLE", old[2]))
+
+        class Owner:
+            def _page_runner(self, app, bundle, window):
+                async def run(script):
+                    if not script.startswith("STEP:"):
+                        return "", None
+                    name = script[5:]
+                    steps.append(name)
+                    return json.dumps(answers(name, steps)), None
+                return run
+        result, _ = asyncio.run(Hands._fill_page(Owner(), "周三下午两点开会", None, {"bundle": "com.google.Chrome", "title": "t"}, "1"))
+        return result, steps
+
+    def test_a_late_paste_is_waited_for_and_never_typed_again(self):
+        def answers(name, steps):
+            if name == "start":
+                return {"pending": True, "kind": "lexical", "name": "正文"}
+            if name == "check":
+                return {"ok": steps.count("check") >= 3, "name": "正文", "length": 8}
+            return {"ok": True}
+        result, steps = self.fill(answers)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("type", steps)
+        self.assertEqual(steps.count("check"), 3)
+
+    def test_twice_in_the_box_stops_and_says_so(self):
+        def answers(name, steps):
+            if name == "start":
+                return {"pending": True, "kind": "lexical", "name": "正文"}
+            if name == "check":
+                return {"ok": False, "dup": "type" in steps, "name": "正文"}
+            return {"ok": True}
+        result, steps = self.fill(answers)
+        self.assertFalse(result["ok"])
+        self.assertIn("重复了，已停，勿再填", result["error"])
+        self.assertEqual(steps.count("type"), 1)
+        self.assertEqual(steps[-1], "check")
+
+    def test_the_page_types_one_way_only(self):
+        import webfill
+        typing = webfill.PAGE.split("if (step === 'type') {", 1)[1].split("if (step === 'check')", 1)[0]
+        self.assertIn("if (text && times(e) > 0) return say({ok: true, already: true});", typing)
+        self.assertNotIn("|| !same(e)", typing)
+        self.assertIn("dup = !done && times(e) >= 2", webfill.PAGE)
+
+
 class TheDesktopPanel(unittest.TestCase):
     """the panel opened on the desktop (「Tako 在这里」): it took no typing, the body kept walking about,
     it could not be moved or put away and lay over other apps, and set on a window it still showed the desktop."""
@@ -3504,3 +3658,160 @@ print(place.stuck(), place == .window, place.stuck())
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FocusAndPasteFixes(unittest.TestCase):
+    """Batch 7: windows that wouldn't switch, files that wouldn't go into a chat, pastes that landed
+    twice, and Tako taking the front from under his hands."""
+
+    def hands(self, answers, **extra):
+        import types
+        from hands import Hands
+        calls = []
+        owner = object.__new__(Hands)
+
+        async def native(command, timeout=30, **args):
+            calls.append((command, args))
+            return answers(command, args, calls)
+        owner.native = native
+        owner.picked_up, owner.held = {}, {}
+        for k, v in extra.items():
+            setattr(owner, k, v)
+        job = types.SimpleNamespace(key="k", by_owner=True, owner_words="", front_lent=False, blocked=[], wechat_handoff=False,
+                                    left_for_owner=None, window=None, window_id=None)
+        return owner, job, calls
+
+    def run_step(self, owner, job):
+        import asyncio
+        return asyncio.run(owner._unless_needs_front(job, "step", window="1", step={"action": "drag"}))
+
+    NOT_FRONT = {"ok": False, "needsFront": True, "why": "not_front", "id": 1, "app": "Keynote", "bundle": "com.apple.iWork.Keynote", "error": "这一步后台做不了"}
+
+    def test_an_app_not_named_is_never_brought_to_the_front(self):
+        owner, job, calls = self.hands(lambda c, a, calls: self.NOT_FRONT if c == "step" else {"ok": True})
+        job.owner_words = "把第二页的图往右拖一点"
+        result = self.run_step(owner, job)
+        self.assertFalse(result["ok"])
+        self.assertNotIn("borrowFront", [c for c, _ in calls])
+        self.assertEqual(job.left_for_owner["app"], "Keynote")
+
+    def test_an_app_an_agent_names_is_never_brought_to_the_front(self):
+        owner, job, calls = self.hands(lambda c, a, calls: self.NOT_FRONT if c == "step" else {"ok": True})
+        job.owner_words, job.by_owner = "〔Claude 转来〕在 Keynote 里拖一下", False
+        self.run_step(owner, job)
+        self.assertNotIn("borrowFront", [c for c, _ in calls])
+
+    def test_the_named_app_comes_to_the_front_once_their_hands_rest_and_goes_back_after(self):
+        lent = []
+
+        def answers(command, args, calls):
+            if command == "borrowFront":
+                lent.append(args)
+                return {"ok": True}
+            return {"ok": True, "did": "拖动了"} if lent else self.NOT_FRONT
+        owner, job, calls = self.hands(answers)
+        job.owner_words = "在 Keynote 里把图往右拖一点"
+        result = self.run_step(owner, job)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(lent, [{"window": "1", "bundle": "com.apple.iWork.Keynote", "still": 5}])
+        self.assertTrue(job.front_lent)
+        self.assertIsNone(job.left_for_owner)
+        turns = (BRAIN / "turns.py").read_text()
+        self.assertIn('if job.front_lent:  # the app that was in front gets it back', turns)
+        self.assertIn('self.native("giveFrontBack", timeout=5, why="done")', turns)
+        self.assertIn("job.by_owner = True", (BRAIN / "tako_server.py").read_text())
+
+    def test_it_borrows_once_and_gives_back_when_their_hand_moves(self):
+        def answers(command, args, calls):
+            if command == "borrowFront":
+                return {"ok": True}
+            if command == "giveFrontBack":
+                return {"ok": True}
+            return {**self.NOT_FRONT, "why": "hand_moving"} if any(c == "borrowFront" for c, _ in calls) else self.NOT_FRONT
+        owner, job, calls = self.hands(answers)
+        job.owner_words = "用 Keynote 拖一下"
+        self.assertFalse(self.run_step(owner, job)["ok"])
+        names = [c for c, _ in calls]
+        self.assertEqual(names.count("borrowFront"), 1)
+        self.assertIn("giveFrontBack", names)
+
+    def test_names_are_matched_by_a_distinctive_word(self):
+        from hands import named_app
+        self.assertTrue(named_app("在WPS里改一下", "WPS Office"))
+        self.assertTrue(named_app("chrome 里那个页面", "Google Chrome"))
+        self.assertFalse(named_app("在 office 里", "Microsoft Word"))
+        self.assertFalse(named_app("帮我改一下", "Keynote"))
+
+    def test_a_picked_up_step_waits_for_the_hand_to_rest(self):
+        import hands
+        old = hands.RESUME_WAIT_SECONDS
+        hands.RESUME_WAIT_SECONDS = 5
+        self.addCleanup(setattr, hands, "RESUME_WAIT_SECONDS", old)
+        owner, job, calls = self.hands(lambda c, a, calls: {"ok": True, "did": "拖动了"} if len(calls) >= 3 else {**self.NOT_FRONT, "why": "hand_moving"})
+        owner.picked_up = {"k": 1}
+        self.assertTrue(self.run_step(owner, job)["ok"])
+        self.assertEqual(job.blocked, [], "a hand still moving on the window it came back to is not a step short")
+
+    def test_a_queued_chat_handover_never_switches_the_chat_by_itself(self):
+        import asyncio
+        import types
+        mark = {"id": "ab12", "ask": False, "chat": "张三", "where": "微信「张三」"}
+        answers = {"resolve": {"ok": True, "id": 9, "app": "微信", "bundle": "com.tencent.xinWeChat"},
+                   "titles": {"ok": True, "lines": ["别的群"]}, "openChat": {"ok": True}, "fill": {"ok": True}}
+        owner, job, calls = self.hands(lambda c, a, calls: answers.get(c, {"ok": True}))
+        owner.held, owner.generation, owner.chat = {"key": mark}, 0, None
+        owner.fill_target = lambda *a: False
+        owner._hands_on = lambda *a: None
+        job.running, job.stopping, job.chat, job.wechat_chat = 1, False, {"kind": "wechat", "name": "别的群"}, None
+        job.paste_receipts = {}
+        result = asyncio.run(owner._place("你好", (), None, "张三", job, pending=("key", mark)))
+        self.assertTrue(result.get("chat_not_open"), result)
+        self.assertNotIn("openChat", [c for c, _ in calls])
+        self.assertTrue(mark["ask"])
+        self.assertTrue(asyncio.run(owner.place_now("ab12")))
+        asyncio.run(owner._place("你好", (), None, "张三", job, pending=("key", mark)))
+        self.assertIn("openChat", [c for c, _ in calls], "现在放 lets it open the chat")
+        self.assertIn('still=PLACE_STILL_SECONDS', (BRAIN / "hands.py").read_text())
+        self.assertIn("'/place_now'", (BRAIN / "side.html").read_text())
+
+    def test_the_native_side_keeps_these_promises(self):
+        operate, hands_swift, speaking, loan = native("Operate"), native("Hands"), native("Speaking"), native("FrontLoan")
+        # 3B: each way waits about 1.2 s for the words before the next, and a real paste is read back.
+        self.assertIn("for _ in 0..<24 {", operate)
+        self.assertIn("await landed(text, in: win, before: before) != true", operate)
+        self.assertIn('"粘贴了一次，但读回没看到这段话（有的应用读不出来），已停，不会再粘贴，请核对输入框"', operate)
+        # 2A: the panel being key no longer stops the first look; resignKey (which never worked) is gone.
+        self.assertIn("!focused || !side.isKeyWindow", hands_swift)
+        self.assertNotIn("resignKey()\n", operate + hands_swift)
+        # 2B: only the hand moved, nothing pasted: wait.
+        self.assertIn('waiting["why"] = "hand_moving"', hands_swift)
+        # 2C: WeChat's main window first; the search box is judged by where the keyboard is.
+        self.assertIn("isMainWindow($0)", operate)
+        self.assertIn("if WeChatDraft.canTypeSearch(role: focus.role, subrole: focus.subrole, text: name) {", operate)
+        self.assertIn('} else if focus.role == "AXTextArea" {', operate)
+        # 4D: Escape goes to WeChat only.
+        self.assertIn("if stillOurs() { press(53, flags: [], to: win.pid) }", operate)
+        # 1A: the typing bubble gives the keyboard back.
+        self.assertIn("returnTo = front", speaking)
+        self.assertEqual(speaking.count("giveBack()"), 3, "declared once; finishing and closing both give it back")
+        # the named app: its own window only, hands still 5 s, given back on any move.
+        self.assertIn("win.bundle == bundle", loan)
+        self.assertIn("let still = max(5, still)", loan)
+        self.assertIn('giveFrontBack(why: moved ? "owner_moved" : "timeout")', loan)
+        self.assertEqual(loan.count(".activate()"), 2, "the named app, and the app it is given back to: nothing else")
+
+    def test_a_line_for_another_conversation_is_only_a_hint_where_the_owner_is(self):
+        """4B: said while the owner has another conversation open, it is written only where it belongs; there it is a one-time hint."""
+        import types
+        from hands import Hands
+        from turns import Turns
+        added = []
+        here, there = [], []
+        owner = object.__new__(Hands)
+        owner.events, owner.finished = here, {}
+        owner.add = lambda role, text, events: added.append((events is there, text))
+        owner._say_to_owner(there, "Keynote 的窗口没了，图没放进去。", {"key": "a", "name": "改稿", "window": "1", "chat": None, "events": there})
+        self.assertEqual(added, [(True, "Keynote 的窗口没了，图没放进去。")])
+        view = types.SimpleNamespace(active=[], held={}, events=here, finished=owner.finished)
+        rows = Turns._others(view)
+        self.assertEqual(rows, [{"name": "改稿", "window": "1", "chat": None, "key": "a", "state": "held", "trouble": "Keynote 的窗口没了，图没放进去。"}])

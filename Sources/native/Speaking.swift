@@ -34,6 +34,14 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var draft = ""
+    /// The app that was in front when the typing bubble took the keyboard: it gets it back when the bubble ends, as after 添加文件
+    ///.
+    private var returnTo: NSRunningApplication?
+    private func giveBack() {
+        guard let app = returnTo else { return }
+        returnTo = nil
+        if NSApp.isActive, !app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier { app.activate() }
+    }
     /// What the recognizer gave this time (Heard.swift); one line of numbers about it goes to panel.log when it ends.
     private var heard = Heard(), reporting = false, localeID = "-"
     private let buffers = BufferCount()
@@ -124,6 +132,7 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         generation += 1; session = false; idleTimer?.invalidate(); idleTimer = nil
         guard !text.isEmpty else { close(nil); return }
         host.learn("type"); draft = ""; field?.isEditable = false
+        giveBack()
         hand(text)
     }
     private func begin(_ current: Int) {
@@ -474,6 +483,7 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
     /// Ended without words to hand over: a short line says why, then the bubble fades. Nothing is left hanging.
     private func close(_ why: String?) {
+        giveBack()
         guard let panel, panel.isVisible, !hinting else { hideBubble(); return }
         host.goo.earTo = nil; host.goo.earLevel = 0
         let current = generation
@@ -511,6 +521,7 @@ final class Speaking: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         ghost.font = .systemFont(ofSize: 15); ghost.textColor = .placeholderTextColor; ghost.isHidden = !draft.isEmpty
         p.contentView?.addSubview(input); p.contentView?.addSubview(ghost)
         field = input; placeholder = ghost; fit(draft.isEmpty ? ghost.stringValue : draft, in: p)
+        if returnTo == nil, let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ProcessInfo.processInfo.processIdentifier { returnTo = front }
         NSApp.activate(ignoringOtherApps: true); p.makeKeyAndOrderFront(nil); p.makeFirstResponder(input)
         if let editor = input.currentEditor() as? NSTextView { editor.setSelectedRange(NSRange(location: (draft as NSString).length, length: 0)) }
     }

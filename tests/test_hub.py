@@ -181,7 +181,9 @@ class HubScenes(unittest.TestCase):
         self.job.owner_words = "见到林青提醒我样稿的事"
         self.job.record_id = 1
         self.job.asked_at = 0
-        self.now = time.time()
+        # The two-hour revisit must stay on the same local day even when the
+        # suite runs near midnight. Tomorrow is exercised separately.
+        self.now = datetime.datetime.fromtimestamp(time.time(), settings.ZONE).replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
 
     def sync(self, now=None):
         held = [i for i in self.hand.own_pending() if i.get("source") == "owner"]
@@ -329,6 +331,57 @@ class HubScenes(unittest.TestCase):
         self.fake.closed.add("k1")                             # done there: put down by itself
         self.sync(self.now + 30)
         self.assertIsNone(self.hand.get("h:k1"))
+
+    def handed_over(self, reason="DeepSeek 余额只剩 ¥41.86，要充值吗？"):
+        self.fake.listed[:] = [i for i in self.fake.listed if i["id"] != "handoff-k2"]
+        self.fake.listed.append({"id": "handoff-k2", "title": "DeepSeek 余额提醒", "origin": "handoff", "open": True, "speak": True,
+                                 "reason": reason, "link": "/?action=handoff-k2", "occasions": []})
+
+    def restarted(self):
+        """A new Tako on the same home: what was said about a card is read back from where it is kept."""
+        self.hand = self.Entrusted()
+        self.hand.daily = {}
+        self.hand.hub = self.Hub(self.fake.url, self.directory.name)
+
+    def test_a_handed_over_card_can_be_put_off_for_two_hours(self):
+        """a card with only 打开 stayed on the body with no way to put it away. 稍后 brings it back in two
+        hours, today included, keeps it open there, and a restart in between does not bring it back early."""
+        start = time.time()
+        self.handed_over()
+        self.sync(start)
+        offer = self.tick(now=start + 10, returned=True)["offer"]
+        self.assertEqual((offer["id"], offer["choice"]), ("h:handoff-k2", "ask"))
+        self.assertTrue(self.hand.respond("h:handoff-k2", "later"))
+        self.assertEqual(self.hand.later_line("h:handoff-k2"), "好，两小时后再提醒你。")
+        self.assertEqual(self.hand.get("h:handoff-k2")["state"], "held")     # not done
+        self.sync(start + 20)
+        self.assertNotIn(("handoff-k2", "done"), self.fake.responses())
+        self.restarted()
+        self.sync(start + 30)
+        self.assertIsNone(self.tick(now=start + 3600, returned=True)["offer"])
+        self.sync(start + 7210)
+        self.assertEqual(self.tick(now=start + 7220, returned=True)["offer"]["id"], "h:handoff-k2")
+
+    def test_a_handed_over_card_put_away_waits_until_it_changes(self):
+        """收起 puts this card away as it reads now: open in the hub and in the list, never brought up by itself again,
+        after a restart or the next day included, until the hub says something new about it."""
+        start = time.time()
+        self.handed_over()
+        self.sync(start)
+        self.assertEqual(self.tick(now=start + 10, returned=True)["offer"]["id"], "h:handoff-k2")
+        self.assertTrue(self.hand.respond("h:handoff-k2", "put_away"))
+        self.assertIsNone(self.hand.offering)
+        self.assertEqual(self.hand.get("h:handoff-k2")["state"], "held")     # still there, not done
+        self.sync(start + 20)
+        self.assertEqual([r for r in self.fake.responses() if r[0] == "handoff-k2"], [])   # nothing answered for the owner
+        self.restarted()
+        tomorrow = start + 86400
+        self.sync(tomorrow)
+        self.assertIn("h:handoff-k2", [i["id"] for i in self.hand.pending()])
+        self.assertIsNone(self.tick(now=tomorrow + 10, returned=True)["offer"])
+        self.handed_over("DeepSeek 余额只剩 ¥8.20，要充值吗？")              # something new about it
+        self.sync(tomorrow + 20)
+        self.assertEqual(self.tick(now=tomorrow + 30, returned=True)["offer"]["id"], "h:handoff-k2")
 
     # ---- a message the hub already wrote for someone: offered in their chat, put into its input on a press ----
 

@@ -35,13 +35,15 @@ def serve(companion, token, port, agent_token=None):
 
         def reply(self, payload, kind="application/json; charset=utf-8", code=200):
             body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", kind)
-            self.send_header("Cache-Control", "no-store")
-            # The panel fetches nothing from outside on its own: an image in an answer can't carry anything away.
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:")
-            self.end_headers()
-            self.wfile.write(body)
+            # A caller that hung up before the answer (a closed page, a command given up on) needs nothing more, and is no error.
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.send_response(code)
+                self.send_header("Content-Type", kind)
+                self.send_header("Cache-Control", "no-store")
+                # The panel fetches nothing from outside on its own: an image in an answer can't carry anything away.
+                self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:")
+                self.end_headers()
+                self.wfile.write(body)
 
         def allowed(self, query):
             return secrets.compare_digest(query.get("t", [""])[0], token)
@@ -121,6 +123,13 @@ def serve(companion, token, port, agent_token=None):
             if not self.allowed(parse_qs(url.query)):
                 return self.reply({"error": "forbidden"}, code=403)
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            if url.path == "/native/current":
+                request = body.get("id") if isinstance(body, dict) else None
+                try:
+                    current = isinstance(request, str) and companion.submit(companion.fill_is_current(request)).result(timeout=2)
+                except TimeoutError:
+                    current = False
+                return self.reply({"ok": bool(current)})
             if url.path == "/native/arrival":
                 watcher = getattr(companion, "_back_watch", None)
                 if watcher is not None:
@@ -142,12 +151,13 @@ def serve(companion, token, port, agent_token=None):
                 async def hand_over():
                     if url.path == "/entrusted/respond":
                         identity, action = str(body.get("id") or ""), str(body.get("action") or "")
-                        if action not in ("done", "later", "today", "ignored", "cancel", "restore"):
+                        if action not in ("done", "later", "today", "ignored", "cancel", "restore", "put_away"):
                             return {"ok": False}
                         ok = companion.entrusted.respond(identity, action)
                         # 稍后 says when it will come back before the hand goes in.
                         companion.hub_soon()
-                        return {"ok": ok, **({"say": companion.entrusted.later_line(identity, action)} if ok and action in ("later", "today") else {})}
+                        said = companion.entrusted.later_line(identity, action) if ok and action in ("later", "today") else "好，先收起，有新变化再提醒你。" if ok and action == "put_away" else None
+                        return {"ok": ok, **({"say": said} if said else {})}
                     if url.path == "/entrusted/tick":
                         # An answer still showing in the speaking bubble (`replying`) comes first, like a job: the promise waits for it to go.
                         return companion.entrusted.tick({**body, "near": [*(body.get("near") or []), *companion.near_in_group()], "stale": await companion.stale_drafts(body.get("matched") or []),
@@ -175,7 +185,8 @@ def serve(companion, token, port, agent_token=None):
                 try:
                     return self.reply(future.result(timeout=60))
                 except TimeoutError:
-                    return self.reply({"ok": False, "error": "填入太久没有结果，先看一眼输入框再决定要不要重试"})
+                    future.cancel()
+                    return self.reply({"ok": False, "unverified": True, "error": "没有收到填入结果，请先核对输入框，不要重复粘贴。"})
             if url.path == "/offer":
                 # The owner dragged or picked these: the panel may show them while they decide whether to send them.
                 companion.offered.update(str(path) for path in body.get("paths") or [])
@@ -196,6 +207,8 @@ def serve(companion, token, port, agent_token=None):
                 return self.reply({"ok": True})
             if url.path == "/folder" and body.get("path"):
                 return self.reply(companion.move_folder(str(body["path"]), bool(body.get("move"))))
+            if url.path == "/place_now" and body.get("id"):
+                return self.reply({"ok": companion.submit(companion.place_now(str(body["id"]))).result(timeout=5)})
             if url.path == "/go" and body.get("key"):
                 companion.submit(companion.going_to(str(body["key"]), str(body.get("window") or "")))
                 return self.reply({"ok": True})

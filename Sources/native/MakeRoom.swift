@@ -157,6 +157,17 @@ extension Controller {
         recordMoved()
     }
 
+    /// The panel came up by itself: the window the owner is using is not moved under their hands. It waits until
+    /// keyboard and pointer have been still for `stillFor` seconds (hardware only), for as long as the panel stays open.
+    func makeRoomWhenStill(stillFor: Double = 3, tries: Int = 240) {
+        guard sideOpen, !desktopPanel, tries > 0 else { return }
+        if CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!) >= stillFor {
+            makeRoom(animated: true)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.makeRoomWhenStill(stillFor: stillFor, tries: tries - 1) }
+    }
+
     /// Slides the window left, and if it fills the screen, narrows it too: the two share the screen rather than overlap.
     func makeRoom(animated: Bool) {
         guard !desktopPanel else { return }

@@ -102,19 +102,19 @@ extension Goo {
         if heldShown { return HandHit.held(at: point, list: handRect, count: heldBadge, rows: heldRows) }
         if carrying && !handOffering && handRect.insetBy(dx: -5, dy: -5).contains(point) { return "held" }
         return HandHit.action(at: point, offered: handPhase == "offer" && !silenced, soft: handSoft,
-                              card: handRect, done: handDoneRect, later: handLaterRect, drop: handDropRect)
+                              card: handRect, done: handDoneRect, later: handLaterRect, drop: handDropRect, put: handPutRect)
     }
 
     func drawHand() {
         if handInk.superlayer == nil {
-            for layer in [handInk, handEdge, handSpecks, handButtons, handLabel, handDone, handLater, handDrop] { view.layer!.addSublayer(layer) }
+            for layer in [handInk, handEdge, handSpecks, handButtons, handLabel, handDone, handLater, handDrop, handPut] { view.layer!.addSublayer(layer) }
             handInk.fillColor = NSColor(white: 0.975, alpha: 1).cgColor
             handInk.strokeColor = Goo.ink
             handInk.lineWidth = 1.6
             handEdge.fillColor = nil; handEdge.strokeColor = Goo.ink; handEdge.lineCap = .round
             handSpecks.fillColor = Goo.ink
             handButtons.fillColor = nil; handButtons.strokeColor = Goo.ink; handButtons.lineCap = .round
-            for layer in [handLabel, handDone, handLater, handDrop] {
+            for layer in [handLabel, handDone, handLater, handDrop, handPut] {
                 layer.contentsScale = 2; layer.foregroundColor = Goo.ink
                 layer.font = NSFont.systemFont(ofSize: 12, weight: .medium)
                 layer.alignmentMode = .center; layer.truncationMode = .end
@@ -134,8 +134,8 @@ extension Goo {
         let showing = carrying || handPhase == "offer" || handPhase == "saying" || (age < 1.2 && ["done", "later", "ignored"].contains(handPhase))
         let visible = showing && handDeparture == nil && (!handOffering || mode != .grabbed)
             && !(handPhase == "offer" && (age < 0.38 || !handGrounded))
-        for layer in [handInk, handEdge, handSpecks, handButtons, handLabel, handDone, handLater, handDrop] { layer.isHidden = !visible }
-        handRect = .zero; handDoneRect = .zero; handLaterRect = .zero; handDropRect = .zero
+        for layer in [handInk, handEdge, handSpecks, handButtons, handLabel, handDone, handLater, handDrop, handPut] { layer.isHidden = !visible }
+        handRect = .zero; handDoneRect = .zero; handLaterRect = .zero; handDropRect = .zero; handPutRect = .zero
         guard showing else { handHome = nil; handPhase = ""; return }
         guard visible else { return }
         let p = handProgress, resting = carrying && !handOffering
@@ -155,7 +155,8 @@ extension Goo {
         // Something only the owner can do is said in full: why on the first line, the thing below, wrapped, never cut.
         // A message written for someone reads the same way: why now, then how it begins.
         let asked = (handChoice == "ask" || handChoice == "draft") && !resting && !listed
-        let targetWidth = clamp(measured + 28 * scale, (asked ? 190 : 150) * scale, (asked ? 300 : 205) * scale)
+        // Something only the owner can do carries up to four buttons (its action, 打开, 稍后, 收起): room for them all.
+        let targetWidth = clamp(measured + 28 * scale, (handChoice == "ask" && !handAction.isEmpty && !resting && !listed ? 216 : asked ? 190 : 150) * scale, (asked ? 300 : 205) * scale)
         var width = min((24 * (1 - expanded) + targetWidth / scale * expanded) * scale, screenRect.width - 16)
         let twoLines = measured > targetWidth - 24 * scale
         let askedHeight = asked ? min(ceil((message as NSString).boundingRect(with: CGSize(width: targetWidth - 24 * scale, height: 1e4),
@@ -214,8 +215,9 @@ extension Goo {
         let buttons = labels && handPhase == "offer" && !soft
         let asking = handChoice == "stalled"
         let acting = handChoice == "ask"
-        handLabel.isHidden = !labels; handDone.isHidden = !buttons || (acting && handAction.isEmpty); handLater.isHidden = !buttons; handDrop.isHidden = !(buttons && asking)
-        if !(buttons && asking) { handDropRect = .zero }
+        handLabel.isHidden = !labels; handDone.isHidden = !buttons || (acting && handAction.isEmpty); handLater.isHidden = !buttons; handDrop.isHidden = !(buttons && (asking || acting)); handPut.isHidden = !(buttons && acting)
+        if !(buttons && (asking || acting)) { handDropRect = .zero }
+        if !(buttons && acting) { handPutRect = .zero }
         handButtons.isHidden = !buttons && !listed
         if handPhase == "offer" && !silenced {
             // Leave room for the ink edge without letting its changing contour shrink the target.
@@ -263,10 +265,18 @@ extension Goo {
             put(handLabel, compact ? String(max(1, heldCount)) : message, 12 * scale, CGRect(x: rect.minX + (compact ? 2 : 12) * scale, y: buttons ? rect.minY + 25 * scale : rect.midY - labelHeight / 2, width: rect.width - (compact ? 4 : 24) * scale, height: labelHeight))
             if buttons {
                 if acting {
-                    // Its one action, if it has one, then 打开 (its page); no 做完了: it is put down when it is done there.
-                    let opening = CGRect(x: handAction.isEmpty ? rect.midX - 22 * scale : rect.midX + 12 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale)
-                    put(handDone, handAction, 11 * scale, handAction.isEmpty ? .zero : CGRect(x: rect.midX - 66 * scale, y: rect.minY + 5 * scale, width: 66 * scale, height: 17 * scale))
-                    put(handLater, "打开", 11 * scale, opening)
+                    // Its one action, if it has one, then 打开 (its page), 稍后 (back in two hours) and 收起 (not again until it
+                    // changes); no 做完了: it is put down when it is done there.
+                    var row: [(CATextLayer, String, CGFloat)] = handAction.isEmpty ? [] : [(handDone, handAction, 66)]
+                    row += [(handLater, "打开", 44), (handDrop, "稍后", 34), (handPut, "收起", 34)]
+                    var left = rect.midX - (row.reduce(0) { $0 + $1.2 } + 6 * CGFloat(row.count - 1)) * scale / 2
+                    for (layer, words, width) in row {
+                        put(layer, words, 11 * scale, CGRect(x: left, y: rect.minY + 5 * scale, width: width * scale, height: 17 * scale))
+                        left += (width + 6) * scale
+                    }
+                    if handAction.isEmpty { put(handDone, "", 11 * scale, .zero) }
+                    handDropRect = handDrop.frame.insetBy(dx: -3 * scale, dy: -2 * scale)
+                    handPutRect = handPut.frame.insetBy(dx: -3 * scale, dy: -2 * scale)
                 } else if handChoice == "draft" {
                     // Its words go into the chat's input (never sent), or 稍后; no 做完了: sending a line does not finish the thing.
                     put(handDone, handAction, 11 * scale, CGRect(x: rect.midX - 50 * scale, y: rect.minY + 5 * scale, width: 44 * scale, height: 17 * scale))
@@ -289,10 +299,10 @@ extension Goo {
                 path.move(to: CGPoint(x: handLaterRect.minX + 7 * scale, y: handLaterRect.minY + scale))
                 path.addQuadCurve(to: CGPoint(x: handLaterRect.maxX - 7 * scale, y: handLaterRect.minY + scale),
                                   control: CGPoint(x: handLaterRect.midX, y: handLaterRect.minY + (hovered == "later" ? -2 : 2) * scale))
-                if asking {
-                    path.move(to: CGPoint(x: handDropRect.minX + 7 * scale, y: handDropRect.minY + scale))
-                    path.addQuadCurve(to: CGPoint(x: handDropRect.maxX - 7 * scale, y: handDropRect.minY + scale),
-                                      control: CGPoint(x: handDropRect.midX, y: handDropRect.minY + (hovered == "cancel" ? -2 : 2) * scale))
+                for (target, name) in [(handDropRect, "cancel"), (handPutRect, "put_away")] where !target.isEmpty && (asking || acting) {
+                    path.move(to: CGPoint(x: target.minX + 7 * scale, y: target.minY + scale))
+                    path.addQuadCurve(to: CGPoint(x: target.maxX - 7 * scale, y: target.minY + scale),
+                                      control: CGPoint(x: target.midX, y: target.minY + (hovered == name ? -2 : 2) * scale))
                 }
                 handButtons.path = path; handButtons.lineWidth = (hovered != nil ? 1.8 : 1.1) * scale
             }

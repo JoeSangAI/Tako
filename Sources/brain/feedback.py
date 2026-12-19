@@ -29,7 +29,8 @@ FAILURE_KINDS = (("owner_moved", ("动了鼠标", "切走了窗口")), ("not_fro
                  ("no_chat", ("没搜到", "没找到叫", "不在当前可读", "打不开")), ("title", ("标题读到",)), ("no_cursor", ("光标不在", "没有光标")),
                  ("credential", ("密码",)), ("send", ("发送留给", "发送键", "回车就是发送", "通常就是发送")), ("declined", ("没批", "没同意", "拒绝")),
                  ("permission", ("权限", "允许", "开关")), ("login", ("登录",)), ("unseen", ("看不到", "盖住", "截不到", "最小化")),
-                 ("timeout", ("超时", "没有回应", "没回话")), ("upload", ("上传",)), ("not_found", ("没找到", "找不到", "没有这个")), ("broke", ("出错了",)))
+                 ("timeout", ("超时", "没有回应", "没回话")), ("upload", ("上传",)), ("not_found", ("没找到", "找不到", "没有这个")), ("broke", ("出错了",)),
+                 ("search_box", ("搜索框没打开",)), ("changed", ("已变化",)))
 FAILURES = tuple(kind for kind, _ in FAILURE_KINDS) + ("other",)
 
 

@@ -65,6 +65,28 @@ time.tzset()
 OWNER = str(CONFIG.get("name") or account_name())
 MODEL = CONFIG.get("model") or None  # The owner's own jobs. None leaves it to the model the owner's Codex is set to.
 LIGHT_MODEL = CONFIG.get("light_model") or MODEL  # Throwaway threads: greetings, lecture notes, learning from edits, feedback.
+# An owner's own opt-in (`"everyday_models": true`): the owner's Codex login and Claude stay on everyday tiers, whatever else is set
+# there or here. Off, nothing changes. A service of the owner's own and the other agents are never touched.
+CODEX_EVERYDAY = ("gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna")  # first: the most an owner's own job runs on
+CODEX_LIGHT, CODEX_GREETING = "gpt-6.1-terra", "gpt-6-luna"
+CLAUDE_GREETING = "claude-haiku-5-5"
+
+
+def everyday():
+    return CONFIG.get("everyday_models") is True
+
+
+def everyday_codex(chosen, otherwise=CODEX_EVERYDAY[0]):
+    return chosen if chosen in CODEX_EVERYDAY else otherwise
+
+
+def everyday_claude(chosen):
+    """A concrete model, never an alias that could come to mean a bigger one; anything not an Opus, Sonnet or Haiku is Sonnet."""
+    name = str(chosen or "")
+    name = {"opus": "claude-opus-5-5", "haiku": CLAUDE_GREETING}.get(name, name)
+    return name if re.fullmatch(r"claude-(opus|sonnet|haiku)-[0-9]+(?:[.-][0-9]+){1,3}(?:\[1m\])?", name) else "claude-sonnet-5-5"
+
+
 # Machines the owner says are their own, by the name their ssh uses: ssh to one is working on their own box, not sending elsewhere (guards.own_host_ssh).
 OWN_HOSTS = frozenset(host for host in CONFIG["own_hosts"] if isinstance(host, str) and host) if isinstance(CONFIG.get("own_hosts"), list) else frozenset()
 # Tako's own folder: the conversations in 对话记录/, what it made in 产出文件/ (records.py). A test home keeps its own, so a test never writes on the real Desktop.

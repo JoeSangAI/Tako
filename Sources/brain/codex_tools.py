@@ -13,6 +13,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from guards import clipboard_workaround
 
 OUTPUT_LIMIT = 16000
 
@@ -87,6 +88,8 @@ async def shell(runtime, thread, turn, args):
     command = str(args.get("command") or "").strip()
     if not command:
         return "没有命令。", False
+    if context.get("wechatHandoff") and clipboard_workaround(command):
+        return "本轮微信填写已由 fill_input 处理。不要用脚本或剪贴板重复操作，请按回执说明结果。", False
     cwd = _real(args.get("workdir") or context.get("cwd") or Path.home())
     if not os.path.isdir(cwd):
         return f"文件夹不存在：{cwd}", False

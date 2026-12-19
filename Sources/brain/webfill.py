@@ -109,6 +109,8 @@ PAGE = r"""
   }
   function now(e) { return rich(e) ? e.innerText : e.value; }
   function same(e) { return squeeze(now(e)) === squeeze(text); }
+  // How many times the words are in the box: twice is a paste that landed late plus the typing after it.
+  function times(e) { var all = squeeze(now(e)), want = squeeze(text); if (!want) return 0; var n = 0, at = all.indexOf(want); while (at >= 0) { n++; at = all.indexOf(want, at + want.length); } return n; }
   function selectAll(e) {
     e.focus({preventScroll: true});
     var d = e.ownerDocument, r = d.createRange(), s = d.getSelection();
@@ -160,15 +162,17 @@ PAGE = r"""
   }
   if (step === 'reselect') { selectAll(e); return say({ok: true}); }
   if (step === 'type') {
-    // An editor that ignored the paste: the browser's own editing, then the editor's own input event.
-    if (!e.ownerDocument.execCommand(text ? 'insertText' : 'delete', false, text || undefined) || !same(e))
+    // An editor that ignored the paste: the browser's own editing, or else the editor's own input event. One way only, and
+    // nothing at all if the words are already there (the paste landed after all): two ways once doubled the text.
+    if (text && times(e) > 0) return say({ok: true, already: true});
+    if (!e.ownerDocument.execCommand(text ? 'insertText' : 'delete', false, text || undefined))
       e.dispatchEvent(new InputEvent('beforeinput', {inputType: 'insertText', data: text, bubbles: true, cancelable: true}));
     return say({ok: true});
   }
   if (step === 'check') {
-    var done = same(e);
-    if (done) e.removeAttribute('data-tako-fill');
-    return report(e, {done: done, ok: done});
+    var done = same(e), dup = !done && times(e) >= 2;
+    if (done || dup) e.removeAttribute('data-tako-fill');
+    return report(e, {done: done, ok: done, dup: dup});
   }
   return say({error: 'step'});
 })

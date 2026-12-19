@@ -171,7 +171,8 @@ class Setup:
             self.logged_in = done.returncode == 0
             self.broken = "" if self.logged_in else _unreadable_settings(done.stdout + done.stderr)
         except subprocess.TimeoutExpired:
-            self.logged_in = True
+            self.logged_in = False
+            self.failed = "暂时无法确认登录状态，请稍后重试。"
         except OSError:
             self.logged_in = False
         return self.logged_in
@@ -244,18 +245,26 @@ class Setup:
         self.failed, self.key_refused, self.office_refused, self.logged_in, self.checked, self.choosing = "", False, False, None, 0.0, False
         self.companion.submit(self.companion.start_over())
 
+    def _accept_chatgpt(self):
+        provider.forget()
+        office.forget()
+        self.choosing, self.failed, self.failed_for = False, "", ""
+        self.key_refused = self.office_refused = False
+        self.models = []
+
     def next_step(self):
         """Only ever runs because the owner pressed the button."""
         with self.starting:
             if self.choosing and not self.working:
-                # ChatGPT picked from 模型设置: a key or an office agent kept from before would win over it, so they go first.
-                # A Codex already logged in is used as it is; otherwise the browser login, as on the first day.
-                provider.forget()
-                office.forget()
-                self.choosing, self.failed, self.failed_for, self.key_refused, self.office_refused, self.checked = False, "", "", False, False, 0.0
-                if find_codex() and self._logged_in():
+                # Keep the active provider until the replacement actually signs in.
+                self.checked = 0.0
+                if find_codex() and self._logged_in() and self.logged_in is True:
+                    self._accept_chatgpt()
                     self.companion.submit(self.companion.start_over())
                     return
+                self.working, self.failed, self.failed_for = "login", "", ""
+                threading.Thread(target=self._run, args=("login",), daemon=True).start()
+                return
             step = self.state()["step"]
             if step == "office":
                 # "再试一次": the login is read again, and a good one starts the agent afresh.
@@ -388,6 +397,8 @@ class Setup:
                         return
                     self.working = "login"
                 changed = self._log_in()
+                if changed and self.choosing:
+                    self._accept_chatgpt()
                 if not changed:
                     self.failed_for = "chatgpt"
             else:

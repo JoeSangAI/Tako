@@ -73,9 +73,19 @@ extension Controller {
         let key = wanted.lowercased()
         func find(_ all: [Win]) -> Win? {
             let hits = all.filter { $0.app.lowercased().contains(key) || $0.bundle.lowercased().contains(key) || $0.title.lowercased().contains(key) }
+            // WeChat's main window, not a chat popped out or a picture viewer that happens to be bigger: the one whose chat list
+            // has been seen, else the one WeChat calls its main window.
+            let chats = hits.filter(\.isWeChat)
+            if chats.count > 1, let main = chats.first(where: { listEnds[$0.id] != nil }) ?? chats.first(where: { isMainWindow($0) }) { return main }
             return hits.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
         }
         return find(openWindows()) ?? find(openWindows(anywhere: true).filter { !$0.title.isEmpty })
+    }
+
+    func isMainWindow(_ win: Win) -> Bool {
+        guard let window = axWindow(pid: win.pid, frame: win.frame, id: win.id) else { return false }
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(window, kAXMainAttribute as CFString, &value) == .success && value as? Bool == true
     }
 
     func currentTitle(id: Int) -> String {
@@ -194,6 +204,7 @@ extension Controller {
     func cursor() -> CGPoint { CGEvent(source: nil)?.location ?? .zero }
 
     func endSteps() {
+        pendingReplacement = nil
         goo.reachGoal = nil
     }
 
@@ -232,9 +243,9 @@ extension Controller {
     }
 
     /// The real pointer and keyboard belong to the owner: only with this window in front and them idle may anything else touch them.
-    func ownerIsAway(from win: Win) -> Bool {
+    func ownerIsAway(from win: Win, still: Double = 1) -> Bool {
         isFront(win) && !coveredByItsOwn(win) && [CGEventType.mouseMoved, .leftMouseDown, .leftMouseDragged, .scrollWheel, .keyDown].allSatisfy {
-            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) > 1
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) > still
         }
     }
 
@@ -346,6 +357,23 @@ extension Controller {
         }
     }
 
+    /// Only a positively identified search field on this exact window may bypass
+    /// chat verification. Address it directly; never fall back to typing or paste.
+    func enterWeChatSearch(_ text: String, in win: Win) -> Bool {
+        let app = AXUIElementCreateApplication(win.pid)
+        var focused: CFTypeRef?, owner: CFTypeRef?, role: CFTypeRef?, subrole: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success, let focused else { return false }
+        let field = focused as! AXUIElement
+        var number: CGWindowID = 0
+        guard AXUIElementCopyAttributeValue(field, kAXWindowAttribute as CFString, &owner) == .success, let owner,
+              _AXUIElementGetWindow(owner as! AXUIElement, &number) == .success, Int(number) == win.id,
+              AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role) == .success else { return false }
+        AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
+        guard WeChatDraft.canTypeSearch(role: role as? String ?? "", subrole: subrole as? String ?? "", text: text) else { return false }
+        return AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success &&
+            textValue(of: field)?.contains(text) == true
+    }
+
     /// Where words for this window go: the field last pressed there, or what holds the keyboard if that is in this window.
     func textField(of win: Win) -> AXUIElement? {
         if let known = typingInto[win.id], frame(of: known) != nil { return known }
@@ -362,6 +390,29 @@ extension Controller {
         return subrole as? String == "AXSecureTextField"
     }
 
+    // A posted shortcut is not evidence of selection. Bind the range to the focused
+    // editor in this window; never paste or type again on an uncertain result.
+    func verifiedEditor(_ win: Win) -> AXUIElement? {
+        var focus: CFTypeRef?, owner: CFTypeRef?, role: CFTypeRef?, subrole: CFTypeRef?
+        var number: CGWindowID = 0
+        guard !win.isWeChat, let field = textField(of: win),
+              AXUIElementCopyAttributeValue(AXUIElementCreateApplication(win.pid), kAXFocusedUIElementAttribute as CFString, &focus) == .success,
+              let focus, CFEqual(focus, field),
+              AXUIElementCopyAttributeValue(field, kAXWindowAttribute as CFString, &owner) == .success, let owner,
+              _AXUIElementGetWindow(owner as! AXUIElement, &number) == .success, Int(number) == win.id,
+              AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role) == .success,
+              textRoles.contains(role as? String ?? "") else { return nil }
+        AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
+        return subrole as? String == "AXSecureTextField" ? nil : field
+    }
+
+    func fullySelected(_ field: AXUIElement, before: String) -> Bool {
+        var value: CFTypeRef?, range = CFRange(location: 0, length: 0)
+        return AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &value) == .success
+            && value.map { CFGetTypeID($0) == AXValueGetTypeID() && AXValueGetValue($0 as! AXValue, .cfRange, &range) } == true
+            && range.location == 0 && range.length == before.utf16.count && textValue(of: field) == before
+    }
+
     func textValue(of field: AXUIElement) -> String? {
         var current: CFTypeRef?
         return AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &current) == .success ? current as? String : nil
@@ -374,8 +425,9 @@ extension Controller {
         guard let field = textField(of: win) else { return false }
         let before = textValue(of: field) ?? ""
         // Chrome answers after the fact, so a read straight away says nothing has changed.
+        // Read back for about 1.2 seconds before trying another way: words that land late and are written again go in twice.
         func settles(on wanted: (String?) -> Bool) async -> Bool {
-            for _ in 0..<8 {
+            for _ in 0..<24 {
                 if wanted(textValue(of: field)) { return true }
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
@@ -388,6 +440,7 @@ extension Controller {
         let probe = String(text.prefix(12))
         if AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString) == .success,
            await settles(on: { isTextField ? ($0 ?? "") != before : ($0 ?? "").contains(probe) }) { return true }
+        if let now = textValue(of: field), now != before, now.contains(probe) { return true }   // it came after all
         // Chrome says yes to that and does nothing; it does take a new value, with the selection worked out here.
         var range = CFRange(location: (before as NSString).length, length: 0), selected: CFTypeRef?
         if AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &selected) == .success, let selected {
@@ -406,8 +459,26 @@ extension Controller {
         guard !win.isWeChat, keysLandIn(win) else { return false }
         let field = textField(of: win), before = field.flatMap { textValue(of: $0) }
         typeShort(text, to: win.pid)
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        return before == nil || field.flatMap { textValue(of: $0) } != before
+        guard let field, before != nil else { return true }
+        // Some apps take keys in late: read back for about 1.2 seconds before the next way, which would write it again.
+        for _ in 0..<24 {
+            if textValue(of: field) != before { return true }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return false
+    }
+
+    /// Whether the words are in this window's field now, read back for up to about 1.2 seconds (an app can take them in late).
+    /// nil: there is nothing to read back.
+    @MainActor
+    func landed(_ text: String, in win: Win, before: String?) async -> Bool? {
+        let probe = String(text.prefix(12))
+        for _ in 0..<24 {
+            guard let field = textField(of: win), let now = textValue(of: field) else { return nil }
+            if now != (before ?? "") && now.contains(probe) { return true }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return false
     }
 
     /// Scrolls what is at a point: by its scroll bar, or inside a web page by bringing the next thing out of view into view, which also works in a
@@ -541,6 +612,9 @@ extension Controller {
 
     func gateKey(_ keys: String, in win: Win, confirmed: Bool) -> [String: Any]? {
         let (flags, key) = chord(keys)
+        if win.isWeChat && WeChatDraft.isPaste(key: key, command: flags.contains(.maskCommand)) {
+            return refusal("微信里粘贴请用 fill_input，先核对对话。")
+        }
         let enter = key == "return" || key == "enter"
         if enter || key == "space", let word = SendGuard.button(focusedLabel(win.pid)) { return refusal("键盘正落在“\(word)”上，发送留给用户自己按") }
         if enter {
@@ -584,24 +658,46 @@ extension Controller {
 
     /// Pasting is the only safe way to enter several lines, and the fastest way to enter long ones.
     @MainActor
-    func paste(_ text: String, files: [String]) async {
+    @discardableResult
+    func paste(_ text: String, files: [String], whileSafe: (() -> Bool)? = nil) async -> Bool {
         let board = NSPasteboard.general
+        let original = board.changeCount
         let saved = board.pasteboardItems?.map { item -> NSPasteboardItem in
             let copy = NSPasteboardItem()
             for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
             return copy
         } ?? []
+        guard original == board.changeCount, whileSafe?() != false else { return false }
         board.clearContents()
         var objects: [NSPasteboardWriting] = files.map { URL(fileURLWithPath: $0) as NSURL }
         if !text.isEmpty { objects.append(text as NSString) }
-        board.writeObjects(objects)
+        let written = board.writeObjects(objects)
         let ours = board.changeCount
+        defer {
+            // The owner copied something meanwhile: that is what the clipboard should hold now.
+            if board.changeCount == ours {
+                board.clearContents()
+                if !saved.isEmpty { board.writeObjects(saved) }
+            }
+        }
+        guard written else { return false }
+        if let whileSafe {
+            // Check the entire batch before the single paste. The receiving editor,
+            // not this clipboard round trip, decides whether the operation succeeded.
+            if files.isEmpty {
+                guard !text.isEmpty, board.string(forType: .string) == text else { return false }
+            } else {
+                let urls = board.pasteboardItems?.compactMap { item -> String? in
+                    guard let s = item.string(forType: .fileURL), let u = URL(string: s), u.isFileURL else { return nil }
+                    return u.path
+                }
+                guard text.isEmpty, urls == files else { return false }
+            }
+            guard whileSafe(), board.changeCount == ours else { return false }
+        }
         press(9, flags: .maskCommand)
         try? await Task.sleep(nanoseconds: 420_000_000)
-        // The owner copied something meanwhile: that is what the clipboard should hold now.
-        guard board.changeCount == ours else { return }
-        board.clearContents()
-        if !saved.isEmpty { board.writeObjects(saved) }
+        return true
     }
 
     func typeShort(_ text: String, to pid: pid_t? = nil) {
@@ -746,9 +842,37 @@ extension Controller {
             // A control character typed key by key can act as Return; pasted it is only text.
             let plain = !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || $0 == "\u{2028}" || $0 == "\u{2029}" }
             await letTheOwnerFinishTyping(in: win)
-            if await !insertBehindTheOwner(text, in: win) {
-                if !plain { return await realPaste(text, in: win) }
-                if await !typeBehindTheOwner(text, in: win) { return await realPaste(text, in: win) }
+            if win.isWeChat {
+                guard enterWeChatSearch(text, in: win) else { return refusal("微信里写草稿请用 fill_input，先核对对话。") }
+                return ["ok": true, "did": "已输入微信搜索框"]
+            }
+            if let pair = step["_replacePair"] as? String {
+                let saved = pendingReplacement
+                pendingReplacement = nil
+                guard let saved, saved.id == pair, saved.window == win.id,
+                      let field = verifiedEditor(win), CFEqual(field, saved.field),
+                      fullySelected(field, before: saved.before) else {
+                    return ["ok": false, "error": "选区、内容或窗口已变化，未输入"]
+                }
+                if text != saved.before {
+                    let result = AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, text as CFString)
+                    for _ in 0..<8 {
+                        if textValue(of: field) == text { break }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    guard result == .success, textValue(of: field) == text else {
+                        return ["ok": false, "error": "替换结果未核实，先检查原窗口，不要重复写入"]
+                    }
+                }
+                return ["ok": true, "did": "已核对替换后的全文"]
+            }
+            let before = textField(of: win).flatMap { textValue(of: $0) }
+            // Each way that seemed not to take may still land a moment late: read back before the next one, never write it twice.
+            if await !insertBehindTheOwner(text, in: win), await landed(text, in: win, before: before) != true {
+                if !plain { return await realPaste(text, in: win, before: before) }
+                if await !typeBehindTheOwner(text, in: win), await landed(text, in: win, before: before) != true {
+                    return await realPaste(text, in: win, before: before)
+                }
             }
             try? await Task.sleep(nanoseconds: 120_000_000)
             return ["ok": true, "did": "输入了 \(text.prefix(30))"]
@@ -758,6 +882,20 @@ extension Controller {
             let (flags, key) = chord(keys)
             guard let code = keyCodes[key] else { return ["ok": false, "error": "不认识这个键：\(keys)"] }
             await letTheOwnerFinishTyping(in: win)
+            if let pair = step["_replacePair"] as? String, key == "a", flags == .maskCommand {
+                pendingReplacement = nil
+                guard let field = verifiedEditor(win), let before = textValue(of: field) else {
+                    return ["ok": false, "error": "无法核对当前窗口的文本框，未替换"]
+                }
+                var range = CFRange(location: 0, length: before.utf16.count)
+                guard let value = AXValueCreate(.cfRange, &range),
+                      AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, value) == .success,
+                      fullySelected(field, before: before) else {
+                    return ["ok": false, "error": "无法确认全选，未输入"]
+                }
+                pendingReplacement = (pair, win.id, field, before)
+                return ["ok": true, "did": "已核对全选范围"]
+            }
             if keysLandIn(win) {
                 press(code, flags: flags, to: win.pid)
             } else {
@@ -825,20 +963,28 @@ extension Controller {
     }
 
     @MainActor
-    func realPaste(_ text: String, in win: Win) async -> [String: Any] {
+    func realPaste(_ text: String, in win: Win, before: String? = nil) async -> [String: Any] {
         guard await ownerSettles(on: win) else { return waitForFront(win) }
         await withRealPointer { await paste(text, files: []) }
+        // Read back after the paste too: what did not arrive is said, and it is not pasted again.
+        if await landed(text, in: win, before: before) == false {
+            // Some apps don't show what they hold to Accessibility: it may well be in. Said as unknown, and never pasted again.
+            return ["ok": false, "attempted": true, "unverified": true, "error": "粘贴了一次，但读回没看到这段话（有的应用读不出来），已停，不会再粘贴，请核对输入框"]
+        }
         return ["ok": true, "did": "输入了 \(text.prefix(30))"]
     }
 
     /// While the real pointer is in use: the panel lets it through, the keyboard isn't left in the panel, and the pointer goes home after.
     @MainActor
-    func withRealPointer(_ work: () async -> Void) async {
+    func withRealPointer(restoreCursor: Bool = true, _ work: () async -> Void) async {
         operating = true
-        if side.isKeyWindow { side.resignKey() }
+        // `resignKey()` never took the keyboard from the panel (it only tells the window it lost it); the real click does.
+        // Logged so that judgment can be checked on this Mac: key before, key after the work.
+        let wasKey = side.isKeyWindow
         let home = cursor()
         await work()
-        CGWarpMouseCursorPosition(home)
+        if wasKey { log("real pointer: panel key before=1 after=\(side.isKeyWindow ? 1 : 0)") }
+        if restoreCursor { CGWarpMouseCursorPosition(home) }
         operating = false
     }
 
@@ -859,7 +1005,6 @@ extension Controller {
         guard trusted else { return ["ok": false, "error": "没有辅助功能权限"] }
         // WeChat shows little to Accessibility, so this takes the real pointer, and waits for it.
         guard await ownerSettles(on: win) else { return waitForFront(win) }
-        if side.isKeyWindow { side.resignKey() }
         let home = cursor()
         var left = home
         defer { if hypot(cursor().x - left.x, cursor().y - left.y) <= 6 { CGWarpMouseCursorPosition(home) } }
@@ -895,7 +1040,7 @@ extension Controller {
             guard stillOurs() else { return takenOver }
             // Typing again on top of what did arrive searches for the name twice and finds nothing: each try starts from an empty box.
             if attempt > 0 {
-                press(53, flags: [])
+                press(53, flags: [], to: win.pid)   // to WeChat alone, never to whatever the owner has in front
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 guard stillOurs() else { return takenOver }
                 click(at: box)
@@ -904,9 +1049,20 @@ extension Controller {
             }
             // Typed before the box is open, the name lands wherever the focus is, which is the open chat's input: the owner's draft.
             // An open box drops its list down with 搜索网络结果 in it; until that shows, nothing is typed.
-            guard let empty = await Hands.captureLive(win, scale: 2, source: area) else { return ["ok": false, "error": "看不到搜索框"] }
-            let open = await Task.detached { Hands.recognize(empty, size: area.size) }.value
-                .contains { ["搜索网络结果", "最近在搜"].contains(Hands.normalize($0.text)) }
+            // Open is first judged by where the keyboard is: in WeChat's search field (`WeChatDraft.canTypeSearch`) it is open;
+            // still in the chat's own input (a text area) it is not, whatever the picture shows, so the name never lands in the
+            // owner's draft. Only a focus WeChat doesn't name either way is still read from the picture.
+            let focus = focusedSubrole(win.pid)
+            var open: Bool
+            if WeChatDraft.canTypeSearch(role: focus.role, subrole: focus.subrole, text: name) {
+                open = true
+            } else if focus.role == "AXTextArea" {
+                open = false
+            } else {
+                guard let empty = await Hands.captureLive(win, scale: 2, source: area) else { return ["ok": false, "error": "看不到搜索框"] }
+                open = await Task.detached { Hands.recognize(empty, size: area.size) }.value
+                    .contains { ["搜索网络结果", "最近在搜"].contains(Hands.normalize($0.text)) }
+            }
             guard open else {
                 if attempt < 2 { continue }
                 return ["ok": false, "error": "微信的搜索框没打开，没有输入"]
@@ -931,11 +1087,11 @@ extension Controller {
         let names = Array(Set(rows.map(\.text)))
         // A short name that fits several people is not ours to choose between.
         if exact == nil, names.count > 1 {
-            press(53, flags: [])
+            if stillOurs() { press(53, flags: [], to: win.pid) }
             return ["ok": false, "error": "微信里有几个“\(name)”：\(names.prefix(5).joined(separator: "、"))。问 用户 是哪一个，再填，chat 写全名"]
         }
         guard below > 0, let hit = exact ?? rows.first else {
-            press(53, flags: [])
+            if stillOurs() { press(53, flags: [], to: win.pid) }
             return ["ok": false, "error": "微信里没搜到“\(name)”"]
         }
         guard stillOurs() else { return takenOver }

@@ -5,12 +5,13 @@ import CoreGraphics
 
 enum HandHit {
     /// The short label opens into the card. On the card itself, the ink outside the buttons also means 看看.
-    static func action(at p: CGPoint, offered: Bool, soft: Bool, card: CGRect, done: CGRect, later: CGRect, drop: CGRect = .zero) -> String? {
+    static func action(at p: CGPoint, offered: Bool, soft: Bool, card: CGRect, done: CGRect, later: CGRect, drop: CGRect = .zero, put: CGRect = .zero) -> String? {
         guard offered, card.contains(p) else { return nil }
         if soft { return "expand" }
         if done.contains(p) { return "done" }
         if later.contains(p) { return "later" }
         if drop.contains(p) { return "cancel" }
+        if put.contains(p) { return "put_away" }
         return "look"
     }
 
@@ -30,6 +31,13 @@ enum HandHit {
 
     static func takesClicks(grabbed: Bool, distance: CGFloat, radius: CGFloat, onHand: Bool) -> Bool {
         grabbed || distance < radius + 7 || onHand
+    }
+
+    /// Free on the glass the body floats over everything, but the screen floor is where the window in front keeps its
+    /// input box and send button: resting there over that window, it goes under it, so presses reach the window
+    ///. In the air, carried, held out on a hand or standing on a window's top edge, it stays on top.
+    static func tucksUnderFrontWindow(free: Bool, settled: Bool, surface: CGFloat, floor: CGFloat, overFrontWindow: Bool) -> Bool {
+        free && settled && abs(surface - floor) < 1 && overFrontWindow
     }
 
     /// Whether the panel's window lets a press through to what is under it. On a window the side window is wider than
