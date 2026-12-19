@@ -3,8 +3,8 @@
 # Where GitHub doesn't open (mainland China), the same script from the mirror: curl -fsSL https://8.140.200.18/tako-update/install.sh | bash
 set -euo pipefail
 
-# The mirror first, GitHub when it doesn't answer. Either only says what to fetch: what is installed must carry Tako's own signature.
-FEEDS=("https://8.140.200.18/tako-update/latest.json" "https://github.com/JoeSangAI/Tako/releases/latest/download/latest.json")
+# The website links to the GitHub installer. Prefer the official release; a mirror can lag behind.
+FEEDS=("https://github.com/JoeSangAI/Tako/releases/latest/download/latest.json" "https://8.140.200.18/tako-update/latest.json")
 TEAM="3BVM9N9HS4"
 DEST="${TAKO_INSTALL_DIR:-/Applications}"
 
@@ -29,7 +29,16 @@ trap 'rm -rf "$WORK"' EXIT
 say "正在查找最新版本…"
 found=""
 for feed in "${FEEDS[@]}"; do
-  curl -fsSL --retry 2 --max-time 30 "$feed" -o "$WORK/latest.json" 2>/dev/null && { found=1; break; }
+  curl -fsSL --connect-timeout 5 --max-time 12 "$feed" -o "$WORK/latest.json" 2>/dev/null || continue
+  candidate=$(plutil -extract version raw -o - "$WORK/latest.json" 2>/dev/null) || continue
+  [[ "$candidate" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+  plutil -extract zip raw -o - "$WORK/latest.json" >/dev/null 2>&1 || continue
+  plutil -extract sha256 raw -o - "$WORK/latest.json" >/dev/null 2>&1 || continue
+  if [ "$feed" != "${FEEDS[0]}" ]; then
+    say "暂时无法读取 GitHub 正式版。镜像提供 $candidate。"
+    [ "$(printf '%s\n' 0.3.21 "$candidate" | sort -V | head -n 1)" = 0.3.21 ] || stop "镜像还没同步 0.3.21，请稍后重试。"
+  fi
+  found=1; break
 done
 [ -n "$found" ] || stop "连不上下载服务器，检查网络后再试一次。"
 field() { plutil -extract "$1" raw -o - "$WORK/latest.json"; }
