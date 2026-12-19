@@ -565,7 +565,7 @@ class Turns:
                         ended = '答完了'
                     else: ended = records.STOPPED
                     return
-            recap = await self._brain(brain, events, job.asked_at)
+            recap = await self._brain(brain, events, job.asked_at, current_job=kept)
             job.thread, job.cold = brain.thread, brain.thread != had
             self.on_thread[job.thread] = job
             said = await self._said_since(chat, brain.read_up_to, window=window)
