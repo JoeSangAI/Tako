@@ -23,7 +23,12 @@ cp "$WORK/Tako" "$APP/Contents/MacOS/Tako"
 # Everything the Python side is made of: a new module can't be left out by accident.
 cp "$ROOT/icon/TAKO.icns" "$ROOT"/Sources/brain/*.py "$ROOT/Sources/brain/side.html" "$ROOT/CHANGELOG.md" "$APP/Contents/Resources/"
 cp "$ROOT"/Sources/art/*.png "$APP/Contents/Resources/"   # pieces of outfits cut from drawings (the whale girl's apron, tail, spout)
-cp -R "$ROOT/Sources/brain/vendor" "$APP/Contents/Resources/vendor"
+# Use an explicit manifest: imports during the test suites may leave local bytecode in vendor.
+VENDOR="$APP/Contents/Resources/vendor"
+mkdir -p "$VENDOR/ontology_engine"
+for entry in markdown-it.min.js markdown-it.LICENSE ontology_engine/ontology.py ontology_engine/VERSION; do
+  cp "$ROOT/Sources/brain/vendor/$entry" "$VENDOR/$entry"
+done
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
