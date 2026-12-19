@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">Tako · 黏人智能体</h1>
-<p align="center"><strong>你在哪个窗口做事，AI 就到哪个窗口帮忙。</strong><br>把它拖到聊天框，双击小章鱼，说「帮我回一下」。</p>
+<p align="center"><strong>你在哪个窗口做事，AI 就到哪个窗口帮忙。</strong><br>双击小章鱼，说「帮我回一下」。</p>
 <p align="center"><a href="docs/CONFIG.md#安装与连接"><strong>安装到 Mac →</strong></a>　 · 　<a href="https://www.bilibili.com/video/BV1Ez4i6iE8H/">看 55 秒介绍片</a></p>
 
 [![播放 Tako 介绍片：黏在哪里，哪里就有了智能。](docs/assets/tako-film.jpg)](https://www.bilibili.com/video/BV1Ez4i6iE8H/)
