@@ -4,7 +4,7 @@
 
 <h1 align="center">Tako</h1>
 
-Windows 原生适配正在开发，构建方法和当前限制见 [Windows 开发预览](docs/WINDOWS.md)，尚未正式发布。
+本分支提供 Windows 预览版。下载后请完整解压对应架构的压缩包，双击 `Tako.exe`。千问办公接入、测试范围和构建步骤见 [Windows 说明](docs/WINDOWS.md)。下方 Mac 安装方式仅适用于 macOS。
 
 <h3 align="center">黏在哪里，哪里就有了智能。</h3>
 

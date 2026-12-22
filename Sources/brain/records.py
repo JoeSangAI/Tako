@@ -117,6 +117,8 @@ def load():
             event = {"role": meta["r"], "text": text, "time": clock(at), "at": at}
             if meta.get("steps"):
                 event["steps"] = list(meta["steps"])
+            if isinstance(meta.get("products"), list):
+                event["products"] = [p for p in meta["products"] if isinstance(p, str)]
             item["events"].append(event)
     found = {k: v for k, v in found.items() if v["events"] and time.time() - v["events"][-1]["at"] < KEEP_DAYS * 86400}
     found = dict(sorted(found.items(), key=lambda item: item[1]["events"][-1]["at"])[-KEEP_AT_MOST:])
@@ -142,6 +144,8 @@ def save(conversations):
             meta = {"k": key, "n": name, "c": kind, "r": event["role"], "at": at}
             if event.get("steps"):
                 meta["steps"] = event["steps"]
+            if event.get("products"):
+                meta["products"] = event["products"]
             who = ROLES[event["role"]] or settings.OWNER
             try:
                 _append(_day(at), _block(meta, f"### {clock(at)[-5:]} · {name or '这个窗口'} · {who}", str(event.get("text") or "")))

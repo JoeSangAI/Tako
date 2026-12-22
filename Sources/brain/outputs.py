@@ -40,21 +40,28 @@ def file_pictures(path, first=1, count=6):
     source = Path(path).expanduser()
     if not source.is_file():
         raise FileNotFoundError(path)
-    tools = f"{os.environ.get('PATH', '')}:/opt/homebrew/bin:/usr/local/bin:/Applications/LibreOffice.app/Contents/MacOS"
+    tools = os.environ.get("PATH", "")
+    if os.name == "nt":
+        tools += os.pathsep + str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "LibreOffice/program")
+    else:
+        tools += ":/opt/homebrew/bin:/usr/local/bin:/Applications/LibreOffice.app/Contents/MacOS"
     def run(*command):
-        subprocess.run(command, capture_output=True, timeout=90, check=False)
+        subprocess.run(command, capture_output=True, timeout=90, check=False,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
     with tempfile.TemporaryDirectory(dir=RUNTIME) as work:
         work = Path(work)
         pdf = source if source.suffix.lower() == ".pdf" else None
         soffice = shutil.which("soffice", path=tools)
         if not pdf and soffice:
-            run(soffice, "--headless", "--norestore", f"-env:UserInstallation=file://{work}/profile", "--convert-to", "pdf", "--outdir", str(work), str(source))
+            run(soffice, "--headless", "--norestore", f"-env:UserInstallation={(work / 'profile').as_uri()}", "--convert-to", "pdf", "--outdir", str(work), str(source))
             pdf = next(work.glob("*.pdf"), None)
         poppler = shutil.which("pdftoppm", path=tools)
         if pdf and poppler:
             run(poppler, "-jpeg", "-r", "80", "-f", str(first), "-l", str(first + count - 1), str(pdf), str(work / "page"))
             pages = sorted(work.glob("page*.jpg"))
+        elif os.name == "nt":
+            return []
         else:  # Quick Look comes with every Mac, and shows the first page only.
             run("/usr/bin/qlmanage", "-t", "-s", "1200", "-o", str(work), str(source))
             pages = []
@@ -69,6 +76,8 @@ def file_in_title(title):
     name = Path(str(title or "").replace("[只读]", "").strip()).name
     if not re.fullmatch(r".+\.(docx?|xlsx?|pptx?|pdf|csv|txt|md|key|numbers|pages)", name, re.I):
         return None
+    if os.name == "nt":
+        return None  # Only the native document identity can vouch for the path.
     wechat = Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
     found = sorted(wechat.glob(f"*/msg/file/*/{glob.escape(name)}"), key=lambda path: path.stat().st_mtime)
     if found:

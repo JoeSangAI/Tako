@@ -174,8 +174,15 @@ class Chats:
         finally:
             self.following = False
 
+    async def window_closed(self, live_id):
+        """Keep the conversation visible. Late buttons lose their old live target."""
+        if live_id and (self.window or {}).get("id") == live_id:
+            self.window = None
+            self.generation += 1
+
     async def stick(self, window):
         """Stuck onto a window. WeChat picks its conversation from the title; any other window is its own session."""
+        previous = self.window
         self.window = window
         if window.get("bundle") == WECHAT and HAS_WECHAT:
             if self.chat and self.chat.get("kind") == "window":
@@ -184,13 +191,20 @@ class Chats:
                 self.last_header = ""
                 self.generation += 1
             return
-        key = f"window:{window.get('bundle')}:{window.get('id')}"
+        seat = str(window.get("seat") or "")
+        if not (str(window.get("bundle")).startswith("windows:") and re.fullmatch(r"file-[A-F0-9]{24}", seat)):
+            seat = window.get("id")
+        key = f"window:{window.get('bundle')}:{seat}"
         if (shown := self._shown_on(key, str(window.get("id") or ""))) is not None:
             if (self.chat or {}).get("username") != shown["username"]:
                 await self.attach(shown)
             return
         name = window.get("title") or window.get("app") or "这个窗口"
         if self.chat and self.chat["username"] == key:
+            if seat and seat != window.get("id") and (previous or {}).get("id") != window.get("id"):
+                # Same document in a new window. History carries over but an
+                # in-flight button or request is bound to the old live target.
+                self.generation += 1
             self.chat["name"] = name
             return
         chat = {"username": key, "name": name, "kind": "window"}

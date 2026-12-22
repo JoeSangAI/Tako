@@ -1558,12 +1558,22 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         cls.log = cls.home / "codex.log"
         cls.saved = dict(os.environ)
         os.environ.update(TAKO_HOME=str(cls.home), PATH=f"{cls.home / 'bin'}{os.pathsep}{os.environ['PATH']}", FAKE_CODEX_LOG=str(cls.log), FAKE_CODEX_HOME=str(cls.home))
+        # Discovery can import settings from a different suite before this class.
+        # Load the production modules against this test home, just as a real
+        # restart does, then restore the original modules for the next suite.
+        cls.brain_modules = {path.stem for path in SERVER.parent.glob("*.py")}
+        cls.preloaded = {k: sys.modules.pop(k) for k in cls.brain_modules if k in sys.modules}
+        cls.original_path = list(sys.path)
         sys.path.insert(0, str(SERVER.parent))
         cls.server = __import__("tako_server")
         cls.turns, cls.outputs = __import__("turns"), __import__("outputs")
 
     @classmethod
     def tearDownClass(cls):
+        for name in cls.brain_modules:
+            sys.modules.pop(name, None)
+        sys.modules.update(cls.preloaded)
+        sys.path[:] = cls.original_path
         os.environ.clear()
         os.environ.update(cls.saved)
         shutil.rmtree(cls.home, ignore_errors=True)

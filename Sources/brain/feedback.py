@@ -110,6 +110,36 @@ def crash_lines(folder):
     return found
 
 
+class TurnTiming:
+    """Partition elapsed time without double counting parallel calls or decisions within tools."""
+    def __init__(self, route):
+        self.route = route if route in ("acp", "provider", "codex", "qwenwork") else "other"
+        self.started = self.last = time.monotonic()
+        self.active = {"approval": 0, "window": 0, "tool": 0, "queue": 1, "prepare": 1}
+        self.elapsed = {}
+        self.reads = 0
+        self.first = None
+
+    def change(self, phase=None, delta=0):
+        now = time.monotonic()
+        key = next((k for k, n in self.active.items() if n), "runtime")
+        self.elapsed[key] = self.elapsed.get(key, 0) + now - self.last
+        self.last = now
+        if phase:
+            self.active[phase] += delta
+        return now
+
+    def fields(self):
+        total = self.change() - self.started
+        # Runtime includes model service, network, built-in commands and event delivery.
+        yield "elapsed", total
+        if self.first is not None:
+            yield "first_text", self.first
+        # Window and tool times are disjoint even for concurrent calls.
+        # First text is a milestone, never added to the elapsed time.
+        yield from self.elapsed.items()
+
+
 class Feedback:
     """Its state lives in one file: the switch and what has been counted."""
 
@@ -124,6 +154,10 @@ class Feedback:
             pass
         for gone in ("pending", "asking", "said", "last_ask"):  # Sentences waiting for a tap, from before there were no taps.
             self.state.pop(gone, None)
+
+    @property
+    def measuring(self):
+        return self.state["consent"] != "off"
 
     @property
     def active(self):

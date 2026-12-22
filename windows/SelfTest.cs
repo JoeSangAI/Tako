@@ -3,18 +3,21 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Automation;
+
 namespace TakoWindows;
 internal static class SelfTest {
-    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ShowWindow(nint window,int command);
     internal static int Run(Application app,string output) {
         Directory.CreateDirectory(output);
         var field=new TextBox{Text="Tako Windows",Margin=new Thickness(20),MinHeight=40};
+        AutomationProperties.SetAutomationId(field,"Draft");
         var send=new Button{Content="发送",Margin=new Thickness(20)};
         var password=new PasswordBox{Margin=new Thickness(20)};
         int sends=0;send.Click+=(_,_)=>sends++;
@@ -23,26 +26,45 @@ internal static class SelfTest {
         int result=1;
         window.ContentRendered+=async (_,_)=>{
             try {
-                var hands=new Hands{IncludeSelf=true,Attached=new WindowInteropHelper(window).Handle};
-                // WSL launches inherit SW_HIDE. Show this isolated test window explicitly.
-                ShowWindow(hands.Attached,5);
-                string id=hands.Attached.ToInt64().ToString();
-                Desktop.GetWindowRect(hands.Attached,out var bounds);
-                var title=new System.Text.StringBuilder(1024);int titleLength=Desktop.GetWindowText(hands.Attached,title,1024);
-                var raw=new System.Collections.Generic.List<string>();Desktop.EnumWindows((handle,_)=>{raw.Add(handle.ToInt64().ToString());return true;},0);
-                File.WriteAllText(Path.Combine(output,"diagnostic.json"),JsonSerializer.Serialize(new{id,visible=Desktop.IsWindowVisible(hands.Attached),iconic=Desktop.IsIconic(hands.Attached),title=title.ToString(),titleLength,bounds=new{bounds.Left,bounds.Top,bounds.Right,bounds.Bottom},raw}));
+                var handle=new WindowInteropHelper(window).Handle;
+                var hands=new Hands{IncludeSelf=true,Attached=handle};
+                var live=Desktop.Find(handle,true);
+                File.WriteAllText(Path.Combine(output,"diagnostic.json"),JsonSerializer.Serialize(new{visible=Desktop.IsWindowVisible(handle),iconic=Desktop.IsIconic(handle),id=live?.Id}));
+                if(live==null)throw new InvalidOperationException("Test window not visible to the desktop");
+                string id=hands.AttachedId=live.Id;
+                JsonNode Run(string command,JsonObject? step=null,string? text=null,string? label=null) =>
+                    JsonSerializer.SerializeToNode(hands.Run(new JsonObject{["window"]=id,["command"]=command,["step"]=step,["confirmed"]=true,["text"]=text,["field"]=label}))!;
+                bool Ok(JsonNode node)=>node["ok"]?.GetValue<bool>()==true;
                 var report=await Task.Run(()=>{
-                    JsonObject Command(string name,JsonObject? step=null)=>new(){["command"]=name,["window"]=id,["step"]=step};
-                    JsonNode Convert(object value)=>JsonSerializer.SerializeToNode(value)!;
-                    var look=Convert(hands.Run(Command("look")));
-                    var fill=Command("fill");fill["text"]="Tako Windows 后台填入核对";
-                    var filled=Convert(hands.Run(fill));
-                    var blocked=Convert(hands.Run(Command("step",new(){["action"]="click",["text"]="发送"})));
-                    var enter=Convert(hands.Run(Command("step",new(){["action"]="key",["keys"]="return"})));
-                    return new {look,filled,blocked,enter,windows=Desktop.Windows(true).Select(w=>w.Describe(hands.Attached)).ToArray()};
+                    var look=Run("look");
+                    var elements=look["elements"]?.ToString()??"";
+                    var button=Regex.Match(elements,@"(?m)^(\d+) ControlType\.Button 发送 ");
+                    var filled=Run("fill",text:"Tako Windows 后台填入核对");
+                    var blocked=Run("step",new(){["action"]="click",["ref"]=button.Groups[1].Value});
+                    var enter=Run("step",new(){["action"]="key",["keys"]="return"});
+                    var wrongField=Run("fill",text:window.GetType().Name,label:"Password");
+                    var duplicate=Run("fill",text:"Tako Windows 后台填入核对",label:"Draft");
+                    var pw=AutomationElement.FromHandle(handle).FindFirst(TreeScope.Descendants,new PropertyCondition(AutomationElement.IsPasswordProperty,true));
+                    bool noPassword=pw!=null&&!Ok(JsonSerializer.SerializeToNode(hands.Fill(live,"Tako",pw))!);
+                    return new {look,filled,blocked,enter,wrongField,duplicate,noPassword,hasButton=button.Success,read=elements.Contains("Tako Windows")};
                 });
-                bool passed=report.look["ok"]!.GetValue<bool>()&&report.filled["ok"]!.GetValue<bool>()&&!report.blocked["ok"]!.GetValue<bool>()&&!report.enter["ok"]!.GetValue<bool>()&&sends==0&&field.Text=="Tako Windows 后台填入核对";
-                File.WriteAllText(Path.Combine(output,"native.json"),JsonSerializer.Serialize(new{passed,report,sends,field=field.Text},new JsonSerializerOptions{WriteIndented=true}));
+                string doc=Path.Combine(AppContext.BaseDirectory,"brain","side.html");
+                window.Title=doc;
+                var stale=await Task.Run(()=>Run("fill",text:"Tako Windows"));
+                var first=WindowContext.Read(Desktop.Find(handle,true)!);
+                var other=new Window{Title=doc,Width=320,Height=180,ShowActivated=false};
+                other.Show();
+                var otherId=new WindowInteropHelper(other).Handle;
+                var reopened=WindowContext.Read(Desktop.Find(otherId,true)!);
+                bool ambiguous=hands.Resolve(first.Seat)==null;
+                window.Title="Tako Windows Self Test";
+                bool sameFile=first.Document==doc && first.Seat==reopened.Seat&&first.Id!=reopened.Id&&hands.Resolve(first.Seat)?.Id==reopened.Id;
+                other.Close();
+                await Task.Delay(180);
+                bool passed=Ok(report.look)&&report.read&&Ok(report.filled)&&Ok(report.duplicate)&&!Ok(report.wrongField)&&report.noPassword&&
+                    report.hasButton&&!Ok(report.blocked)&&report.blocked["refused"]?.GetValue<bool>()==true&&!Ok(report.enter)&&
+                    !Ok(stale)&&sameFile&&ambiguous&&password.SecurePassword.Length==0&&sends==0&&field.Text=="Tako Windows 后台填入核对";
+                File.WriteAllText(Path.Combine(output,"native.json"),JsonSerializer.Serialize(new{passed,report,sends,field=field.Text,sameFile,ambiguous,staleRejected=!Ok(stale)},new JsonSerializerOptions{WriteIndented=true}));
                 var bitmap=new RenderTargetBitmap((int)window.ActualWidth,(int)window.ActualHeight,96,96,PixelFormats.Pbgra32);bitmap.Render(window);var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bitmap));using(var file=File.Create(Path.Combine(output,"native.png")))encoder.Save(file);
                 result=passed?0:1;
             }catch(Exception ex){File.WriteAllText(Path.Combine(output,"failure.txt"),ex.ToString());}

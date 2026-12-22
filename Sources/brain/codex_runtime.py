@@ -18,9 +18,11 @@ from collections import defaultdict, deque
 from typing import Awaitable, Callable
 
 import provider
+import brain
 from settings import CONFIG, RUNTIME
 
 CODEX_STATE = RUNTIME / "codex-state"
+BACKGROUND = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 class RuntimeErrorCode(Exception):
@@ -36,8 +38,8 @@ def fresh_codex_state(executable: str):
     shutil.rmtree(CODEX_STATE, ignore_errors=True)
     CODEX_STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory() as empty, contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run([executable, "app-server", "--listen", "stdio://"], input=b"", capture_output=True, timeout=30,
-                       env={**os.environ, "CODEX_HOME": empty, "CODEX_SQLITE_HOME": str(CODEX_STATE)})
+        subprocess.run([executable, "app-server", "--listen", "stdio://"], input=b"", capture_output=True, timeout=30, creationflags=BACKGROUND,
+                       env={**brain.client_env(), "CODEX_HOME": empty, "CODEX_SQLITE_HOME": str(CODEX_STATE)})
     for log in CODEX_STATE.glob("logs_*.sqlite"):
         with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(log)) as db, db:
             db.execute("DELETE FROM logs")
@@ -69,11 +71,17 @@ class CodexRuntime:
             raise RuntimeErrorCode("already_started")
         await asyncio.to_thread(fresh_codex_state, self.executable)
         own_key = provider.current()  # A key of the owner's own instead of a ChatGPT login: read again on every start, the panel may just have saved one.
+        if own_key is not None and not own_key["key"]:
+            raise RuntimeErrorCode("unauthorized")
+        if own_key is None and brain.current().get("kind") != "codex":
+            raise RuntimeErrorCode("account_changed")
+        self.provider_id = "tako" if own_key else "openai"
+        args = provider.codex_args(own_key) if own_key else ["-c", 'model_provider="openai"']
         self.process = await asyncio.create_subprocess_exec(
-            self.executable, "app-server", "--listen", "stdio://", *provider.codex_args(own_key),
+            self.executable, "app-server", "--listen", "stdio://", *args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
-            env={**os.environ, "CODEX_SQLITE_HOME": str(CODEX_STATE), **provider.codex_env(own_key)})
+            stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024, creationflags=BACKGROUND,
+            env={**brain.client_env(), "CODEX_SQLITE_HOME": str(CODEX_STATE), **provider.codex_env(own_key)})
         if sys.platform == "win32":
             from windows_process import Job
             try:
@@ -233,6 +241,9 @@ class CodexRuntime:
         if developer_instructions:
             params["developerInstructions"] = developer_instructions
         result = await self.request("thread/start", params)
+        reported = (result.get("thread") or {}).get("modelProvider") or result.get("modelProvider")
+        if reported and reported != self.provider_id:
+            raise RuntimeErrorCode("account_changed")
         return result
 
     async def start_turn(self, thread_id: str, text: str, *, execution_directory: str | None = None, writable: list[str] | None = None,

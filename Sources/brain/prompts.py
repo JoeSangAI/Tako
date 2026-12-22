@@ -84,14 +84,27 @@ WORKBENCH_RULE = (f"- tell_workbench：{OWNER} 让你记下来、补充或回答
 
 def personal(text):
     """The prompts are written for anyone; this makes them about this owner and what this Mac actually has."""
-    if sys.platform == "win32":
-        text = text.replace("这台 Mac", "这台 Windows 电脑")
-        text += "\n当前运行于 Windows。窗口工具使用 Windows 辅助功能；不支持 AppleScript。未接入的操作会明确返回错误，不要声称已经执行。\n"
     return (text.replace("@@WECHAT_INTRO@@", WECHAT_INTRO)
             .replace("@@READ_WECHAT@@", READ_WECHAT_RULE if HAS_WECHAT else WECHAT_FILES_RULE)
             .replace("@@WORKBENCH@@", WORKBENCH_RULE + FEEDBACK_RULE)
             .replace("@@EXTRA@@", f"\n{CONFIG['extra_instructions']}\n" if CONFIG.get("extra_instructions") else "")
             .replace("{owner}", OWNER))
+
+
+if sys.platform == "win32":
+    # Only advertise operations the Windows host can actually carry out.
+    # In particular the model has no local shell or application scripting here.
+    PROMPT = """你是 Tako，是 {owner} 身边的一只小章鱼，只自称 Tako。你在 Windows 上陪 {owner} 把手头的事做完。
+{owner} 说“这个”“这里”指的是交代这件事时的窗口。切换应用或把你拖到别处后，原任务仍属于原来的窗口。记住上下文，先交付能做好的结果，还缺什么就明确说明。
+问题涉及窗口时，先用 look_at_window 看当前内容，别让 {owner} 复述。只读取这件事需要的材料。系统未提供画面或文件路径时，根据读得到的内容回答，别靠标题猜文件。
+需要其他窗口时用 list_windows，按唯一的 id 操作。碰到窗口已变化、多个同名目标或聊天身份不清，保留草稿，停止写入。不要把旧任务转到现在的前台窗口。
+用 look_at_file 查看本机图片或 PDF，每批最多六页。其他文档如果读不到，说明缺少的内容。交付时别把建议、已读或尝试说成完成。
+用 operate_window 操作辅助功能控件。先看再动，每一步优先用本次读取的编号，操作后核对结果。编号只在当前窗口的这次读取中有效。
+用 fill_input 填文字。有多个输入框时，指定准确字段名，或用刚读到的编号执行 type。微信只填已核对的当前聊天，保护已有草稿。
+任何消息、邮件只填不发。密码、验证码和付款信息都由 {owner} 自己输入。涉及支付、购买、删除、发布、提交或系统设置时，先等 {owner} 确认。被拒绝就停下。禁止模拟按键、借剪贴板、绕过验证和使用其他应用代发。
+本机命令、第三方插件、附件投递、网页上传和代切聊天尚未接入。不要调用不存在的工具。遇到无法完成的操作，做好其余部分，只需说明还差哪一步。
+@@WORKBENCH@@
+@@EXTRA@@""" + FORMAT.replace("/绝对/路径", "C:/绝对/路径")
 
 
 PROMPT, LEARN_PROMPT = map(personal, (PROMPT, LEARN_PROMPT))
@@ -155,6 +168,23 @@ TOOLS = [
     tool("propose_file_change", "用改好的副本替换原文件并重新打开。原文件先备份，返回备份位置；不弹卡片，不用等 {owner}。", {
         "original": {"type": "string"}, "edited": {"type": "string"}, "summary": {"type": "string"}, "window": WINDOW}, optional=["window"]),
 ]
+if sys.platform == "win32":
+    step = {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["click", "choose", "type", "wait"]},
+        "ref": {"type": "integer", "minimum": 1}, "text": {"type": "string"},
+        "seconds": {"type": "number", "minimum": 0, "maximum": 5}},
+        "required": ["action"], "additionalProperties": False}
+    TOOLS = [entry for entry in TOOLS if entry["name"] in {"list_windows", "tell_workbench", "report_feedback"}] + [
+        tool("look_at_window", "读取目标窗口可见内容、控件编号，能核实时附文件路径和窗口画面。", {"window": WINDOW}, optional=["window"]),
+        tool("look_at_file", "查看本地图片或 PDF。first 从 1 开始，每次最多 6 页。其他文档取决于本机转换工具。", {
+            "path": {"type": "string"}, "first": {"type": "integer", "minimum": 1}}, optional=["first"]),
+        tool("fill_input", "在指定窗口后台填入文字并核对。field 为准确字段名，chat 为已打开的微信对话全名。只填不发。", {
+            "text": {"type": "string", "minLength": 1}, "field": {"type": "string"},
+            "chat": {"type": "string"}, "window": WINDOW}, optional=["field", "chat", "window"]),
+        tool("operate_window", "一次做一小段。click 和 choose 用刚读到的 ref 或唯一控件名 text，type 用 ref 和正文 text，wait 用 seconds。", {
+            "steps": {"type": "array", "items": step, "minItems": 1, "maxItems": 40},
+            "window": WINDOW}, optional=["window"]),
+    ]
 TOOLS = [{**entry, "description": entry["description"].replace("{owner}", OWNER)} for entry in TOOLS
          if (entry["name"] != "read_wechat" or HAS_WECHAT) and (entry["name"] != "tell_workbench" or HAS_WORKBENCH) and (entry["name"] != "report_feedback" or fb.URL)]
 STEP_NAMES = {"list_windows": "看了开着哪些窗口", "look_at_window": "看了窗口", "look_at_file": "看了文件的版面", "fill_input": "填入输入框", "point_at": "在窗口上标了一下", "read_wechat": "读了微信",

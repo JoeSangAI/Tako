@@ -1,7 +1,7 @@
 """Bring your own key: a model service other than a ChatGPT login, reached through the same Codex.
 
 Codex talks to any service that speaks OpenAI's Responses API; nothing else in Tako changes with it. The key the owner typed in
-the panel lives in `provider.json` (0600) on this Mac and reaches Codex only as an environment variable of its own process.
+the panel lives in `brain.json` on this computer and reaches Codex only as an environment variable of its own process.
 """
 from __future__ import annotations
 
@@ -10,11 +10,12 @@ import json
 import os
 import subprocess
 import sys
+from urllib.parse import urlsplit
+import brain
 from pathlib import Path
 
 from settings import CONFIG, LIGHT_MODEL, MODEL, RUNTIME
 
-FILE = RUNTIME / "provider.json"
 ENV = "TAKO_PROVIDER_KEY"
 # All of them answer OpenAI's Responses API, which is all Codex speaks. `page` is where the owner makes a key.
 # DeepSeek and Qwen were run through Tako's scenes (2026-11-07); Kimi and GLM only by their documentation until someone with a key tries.
@@ -34,9 +35,9 @@ def services():
 def _key(found):
     """Typed in the panel, or a line in an env file the owner already keeps (`path#NAME`), read when it is needed."""
     if found.get("key"):
-        return str(found["key"]).strip()
+        return found["key"].strip() if isinstance(found["key"], str) else ""
     path, _, name = str(found.get("key_file") or "").partition("#")
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
         for line in Path(path).expanduser().read_text().splitlines():
             left, sep, right = line.strip().removeprefix("export ").partition("=")
             if sep and left.strip() == name:
@@ -46,17 +47,22 @@ def _key(found):
 
 def current():
     """The service Tako uses instead of a ChatGPT login, or None. What the panel saved comes before config.json."""
-    found = None
-    with contextlib.suppress(OSError, ValueError):
-        found = json.loads(FILE.read_text())
-    if not isinstance(found, dict):
-        found = CONFIG.get("provider") if isinstance(CONFIG.get("provider"), dict) else None
-    if not found:
+    found = brain.current()
+    if found["kind"] != "provider":
         return None
-    merged = {**PRESETS.get(found.get("preset"), {}), **{k: v for k, v in found.items() if v}}
-    if not merged.get("base_url") or not merged.get("model"):
+    preset = found.get("preset")
+    if preset is not None and (not isinstance(preset, str) or preset not in PRESETS):
         return None
-    return {**merged, "key": _key(merged)}
+    merged = {**PRESETS.get(preset, {}), **{k: v for k, v in found.items() if v and k != "kind"}}
+    if preset:
+        # A stale relay URL under a named preset must never receive that service's key.
+        merged.update({k: PRESETS[preset][k] for k in ("name", "base_url")})
+    if not all(isinstance(merged.get(k), str) and merged[k].strip() for k in ("base_url", "model")):
+        return None
+    if not _destination(merged["base_url"]):
+        return None
+    key = _key(merged)
+    return {**merged, "key": key if _usable_key(key) else ""}
 
 
 def model():
@@ -87,6 +93,23 @@ def codex_env(found=None):
     return {ENV: found["key"]} if found and found.get("key") else {}
 
 
+def _usable_key(value):
+    return isinstance(value, str) and bool(value) and all(32 < ord(c) < 127 for c in value)
+
+
+def _destination(value):
+    """One explicit endpoint. Never let pasted credentials, URL expansion or a plain HTTP relay change it."""
+    if not value or any(c.isspace() or ord(c) < 32 or c in "\\{}?#" for c in value):
+        return False
+    try:
+        address = urlsplit(value)
+        if not address.hostname or address.username is not None or address.port == 0:
+            return False
+        return address.scheme == "https" or (address.scheme == "http" and address.hostname in ("localhost", "127.0.0.1", "::1"))
+    except ValueError:
+        return False
+
+
 def address(base_url):
     """What people paste: a bare host, or the whole chat/completions URL from a relay's page. Codex wants the API root."""
     url = (base_url or "").strip().rstrip("/")
@@ -96,19 +119,23 @@ def address(base_url):
         url = "https://" + url
     if url.count("/") == 2:  # Only the host: OpenAI-style services and relays serve /v1.
         url += "/v1"
-    return url
+    return url if _destination(url) else ""
 
 
 def _curl(url, key, body=None):
     """Through the system's curl: it trusts what this Mac trusts (a proxy's certificate in the Keychain), as Codex does and Python's own SSL doesn't.
     The key goes in on stdin, never in an argument another process could see. Returns (status, body); status 0 when nothing answered."""
+    if not _usable_key(key) or not _destination(url):
+        return 0, ""
     executable = str(Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/curl.exe") if sys.platform == "win32" else "/usr/bin/curl"
-    command = [executable, "-sS", "--max-time", "15", "-H", "@-", "-w", "\n%{http_code}", url]
+    command = [executable, "-q", "--globoff", "-sS", "--max-time", "15", "-H", "@-", "-w", "\n%{http_code}"]
     if body is not None:
-        command[5:5] = ["-X", "POST", "--data", body]
+        command.extend(["-X", "POST", "--data", body])
+    command.extend(["--url", url])
     headers = f"Authorization: Bearer {key}\n" + ("Content-Type: application/json\n" if body is not None else "")
     try:
-        done = subprocess.run(command, input=headers, capture_output=True, text=True, timeout=20)
+        done = subprocess.run(command, input=headers, capture_output=True, text=True, timeout=20, env=brain.client_env(),
+                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     except (OSError, subprocess.SubprocessError):
         return 0, ""
     text, _, code = done.stdout.rpartition("\n")
@@ -118,43 +145,58 @@ def _curl(url, key, body=None):
 def check(service, key, base_url="", model=""):
     """Asks the service who this key is, which costs nothing. Returns (what to tell the owner or '', the models it offers).
     A service of the owner's own choosing (a relay) is also asked whether it speaks Responses at all, with an empty request it can only refuse."""
+    if (service != "custom" and service not in PRESETS) or not _usable_key(key):
+        return "请核对服务商和密钥。", []
     known = PRESETS.get(service)
     name = known["name"] if known else "这个地址"
     root = known["base_url"] if known else address(base_url)
     if not root:
-        return "先填中转站或服务商的地址。", []
+        return "请填写完整的 HTTPS 地址。本机服务也可以用 http://127.0.0.1。", []
     code, body = _curl(f"{root}/models", key)
     if not code:
         return f"连不上{' ' * name[0].isascii()}{name}，检查地址和网络后再试。", []
-    if code in (401, 403):
-        return "这个 key 不对，或者已经停用了。", []
+    if code == 401:
+        return "密钥无效或已停用，请确认服务商后重新复制。", []
+    if code == 403:
+        return "账号没有访问权限，请检查服务商授权和地域。", []
+    if code == 402:
+        return "请检查服务商账户余额，充值后重试。", []
+    if code == 429:
+        return "请求过多或额度已用完，请检查配额后再试。", []
     names = []
     with contextlib.suppress(ValueError, AttributeError, TypeError):
         names = sorted(str(m.get("id")) for m in json.loads(body).get("data", []) if m.get("id"))
+    if known and code == 200 and not names:
+        return f"没能从 {name} 读到模型列表，请检查网络和账号权限后重试。", []
     if code != 200 and known:
         return f"{name} 那边出错了（{code}），稍后再试。", []
-    wanted = known["model"] if known else model
+    wanted = model.strip() or (known["model"] if known else "")
     if known and names and wanted not in names:
-        return f"这个 key 用不了 {wanted}，先在 {name} 的控制台开通它。", names
+        return f"{name} 没列出 {wanted}。请从这个账号可用的模型中选一个。", names
     if not known:
         answered, _ = _curl(f"{root}/responses", key, "{}")
         if answered in (0, 404, 405, 501):
             return "这个地址不支持 Responses 接口，Tako 用的 Codex 只认它。换一个支持 Responses 的中转站或服务商。", names
+        if answered in (401, 403):
+            return "无法使用这个密钥，请核对地址和权限。", []
+        if answered not in (400, 422):
+            return "暂时无法确认模型接口，请检查地址和配额后再试。", []
+        if wanted and names and wanted not in names:
+            return "这个模型不可用，请重新选择。", names
         if not wanted:
             return ("选一个模型。" if names else "这个地址没列出模型，填上要用的模型名。"), names
     return "", names
 
 
 def save(service, key, base_url="", model=""):
-    """A known service keeps only its name and the key; anything else keeps where it is and which model."""
+    """Named services always use their fixed address. Preserve an explicit account-specific model."""
+    if service not in PRESETS and (service != "custom" or not address(base_url) or not model.strip()):
+        raise ValueError("unknown_service")
     found = {"preset": service, "key": key} if service in PRESETS else {"name": "中转站", "base_url": address(base_url), "model": model.strip(), "key": key}
-    FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as out:
-        json.dump(found, out, ensure_ascii=False)
-    os.chmod(FILE, 0o600)
+    if service in PRESETS and model.strip() and model.strip() != PRESETS[service]["model"]:
+        found["model"] = model.strip()
+    brain.save({"kind": "provider", **found})
 
 
 def forget():
-    with contextlib.suppress(OSError):
-        FILE.unlink()
+    brain.leave("provider")

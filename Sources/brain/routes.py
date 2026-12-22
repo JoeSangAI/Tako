@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import wechat_reader as reader
+import desktop_ai
 from settings import HAS_WECHAT, HERE, INBOX, RUNTIME
 
 for _kind, _suffix in (("image/heic", ".heic"), ("image/heif", ".heif"), ("image/avif", ".avif"), ("image/webp", ".webp")):
@@ -100,7 +101,10 @@ def serve(companion, token, port, agent_token=None):
                 except queue.Empty:
                     return self.reply({})
                 # Whoever asked has stopped waiting; a late click must not land on whatever is in front by then.
-                return self.reply(command if command.pop("expires") > time.time() else {})
+                valid = command["expires"] > time.time()
+                if os.name != "nt":
+                    command.pop("expires")
+                return self.reply(command if valid else {})
             self.reply({"error": "not_found"}, code=404)
 
         def do_POST(self):
@@ -116,11 +120,16 @@ def serve(companion, token, port, agent_token=None):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             points = [p for p in body.get("points") or [] if isinstance(p, dict)][:20]
             if url.path == "/ask" and (str(body.get("text", "")).strip() or body.get("files") or points):
-                companion.ask(str(body.get("text", "")).strip() or ("看看这些文件。" if body.get("files") else "看看我指的这些。"),
-                              [str(f) for f in body.get("files") or []], points)
+                question = str(body.get("text", "")).strip() or ("看看这些文件。" if body.get("files") else "看看我指的这些。")
+                files = [str(f) for f in body.get("files") or []]
+                if os.name == "nt":
+                    if not companion.ask(question, files, points, generation=body.get("gen")):
+                        return self.reply({"ok": False, "error": "窗口刚切换或没有响应，原来的草稿已保留。"})
+                else:
+                    companion.ask(question, files, points)
                 return self.reply({"ok": True})
             if url.path == "/stop":
-                companion.submit(companion.stop())
+                companion.submit(companion.stop(body.get("gen")) if os.name == "nt" else companion.stop())
                 return self.reply({"ok": True})
             if url.path == "/decide" and body.get("id"):
                 companion.decide(str(body["id"]), bool(body.get("accepted")))
@@ -128,8 +137,9 @@ def serve(companion, token, port, agent_token=None):
             if url.path == "/fill":
                 if body.get("gen") not in (None, companion.generation):
                     return self.reply({"ok": False, "error": "刚切换了窗口或对话，这份草稿不是写给现在这里的，没有填"})
-                future = companion.submit(companion.fill(str(body.get("text", "")), [str(f) for f in body.get("files") or []],
-                                                         body.get("window"), body.get("chat")))
+                data = (str(body.get("text", "")), [str(f) for f in body.get("files") or []], body.get("window"), body.get("chat"))
+                fill = companion.panel_fill(*data, body.get("gen")) if os.name == "nt" else companion.fill(*data)
+                future = companion.submit(fill)
                 try:
                     return self.reply(future.result(timeout=60))
                 except TimeoutError:
@@ -146,11 +156,34 @@ def serve(companion, token, port, agent_token=None):
                 path = INBOX / f"{secrets.token_hex(4)}-{name}"
                 path.write_bytes(base64.b64decode(body["data"]))
                 return self.reply({"path": str(path)})
+            if url.path == "/native/assistant-current":
+                try:
+                    ok = companion.submit(desktop_ai.confirm(companion, body.get("gate"), body.get("phase"))).result(timeout=1)
+                except (AttributeError, TimeoutError):
+                    ok = False
+                return self.reply({"ok": bool(ok)})
             if url.path == "/native/result" and body.get("id"):
-                companion.native_done(str(body["id"]), body.get("result") or {})
+                result = body.get("result") or {}
+                if os.name == "nt" and isinstance(result, dict) and isinstance(body.get("elapsed"), int):
+                    result["_native_ms"] = body["elapsed"]
+                    if isinstance(body.get("stages"), dict) and body["stages"]:
+                        result["_stages"] = body["stages"]
+                companion.native_done(str(body["id"]), result)
+                return self.reply({"ok": True})
+            if os.name == "nt" and url.path == "/windowClosed":
+                try:
+                    companion.submit(companion.window_closed(body.get("id"))).result(timeout=5)
+                except TimeoutError:
+                    return self.reply({"ok": False}, code=503)
                 return self.reply({"ok": True})
             if url.path == "/stuck" and body.get("bundle"):
-                companion.submit(companion.stick({k: str(body.get(k, "")) for k in ("app", "bundle", "title", "id")}))
+                keys = ("app", "bundle", "title", "id", "seat") if os.name == "nt" else ("app", "bundle", "title", "id")
+                stuck = companion.submit(companion.stick({k: str(body.get(k, "")) for k in keys}))
+                if os.name == "nt":
+                    try:
+                        stuck.result(timeout=5)
+                    except TimeoutError:
+                        return self.reply({"ok": False, "error": "未能及时关联窗口。"}, code=503)
                 return self.reply({"ok": True})
             if url.path == "/folder" and body.get("path"):
                 return self.reply(companion.move_folder(str(body["path"]), bool(body.get("move"))))
@@ -189,6 +222,9 @@ def serve(companion, token, port, agent_token=None):
             if url.path == "/setup/login":
                 companion.setup.use_login()
                 return self.reply(companion.setup.state())
+            if url.path == "/setup/scan":
+                companion.setup.rescan()
+                return self.reply(companion.setup.state())
             if url.path == "/setup/choose":
                 companion.setup.choose()
                 return self.reply(companion.setup.state())
@@ -196,7 +232,7 @@ def serve(companion, token, port, agent_token=None):
                 companion.setup.close()
                 return self.reply(companion.setup.state())
             if url.path == "/setup/office":
-                companion.setup.use_office(str(body.get("agent") or ""))
+                companion.setup.use_office(str(body.get("agent") or ""), follow=body.get("follow") is True)
                 return self.reply(companion.setup.state())
             if url.path == "/current" and isinstance(body.get("titles"), list):
                 if not HAS_WECHAT:

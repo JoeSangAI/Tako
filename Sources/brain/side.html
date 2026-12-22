@@ -126,10 +126,12 @@
   .table-wrap > button { position: absolute; right: 0; top: -2px; opacity: 0; border: 0; border-radius: 6px; background: var(--paper); box-shadow: inset 0 0 0 1px var(--line); color: inherit; font: inherit; font-size: 11px; padding: 0 7px; cursor: pointer; transition: opacity .12s; }
   .table-wrap:hover > button { opacity: 1; }
   .md img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; margin: 0 0 8px; cursor: zoom-in; }
-  .file { display: flex; align-items: center; gap: 8px; background: var(--card); border-radius: 10px; padding: 7px 8px 7px 10px; margin: 0 0 8px; user-select: none; }
+  .file { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; background: var(--card); border-radius: 10px; padding: 7px 8px 7px 10px; margin: 0 0 8px; user-select: none; }
   .file .kind { flex: none; font: 600 10px/1 ui-monospace, Menlo, monospace; color: var(--btn-ink); background: var(--btn); border-radius: 4px; padding: 3px 4px; text-transform: uppercase; }
-  .file .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
-  .file button { flex: none; padding: 1px 8px; }
+  .file .name { flex: 1 1 110px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+  .file .actions { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto; justify-content: flex-end; }
+  .file button { flex: none; padding: 2px 8px; white-space: nowrap; }
+  .file button:hover { box-shadow: inset 0 0 0 1px var(--muted); }
   .steps { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
   .steps summary { cursor: pointer; list-style: none; }
   .steps summary::-webkit-details-marker { display: none; }
@@ -168,6 +170,7 @@
   #notice { flex: none; display: none; margin: 0 12px 10px; padding: 10px 12px; background: var(--card); border-radius: 10px; font-size: 12px; }
   #notice.show { display: block; }
   #notice .title { font-weight: 650; margin-bottom: 3px; }
+  #notice .sample { line-height: 1.6; padding: 8px 10px; margin-top: 8px; border-radius: 8px; background: var(--paper); }
   #notice .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
   #notice .chips button { border: 0; border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; font-size: 12px; padding: 3px 10px; cursor: pointer; box-shadow: inset 0 0 0 1px var(--line); }
   #notice .chips button.on { background: var(--btn); color: var(--btn-ink); box-shadow: none; }
@@ -183,9 +186,15 @@
   #notice .why { color: var(--accent); margin-top: 5px; }
   #notice .choice { display: block; width: 100%; text-align: left; margin-top: 7px; padding: 7px 10px; border: 0; border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; cursor: pointer; box-shadow: inset 0 0 0 1px var(--line); }
   #notice .choice:hover { box-shadow: inset 0 0 0 1px var(--muted); }
+  #notice .choice.suggested { margin-top: 9px; padding: 10px 12px; }
+  #notice .choice.suggested .name { font-size: 14px; }
+  #notice .choice .sub, #notice .choice .why { line-height: 1.5; overflow-wrap: anywhere; }
+  #notice button:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
   #notice .choice .name { font-weight: 600; }
   #notice .choice .sub { color: var(--muted); margin-top: 1px; }
   #notice .choice .why { margin-top: 1px; }
+  #notice .choice:disabled { cursor: default; }
+  #notice .choice[aria-current=true] .sub { color: var(--ink); }
 
   #err { display: none; font-size: 12px; padding: 0 14px 6px; }
   #err { color: var(--accent); }
@@ -216,6 +225,8 @@
   .compose button { width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 8px; cursor: pointer; }
   .compose svg { display: block; }
   #add { background: none; color: var(--muted); }
+  #add[hidden] { display: none; }
+  #add[hidden] + #send { margin-left: auto; }
   #add:hover { background: var(--card); color: var(--ink); }
   #send { background: var(--btn); color: var(--btn-ink); transition: opacity .12s; }
   #send:disabled { opacity: .28; cursor: default; }
@@ -259,8 +270,24 @@ const token = new URLSearchParams(location.search).get('t') || '';
 const api = (path, body) => fetch(`${path}${path.includes('?') ? '&' : '?'}t=${encodeURIComponent(token)}`,
   body ? { method: 'POST', body: JSON.stringify(body) } : {}).then((r) => r.json());
 const native = window.webkit?.messageHandlers?.goo || window.chrome?.webview;
-const computerName = window.chrome?.webview ? '电脑' : 'Mac';
-if (window.chrome?.webview) document.body.classList.add('windows');
+const onWindows = !!window.chrome?.webview;
+const computerName = onWindows ? '电脑' : 'Mac';
+if (window.chrome?.webview) {
+  document.body.classList.add('windows');
+  document.addEventListener('dragover', e => {
+    e.preventDefault();
+    if (e.dataTransfer?.types.includes('Files')) window.setDropping?.(true);
+  });
+  document.addEventListener('dragleave', e => { if (!e.relatedTarget) window.setDropping?.(false); });
+  document.addEventListener('drop', e => {
+    e.preventDefault();
+    window.setDropping?.(false);
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length) return;
+    if (typeof native.postMessageWithAdditionalObjects === 'function') native.postMessageWithAdditionalObjects({droppedFiles: true, context: activeContext}, files);
+    else showError('当前 WebView2 不支持拖放，请点加号选文件。', true);
+  });
+}
 
 // ---- geometry: the side window never resizes for us; we tell it which part takes clicks ----
 const MIN = 280, MAX = 712;
@@ -351,8 +378,24 @@ md.inline.State.prototype.scanDelims = function (start, canSplit) {
 };
 // markdown-it refuses paths it can't parse as URLs only for dangerous schemes; local paths stay as they are.
 const isImage = (path) => /\.(png|jpe?g|gif|webp|heic|heif|avif|bmp|tiff?)$/i.test(path);
-const isLocal = (href) => /^(\/|~\/|file:\/\/)/.test(href);
-const localPath = (href) => decodeURI(href.replace(/^file:\/\//, ''));
+const windowsFile = (href) => {
+  let path;
+  try { path = decodeURIComponent(href); } catch { path = href; }
+  path = path.replace(/^file:\/\/\//i, '').replace(/^\/([a-z]:)/i, '$1');
+  return /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('/', '\\') : '';
+};
+const isMacPath = (href) => /^(?:\/(?!\/)|~\/|file:\/\/(?:localhost)?\/(?!\/))/i.test(href);
+const macPath = (href) => {
+  const raw = href.replace(/^file:\/\/(?:localhost)?/i, '');
+  try { return decodeURIComponent(raw); } catch { return raw; }
+};
+const isLocal = (href) => onWindows ? !!windowsFile(href) : isMacPath(href);
+const localPath = (href) => onWindows ? windowsFile(href) : macPath(href);
+const baseName = (path) => path.split(onWindows ? /[\\/]/ : '/').pop();
+const fileKey = (path) => onWindows ? path.replaceAll('/', '\\').toLowerCase() : path.normalize('NFC');
+// markdown-it blocks file: by default. Only accept local files handled here, never remote shares.
+const allowedLink = md.validateLink;
+md.validateLink = (url) => /^file:/i.test(url) ? isLocal(url) : allowedLink(url);
 const fileUrl = (path) => `/file?path=${encodeURIComponent(path)}&t=${encodeURIComponent(token)}`;
 const toast = (button, text) => { const was = button.textContent; button.textContent = text; setTimeout(() => { button.textContent = was; }, 1400); };
 function copyText(text, button) {
@@ -366,11 +409,12 @@ function button(label, onclick, main) {
   return b;
 }
 function fillButton(text, files) {
+  const targetGen = gen;
   const b = button('填入', async () => {
     b.disabled = true; b.textContent = '填入中…';
     native?.postMessage({ pop: .5 });
     try {
-      const r = await api('/fill', { text, files, gen });
+      const r = await api('/fill', { text, files, gen: onWindows ? targetGen : gen });
       b.textContent = r.ok ? '已填入' : '没填入';
       if (!r.ok) { showError(r.error || '没有填入', true); native?.postMessage({ oops: true }); }
     } catch { b.textContent = '没填入'; }
@@ -404,7 +448,7 @@ function codeBlock(body) {
 function fileCard(path, label) {
   const row = document.createElement('div');
   row.className = 'file';
-  const name = path.split('/').pop();
+  const name = baseName(path);
   const kind = document.createElement('span');
   kind.className = 'kind';
   kind.textContent = (name.includes('.') ? name.split('.').pop() : 'file').slice(0, 4);
@@ -413,9 +457,14 @@ function fileCard(path, label) {
   title.textContent = label && label !== path ? label : name;
   title.title = path;
   row.append(kind, title);
-  row.append(button('打开', () => native?.postMessage({ openFile: path })));
-  row.append(button('定位', () => native?.postMessage({ revealFile: path })));
-  if (canFill()) row.append(fillButton('', [path]));
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  actions.append(button('打开', () => native?.postMessage({ openFile: path })));
+  const reveal = button(onWindows ? '在文件夹中显示' : '在 Finder 中显示', () => native?.postMessage({ revealFile: path }));
+  reveal.title = path;
+  actions.append(reveal);
+  if (!onWindows && canFill()) actions.append(fillButton('', [path]));
+  row.append(actions);
   return row;
 }
 function tableBlock(table) {
@@ -428,8 +477,19 @@ function tableBlock(table) {
   const tsv = () => [...table.rows].map((r) => [...r.cells].map((c) => c.textContent.trim()).join('\t')).join('\n');
   wrap.append(scroll, button('复制', (e) => copyText(tsv(), e.target)));
 }
-function renderMarkdown(text) {
+function renderMarkdown(text, products = [], shown = new Set()) {
   const out = document.createElement('div');
+  // Inline links and previews keep their place. Each local file gets one visible set of actions.
+  const files = new Map();
+  for (const path of products) {
+    if (typeof path === 'string' && path) files.set(fileKey(path), path);
+  }
+  const remember = (url) => {
+    const path = localPath(url);
+    const key = fileKey(path);
+    if (!files.has(key)) files.set(key, path);
+    return files.get(key);
+  };
   out.className = 'md';
   out.innerHTML = md.render(text);
   out.querySelectorAll('pre > code').forEach((code) => {
@@ -441,7 +501,7 @@ function renderMarkdown(text) {
   out.querySelectorAll('img').forEach((img) => {
     const src = img.getAttribute('src') || '';
     if (isLocal(src)) {
-      const path = localPath(src);
+      const path = remember(src);
       img.src = fileUrl(path);
       img.onclick = () => native?.postMessage({ openFile: path });
     } else {
@@ -456,10 +516,14 @@ function renderMarkdown(text) {
     const href = a.getAttribute('href') || '';
     if (isLocal(href)) {
       // A link alone in its paragraph is a file being handed over; inside a sentence it stays a link.
-      const path = localPath(href);
+      const path = remember(href);
       const parent = a.parentElement;
-      const alone = parent.tagName === 'P' && parent.textContent.trim() === a.textContent.trim();
-      if (alone) { parent.replaceWith(fileCard(path, a.textContent)); return; }
+      const alone = parent.tagName === 'P' && parent.childElementCount === 1 && !a.querySelector('img') && parent.textContent.trim() === a.textContent.trim();
+      if (alone && !shown.has(fileKey(path))) {
+        shown.add(fileKey(path));
+        parent.replaceWith(fileCard(path, a.textContent));
+        return;
+      }
       a.onclick = (e) => { e.preventDefault(); native?.postMessage({ openFile: path }); };
       return;
     }
@@ -470,6 +534,9 @@ function renderMarkdown(text) {
     else if (host) a.classList.add('source');
     a.onclick = (e) => { e.preventDefault(); if (native) native.postMessage({ openURL: href }); else window.open(href); };
   });
+  for (const [key, path] of files) {
+    if (!shown.has(key)) { out.append(fileCard(path)); shown.add(key); }
+  }
   return out;
 }
 function stepsBlock(steps) {
@@ -530,11 +597,15 @@ function historyRow(row) {
   box.onclick = (e) => {
     if (more.contains(e.target)) return;
     if (!more.childElementCount) {
+      const shown = new Set(row.files.filter((file) => !file.there).map((file) => fileKey(file.path)));
       row.replies.forEach((reply) => {
-        try { more.append(renderMarkdown(reply.text)); } catch { const plain = document.createElement('div'); plain.textContent = reply.text; more.append(plain); }
+        try { more.append(renderMarkdown(reply.text, [], shown)); } catch { const plain = document.createElement('div'); plain.textContent = reply.text; more.append(plain); }
       });
       row.files.forEach((file) => {
-        if (file.there) more.append(fileCard(file.path, file.name));
+        if (file.there) {
+          const key = fileKey(file.path);
+          if (!shown.has(key)) { more.append(fileCard(file.path, file.name)); shown.add(key); }
+        }
         else { const gone = document.createElement('div'); gone.className = 'gone'; gone.textContent = `${file.name}（已不在）`; more.append(gone); }
       });
       if (row.touched.length) { const touched = document.createElement('div'); touched.className = 'gone'; touched.textContent = `改动了：${row.touched.join('、')}（原样备份过）`; more.append(touched); }
@@ -596,9 +667,10 @@ function bubble(event) {
       if (!n) return;
       if (!isImage(n[2])) { row.append(`${said ? '\n' : ''}📎 ${n[1]}`); return; }
       const img = document.createElement('img');
-      img.src = fileUrl(n[2]);
+      const imagePath = onWindows ? windowsFile(n[2]) : n[2];
+      img.src = fileUrl(imagePath);
       img.alt = n[1];
-      img.onclick = () => native?.postMessage({ openFile: n[2] });
+      img.onclick = () => native?.postMessage({ openFile: imagePath });
       img.onerror = () => img.replaceWith(`📎 ${n[1]}`);
       row.append(img);
     });
@@ -607,7 +679,7 @@ function bubble(event) {
   row.className = 'tako';
   if (event.steps?.length) row.append(stepsBlock(event.steps));
   // One answer that can't be drawn must not stop the panel from showing everything after it.
-  try { row.append(renderMarkdown(event.text)); } catch { const plain = document.createElement('div'); plain.className = 'md'; plain.style.whiteSpace = 'pre-wrap'; plain.textContent = event.text; row.append(plain); }
+  try { row.append(renderMarkdown(event.text, event.products)); } catch { const plain = document.createElement('div'); plain.className = 'md'; plain.style.whiteSpace = 'pre-wrap'; plain.textContent = event.text; row.append(plain); }
   return row;
 }
 
@@ -712,25 +784,48 @@ function showCards(cards) {
   if (cards.length) { native?.postMessage({ pop: .6 }); window.setOpen(true); }
 }
 function placeholder(s) {
+  if (textOnly) return '问千问办公，仅提交你输入的文字…';
   const isDeck = /Powerpoint|Keynote|wpsoffice/i.test(s.bundle);
   return s.kind === 'window' ? (isDeck ? '让 Tako 看看或改这份文件…' : '问 Tako 这个窗口…') : '跟 Tako 说…';
 }
 let doingSince = 0;
+// Drafts stay in memory, scoped to the conversation whose panel the owner typed in.
+const unsent = new Map();
+let activeContext = '';
+function rememberDraft(context, text, files, marks) {
+  unsent.delete(context);
+  if (text || files.length || marks.length) unsent.set(context, {text, files: [...files], marks: [...marks]});
+  if (unsent.size > 24) unsent.delete(unsent.keys().next().value);
+}
+function changeContext(context) {
+  if (context === activeContext) return;
+  rememberDraft(activeContext, $('say').value, attachments, points);
+  activeContext = context;
+  const draft = unsent.get(context);
+  unsent.delete(context);
+  $('say').value = draft?.text || '';
+  attachments = draft?.files || [];
+  points = draft?.marks || [];
+  showAttached();
+  grow();
+}
 function show(s) {
   let switched = false;
   if (s.gen !== gen) {
     // another conversation: start from its own history on the next look
     const first = gen === null;
+    if (onWindows) changeContext(s.context || '');
     gen = s.gen;
     catchingUp = true;
     if (!first || seen) { $('log').replaceChildren(empty); seen = 0; s = { ...s, events: [] }; switched = true; }
   }
-  document.body.classList.toggle('wechat', s.kind !== 'window');
+  document.body.classList.toggle('wechat', !onWindows && s.kind !== 'window');
   const opening = s.chat ? s.greeting || '告诉 Tako 你想做什么。' : `把 Tako 拖到任意窗口上松手，或者在任意窗口按 ${window.chrome?.webview ? 'Ctrl+Alt+T' : '⌃⌥T'}。`;
   if (emptyLine.textContent !== opening) { emptyLine.textContent = opening; empty.style.animation = 'none'; void empty.offsetWidth; empty.style.animation = ''; }
   showTry(s);
   document.body.dataset.app = s.app || '';
-  setText($('who'), s.chat ? `我在看：${s.chat}` : window.chrome?.webview ? '把 Tako 拖到要看的窗口' : '还没盯着哪段对话，点这里选');
+  const closedWindow = onWindows && s.kind === 'window' && !s.app;
+  setText($('who'), closedWindow ? `窗口已关闭 · ${s.chat}` : s.chat ? `我在看：${s.chat}` : window.chrome?.webview ? '把 Tako 拖到要看的窗口' : '还没盯着哪段对话，点这里选');
   const ear = s.listening !== null && s.listening !== undefined;
   $('tick').classList.toggle('ear', ear);
   $('tick').title = ear ? '点一下不听了' : '';
@@ -775,7 +870,7 @@ const TRIES = [
   ['file', () => '文件和图片可以直接拖到我身上，或者拖进这里。'],
   ['summon', () => '在任意窗口按 ⌃⌥T，或者把我拖到那个窗口右边：我就过去。'],
   ['menu', () => '右键点我：换装扮、换模型、看做过的事。'],
-];
+].filter(([key]) => !window.chrome?.webview || key === 'ask' || key === 'file');
 let learned = null, tryTurn = 0, tryShown = '';
 window.setLearned = (names) => { learned = new Set(names); tryShown = ''; };
 function learn(name) {
@@ -789,7 +884,7 @@ const POINTS_AT = /这个|这里|这儿|这段|这块|这张|这句|这行|这�
 const WHOLE = /这个(窗口|文件|文档|页面|网页|表格|对话|群|聊天|问题|事)|这段对话/g;
 let owesRing = false;
 function mayOweRing(text, pointed) {
-  owesRing = !!learned && !learned.has('point') && !learned.has('point-told') && !pointed.length && POINTS_AT.test(text.replace(WHOLE, ''));
+  owesRing = !window.chrome?.webview && !!learned && !learned.has('point') && !learned.has('point-told') && !pointed.length && POINTS_AT.test(text.replace(WHOLE, ''));
 }
 function sayRing() {
   if (!owesRing) return;
@@ -819,9 +914,9 @@ function showTry(s) {
 // ---- setting up, and new versions: the only things Tako ever shows on its own behalf ----
 let setup = null, update = null, noticeKey = '', noticeUp = false;
 // The owner chose to give a key of their own instead of logging in; what they typed survives a redraw.
-let keyForm = false, keyDraft = { service: '', key: '', base_url: '', model: '' }, keyChecking = false;
+let keyHint = '', keyForm = false, keyDraft = { service: '', key: '', base_url: '', model: '' }, keyChecking = false;
 // Or the office agent they already use (WorkBuddy, Qoder, 千问办公), on the login its app keeps: picked here when there are several.
-let officeChecking = '';  // which office agent's login is being read
+let officeChecking = '', connectionRevision = 0, confirmDisconnect = false, setupTimer = 0;
 const PERMISSION_WORDS = {
   accessibility: ['还差一步：打开“辅助功能”', '在系统设置的“辅助功能”列表里打开 Tako 的开关（不是“终端”），它才能操作这个窗口。打开后这张卡自己会消失。'],
   screen: ['还差一步：打开录屏权限', '在系统设置的“录屏与系统录音”列表里打开 Tako 的开关，它才能看见这个窗口。打开后 Tako 会自己重开一次。'],
@@ -842,19 +937,28 @@ let permissionState = { screen: '', adhoc: false, screenRepaired: null, accessRe
 window.setPermissionState = (state) => { permissionState = { ...permissionState, ...state }; showNotice(); };
 const ADHOC_HINT = '自己编译的 Tako 每次重新编译都会这样，用固定的证书签名就不会（见 docs/BUILDING.md）。';
 const SETUP_WORDS = {
-  install: ['还差一步：装上 Codex', 'key 已经存好了。用 key 要先装上 OpenAI 开源的 Codex，免费。', '安装 Codex', '正在装 Codex，大约一分钟…'],
+  install: ['安装连接组件', '密钥已保存。装好免费组件就可以开始。', '安装', '正在安装…'],
   update: ['还差一步：更新 Codex', '这台电脑上的 Codex 太旧，Tako 用不了它。更新后不用重新登录。', '更新 Codex', '正在更新 Codex，大约一分钟…'],
   login: ['还差一步：接上一个模型', '', '', '在浏览器里确认，好了这里会自动继续…'],
   config: ['还差一步：修好 Codex 的设置', 'Codex 读不了自己的设置文件，所以登录不上。可以把它改个名留在原处（不删），Codex 用默认设置继续。', '改名并继续'],
   office: ['还差一步：接上 {name}', '', '再试一次'],
+  finding: ['正在检查连接…', '', '', '一会儿就好。'],
 };
 // The first card asks one thing: an account or a key. An account is an office agent found on this Mac, or ChatGPT last.
 function useName(name, tail = '') { const gap = /^[A-Za-z]/.test(name) ? ' ' : ''; return `用${gap}${name}${tail ? gap + tail : ''}`; }
-async function useOffice(agent) {
-  if (officeChecking) return;
-  officeChecking = agent; showNotice();
-  try { setup = await api('/setup/office', { agent }); } catch {}
-  officeChecking = ''; showNotice();
+async function useOffice(agent, endpoint = '/setup/office') {
+  if (officeChecking || keyChecking) return;
+  const revision = ++connectionRevision;
+  officeChecking = agent; confirmDisconnect = false; showNotice();
+  let next;
+  try {
+    next = await api(endpoint, endpoint === '/setup/office' ? {agent, follow: true} : {});
+    if (!next?.step) throw Error('setup');
+  } catch {
+    next = { ...setup, error_for: agent, error: '这次没连上，稍后点这里再试。' };
+  }
+  if (revision !== connectionRevision) return;
+  officeChecking = ''; setSetup(next);
 }
 function choice(name, line, go, failed) {
   const row = document.createElement('button');
@@ -863,35 +967,119 @@ function choice(name, line, go, failed) {
   row.onclick = go;
   return row;
 }
+// A fixed example: no document, clipboard, account, disk write or model request.
+let sampleMode = -1;
+function sampleCard(box) {
+  const options = [['简短一点', '场地还没定，先别发报名链接。周四中午我来确认。'],
+    ['更客气', '麻烦先等等，场地还没确定。我周四中午确认后再通知你发报名链接，谢谢！'],
+    ['译成英文', 'Please hold off on sending the registration link. I’ll confirm the venue at noon on Thursday.']];
+  box.append(noticeLine('title', '试试改写'), noticeLine('body', '预写结果，不读窗口，不调用模型。'),
+    noticeLine('sample', '原文　现在还不知道场地能不能定下来，报名链接先不要发，我到周四中午去确认一下。'));
+  const chips = document.createElement('div'); chips.className = 'chips';
+  options.forEach(([label, text], i) => {
+    const tab = button(label, () => { sampleMode = i; showNotice(); });
+    tab.setAttribute('aria-pressed', String(i === sampleMode));
+    if (i === sampleMode) tab.className = 'on';
+    chips.append(tab);
+  });
+  box.append(chips, noticeLine('sample', options[sampleMode][1]),
+    button('返回', () => { sampleMode = -1; showNotice(); }));
+}
+let moreModels = false;
 function showLoginChoices(box) {
-  const offices = setup.offices || [];
-  box.append(noticeLine('title', setup.choosing ? '模型设置' : SETUP_WORDS.login[0]));
-  if (setup.choosing) box.append(noticeLine('body', setup.current ? `现在用的是 ${setup.current}。选一个换上，不选就照旧。` : '选一个接上。'));
-  // Every way in is one tap from here: what this Mac is already logged in to comes first (a tester, 2026-11-12: a new install stalls on each extra step).
-  const rows = [...offices.map((o) => ({ id: o.id, name: useName(o.name), line: `这台 ${computerName} 上已经装了，用你在它那里的登录和积分`, go: () => useOffice(o.id) })),
-    { id: 'chatgpt', name: '用 ChatGPT 登录', line: 'ChatGPT 会员，在浏览器里确认', go: () => api('/setup/next', {}).then(setSetup) },
-    { id: 'key', name: '用 API key', line: 'DeepSeek、通义千问、Kimi、智谱，或中转站', go: () => { keyForm = true; showNotice(); } }];
-  for (const r of rows) {
-    const failed = !!setup.error && setup.error_for === r.id && officeChecking !== r.id;
-    box.append(choice(r.name, officeChecking === r.id ? '核对登录中…' : failed ? setup.error : r.line, r.go, failed));
-  }
-  if (setup.error && !rows.some((r) => r.id === setup.error_for)) box.append(noticeLine('why', setup.error));
-  if (setup.choosing) {
+  if (setup.connecting === 'qwenwork') {
+    const permit = setup.desktop_state === 'permission';
+    box.append(noticeLine('title', permit ? '允许 Tako 连接千问办公' : '正在连接千问办公'));
+    box.append(noticeLine('body', permit ? '在系统设置中允许辅助功能，打开后会自动继续。' :
+      setup.desktop_state === 'closed' ? '正在等待千问办公打开。若没有打开，请手动启动，登录后会自动继续。' :
+      '请在千问办公里确认登录。连上后会自动继续。'));
     const actions = document.createElement('div');
     actions.className = 'card-actions';
-    actions.append(button('关闭', closeModelSettings));
+    if (permit) actions.append(button('打开辅助功能', () => askPermission('accessibility'), true));
+    actions.append(button('取消', () => useOffice('scan', '/setup/scan')));
     box.append(actions);
+    return;
   }
+  if (sampleMode >= 0 && !setup.choosing) { sampleCard(box); return; }
+  const expanded = setup.choosing || moreModels;
+  const ready = new Set(setup.confirmed || []);
+  const primary = setup.migration ? 'qwenwork' : setup.recommended || 'chatgpt';
+  const pending = !!officeChecking;
+  const checking = setup.scanning && !expanded && !setup.error && !pending;
+  const prompt = setup.choosing ? '模型设置' : expanded ? '选择你的 AI' :
+    checking ? '正在查找这台电脑上的 AI…' : ready.has(primary) ? '找到了已登录的 AI' : '用你自己的 AI 账号';
+  box.append(noticeLine('title', prompt));
+  if (setup.migration) box.append(noticeLine('body', setup.migration));
+  else if (setup.choosing) box.append(noticeLine('body', (setup.current ? '当前使用 ' + setup.current + '。' : '') + '新账号连上后才会切换。'));
+  else if (checking) box.append(noticeLine('body', '只检查本机连接，不发送任务，不消耗额度。'));
+  const details = {
+    workbuddy: ready.has('workbuddy') ? '使用本机 WorkBuddy 的账号和积分。' : '已安装，点这里确认 WorkBuddy 登录。',
+    qoder: ready.has('qoder') ? '使用 Qoder CN 的账号和积分。' : '已安装，点这里确认 Qoder 登录。',
+    qwenwork:
+      (setup.desktop_state === 'closed' ? '打开已安装的千问办公。' : '') +
+      '自动提交你输入的文字，使用桌面版当前账号的额度和权限。',
+  };
+  const rows = [...(setup.offices || []).map(o => ({id: o.id, label: o.name, name: useName(o.name),
+    line: details[o.id] || '使用这个应用自己的账号。', go: () => useOffice(o.id)})),
+    {id: 'chatgpt', name: ready.has('chatgpt') ? '用 ChatGPT' : '用 ChatGPT 登录', label: 'ChatGPT',
+      line: ready.has('chatgpt') ? '沿用本机登录，使用你的 ChatGPT 额度。' : '在浏览器里登录，不需要密钥。',
+      go: () => useOffice('chatgpt', '/setup/next')},
+    {id: 'key', name: '用自己的密钥', line: 'DeepSeek、通义千问、Kimi 等服务商或自定义地址。', go: () => { resetKeyForm(); keyForm = true; showNotice(); }}];
+  const pick = rows.find(row => row.id === primary) || rows.find(row => row.id === 'chatgpt');
+  if (setup.error && !rows.some(r => r.id === setup.error_for && (expanded || r === pick))) {
+    box.append(noticeLine('why', setup.error));
+  }
+  for (const r of checking ? [] : expanded ? [pick, ...rows.filter(row => row !== pick)] : [pick]) {
+    const failed = !!setup.error && setup.error_for === r.id && officeChecking !== r.id;
+    const active = !failed && !!setup.current && setup.current === r.label;
+    const looking = officeChecking === r.id;
+    const suffix = active ? '　·　当前使用' : r === pick && ready.has(r.id) && !setup.choosing ? '　·　推荐' : '';
+    const option = choice(r.name + suffix, looking ? '正在确认连接…' : failed ? setup.error : r.line, r.go, failed);
+    option.disabled = pending;
+    option.dataset.agent = r.id;
+    if (looking) option.setAttribute('aria-busy', 'true');
+    if (active) option.setAttribute('aria-current', 'true');
+    if (r === pick && !expanded) option.classList.add('suggested');
+    box.append(option);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'card-actions';
+  if (!pending && !setup.choosing) {
+    const more = button(moreModels ? '返回推荐' : '换一个', () => {
+      moreModels = !moreModels; showNotice();
+      box.querySelector('.choice')?.focus();
+    });
+    more.setAttribute('aria-expanded', String(moreModels));
+    actions.append(more);
+  }
+  if (!pending && (expanded || setup.error)) {
+    actions.append(button('重新扫描', () => useOffice('scan', '/setup/scan')));
+  }
+  if (!setup.choosing && !expanded && !pending && !checking) actions.append(button('看个示例', () => { sampleMode = 0; showNotice(); }));
+  if (setup.choosing && !confirmDisconnect) actions.append(button('关闭', closeModelSettings));
+  if (actions.childElementCount) box.append(actions);
 }
 // 模型设置 in the menu: the same first card, over a model that already works. Closing it changes nothing.
 window.chooseModel = async () => {
-  keyForm = false;
-  try { setSetup(await api('/setup/choose', {})); } catch {}
+  if (keyChecking || officeChecking) return;
+  const revision = ++connectionRevision;
+  moreModels = false; confirmDisconnect = false; resetKeyForm();
+  try {
+    const next = await api('/setup/choose', {});
+    if (revision !== connectionRevision) return;
+    setSetup(next);
+  } catch {}
   window.setOpen(true);
 };
 async function closeModelSettings() {
-  keyForm = false;
-  try { setSetup(await api('/setup/close', {})); } catch {}
+  if (keyChecking) return;
+  const revision = ++connectionRevision;
+  officeChecking = ''; confirmDisconnect = false; resetKeyForm();
+  try {
+    moreModels = false;
+    const next = await api('/setup/close', {});
+    if (revision === connectionRevision) setSetup(next);
+  } catch {}
 }
 function noticeLine(cls, text) { const el = document.createElement('div'); el.className = cls; el.textContent = text; return el; }
 function showNotice() {
@@ -900,7 +1088,7 @@ function showNotice() {
   const permission = !canMove ? 'accessibility' : !canRead ? 'screen' : null;
   const stale = !!permission && !!permissionAsked[permission] && Date.now() - permissionAsked[permission] > STALE_AFTER
     && (permission === 'accessibility' || permissionState.screen === 'off');
-  const key = JSON.stringify([permission, stale, repaired, !!permissionAsked.screen, permissionState, pending ? setup : null, update, busy, keyForm, keyChecking, officeChecking]);
+  const key = JSON.stringify([permission, stale, repaired, !!permissionAsked.screen, permissionState, pending ? setup : null, update, busy, keyForm, keyChecking, officeChecking, keyHint, sampleMode, moreModels]);
   if (key === noticeKey) return;
   noticeKey = key;
   box.replaceChildren();
@@ -955,8 +1143,8 @@ function showNotice() {
     if (setup.busy || words[1]) box.append(noticeLine('body', setup.busy ? named(words[3]) : words[1]));
     if (setup.error && !setup.busy) box.append(noticeLine(setup.step === 'office' ? 'body' : 'why', setup.error));
     if (!setup.busy) {
-      if (setup.step === 'office') actions.append(button('改用 ChatGPT 登录', () => api('/setup/login', {}).then(setSetup)));
-      actions.append(button(words[2], () => api('/setup/next', {}).then(setSetup), true));
+      if (setup.step === 'office') actions.append(button('换个账号', window.chooseModel));
+      actions.append(button(officeChecking ? '正在检查…' : words[2], () => useOffice(setup.office || 'chatgpt', '/setup/next'), true));
       box.append(actions);
     }
     else if (setup.step === 'login') {
@@ -1001,35 +1189,40 @@ function showNotice() {
     box.append(actions);
   }
 }
-// Pick a service, paste its key, done: pasting checks and saves by itself. A key's shape picks the service when it can tell.
-function guessService(key) {
-  if (/^[0-9a-f]{32}\.[A-Za-z0-9]{16}$/.test(key)) return 'glm';
-  if (/^sk-[A-Za-z0-9]{40,}$/.test(key)) return 'kimi';
-  return '';
+// The chosen service is the only destination. Pasting never submits a key.
+function resetKeyForm(service = '') {
+  keyDraft = {service, key: '', base_url: '', model: ''};
+  keyHint = ''; keyForm = !!service; noticeKey = '';
+  if (setup) setup = {...setup, error: '', models: []};
 }
 async function saveKey() {
-  if (!keyDraft.key.trim() || keyChecking) return;
+  if (keyChecking) return;
+  const custom = keyDraft.service === 'custom';
+  keyHint = custom && !keyDraft.base_url ? '请先填写服务地址。' : !keyDraft.key ? '请先粘贴密钥。' : /\s/.test(keyDraft.key) ? '密钥中有空格或换行，请重新复制。' : '';
+  if (keyHint) { showNotice(); return; }
   keyChecking = true; showNotice();
   try {
-    const next = await api('/setup/key', keyDraft);
-    if (next.step === 'ready' || next.busy) { keyForm = false; keyDraft = { service: '', key: '', base_url: '', model: '' }; }
+    const next = await api('/setup/key', {...keyDraft});
+    if (!next?.step) throw Error('setup');
+    if (next.step === 'ready' || next.busy || ['install','update'].includes(next.step)) resetKeyForm();
     else if (next.models?.length && !next.models.includes(keyDraft.model)) keyDraft.model = '';
-    setup = next;
-  } catch {}
-  keyChecking = false; showNotice();
+    setSetup(next);
+  } catch { keyHint = '没收到验证结果，请检查连接后重试。'; }
+  finally { keyChecking = false; showNotice(); }
 }
 function showKeyForm(box, actions) {
   const services = setup.services || [];
   if (!services.some((s) => s.id === keyDraft.service)) keyDraft.service = setup.service || services[0]?.id || '';
   const chosen = services.find((s) => s.id === keyDraft.service) || {};
   const custom = keyDraft.service === 'custom';
-  box.append(noticeLine('title', '用你自己的模型 key'), noticeLine('body', custom
-    ? '任何支持 OpenAI Responses 接口的服务商或中转站都行。填地址和 key，Tako 会列出能用的模型。'
-    : `选一家，粘贴它的 API key，Tako 会自己核对。按那一家的价格计费，key 只存在这台 ${computerName} 上。`));
+  box.append(noticeLine('title', '用你已有的账号'), noticeLine('body', custom
+    ? '仅填写你信任的地址。点击验证会将密钥交给该服务并查询模型。'
+    : '只向你选的服务商验证，按它的价格计费。'));
   const chips = document.createElement('div');
   chips.className = 'chips';
   for (const s of services) {
-    const chip = button(s.name, () => { keyDraft.service = s.id; noticeKey = ''; showNotice(); });
+    const chip = button(s.name, () => { if (!keyChecking && s.id !== keyDraft.service) { resetKeyForm(s.id); showNotice(); } });
+    chip.disabled = keyChecking;
     if (s.id === keyDraft.service) chip.className = 'on';
     chips.append(chip);
   }
@@ -1037,54 +1230,70 @@ function showKeyForm(box, actions) {
     const input = document.createElement('input');
     input.type = type; input.placeholder = placeholder; input.autocomplete = 'off'; input.spellcheck = false;
     input.value = keyDraft[name]; input.disabled = keyChecking;
-    input.oninput = () => { keyDraft[name] = input.value.trim(); };
+    input.oninput = () => {
+      keyDraft[name] = input.value.trim();
+      if (name !== 'model') {
+        keyDraft.model = ''; setup.models = [];
+        box.querySelector('select')?.remove();
+        box.querySelector('input[placeholder="模型名"]')?.remove();
+      }
+      box.querySelector('.why')?.remove(); keyHint = ''; noticeKey = '';
+    };
     input.onkeydown = (e) => { if (e.key === 'Enter') saveKey(); };
     return input;
   };
   box.append(chips);
   if (custom) box.append(field('地址，比如 https://api.example.com/v1', 'base_url'));
-  const input = field(`粘贴 ${custom ? '' : (chosen.name || '') + ' 的 '}API key`, 'key', 'password');
-  input.onpaste = () => setTimeout(() => {
-    keyDraft.key = input.value.trim();
-    const guess = guessService(keyDraft.key);
-    if (!custom && guess && services.some((s) => s.id === guess)) keyDraft.service = guess;
-    saveKey();
-  });
+  const input = field(`粘贴 ${custom ? '' : (chosen.name || '') + ' 的 '}密钥`, 'key', 'password');
   box.append(input);
-  if (custom && (setup.models?.length || keyDraft.model)) {
+  if (setup.models?.length || (custom && keyDraft.model)) {
     const models = setup.models || [];
     if (models.length) {
       const pick = document.createElement('select');
       pick.disabled = keyChecking;
       for (const m of ['', ...models]) { const o = document.createElement('option'); o.value = m; o.textContent = m || '选一个模型（要能看图）'; pick.append(o); }
       pick.value = models.includes(keyDraft.model) ? keyDraft.model : '';
-      pick.onchange = () => { keyDraft.model = pick.value; if (pick.value) saveKey(); };
+      pick.onchange = () => { keyDraft.model = pick.value; };
       box.append(pick);
     } else box.append(field('模型名', 'model'));
   } else if (custom && setup.error && !setup.models?.length && /模型名/.test(setup.error)) box.append(field('模型名', 'model'));
   if (!custom) {
-    const get = noticeLine('get', `还没有 ${chosen.name || ''} 的 key？去创建一个 →`);
+    const get = noticeLine('get', `还没有 ${chosen.name || ''} 的密钥？去创建一个 →`);
     get.onclick = () => { if (native) native.postMessage({ openURL: chosen.page }); else window.open(chosen.page); };
     box.append(get);
   }
   if (keyChecking) box.append(noticeLine('body', '核对中…'));
-  else if (setup.error) box.append(noticeLine('why', setup.error));
-  const back = setup.step === 'key' ? () => api('/setup/login', {}).then(setSetup) : () => { keyForm = false; showNotice(); };
-  actions.append(button('← 返回', back));
-  const save = button('保存', saveKey, true);
+  else if (keyHint || (setup.error && (!setup.error_for || setup.error_for === 'key'))) box.append(noticeLine('why', keyHint || setup.error));
+  const back = button('← 返回', () => {
+    if (keyChecking) return;
+    resetKeyForm();
+    if (setup.step === 'key') api('/setup/choose', {}).then(setSetup).catch(() => { keyHint = '暂时无法返回，请重试。'; showNotice(); });
+    else showNotice();
+  });
+  back.disabled = keyChecking; actions.append(back);
+  const save = button('验证并保存', saveKey, true);
   save.disabled = keyChecking;
   actions.append(save);
   box.append(actions);
   if (!keyChecking && !keyDraft.key && !custom) setTimeout(() => input.focus());
 }
 // Which service the owner's key is for ('' with a ChatGPT login), told to the goo: a DeepSeek key puts on the little whale.
-let gooService = null;
+let gooService = null, textOnly = false;
+function textOnlyNotice() {
+  showError('千问办公仅接收文字。要处理文件或圈选内容，请先切换 AI。', true);
+  window.setOpen(true);
+}
 // A new install has no model yet and nobody has told its owner the panel exists: it opens once by itself, on the step that is missing.
 let askedToOpen = false;
 function setSetup(next) {
   const waiting = (s) => !!s && s.step !== 'ready' && !s.choosing;
   if (waiting(next) && !askedToOpen) { askedToOpen = true; native?.postMessage({ needsSetup: true }); }
-  setup = next; showNotice();
+  if (next?.step === 'ready') {
+    moreModels = false;
+    textOnly = next.service === 'qwenwork';
+    $('add').hidden = textOnly;
+  }
+  setup = next; scheduleSetup(); showNotice();
   if (!['ready', 'key', 'login'].includes(next?.step)) return;
   const service = next.service || '';
   if (service !== gooService) { gooService = service; native?.postMessage({ service }); }
@@ -1097,15 +1306,38 @@ async function checkStatistics() {
     if (seen.can) native?.postMessage({ statistics: seen.on });
   } catch { setTimeout(checkStatistics, 5000); }
 }
+function scheduleSetup() {
+  clearTimeout(setupTimer);
+  setupTimer = setTimeout(checkSetup, setup?.step === 'ready' ? 60000 : setup?.busy || setup?.scanning ? 350 : setup?.connecting ? 800 : 2000);
+}
 async function checkSetup() {
-  try { setSetup(await api('/setup')); } catch {}
-  setTimeout(checkSetup, setup && setup.step === 'ready' ? 60000 : 2000);
+  const previous = setup, revision = connectionRevision;
+  const idle = () => !keyChecking && !keyForm && setup?.step !== 'key' && !officeChecking && previous === setup && revision === connectionRevision;
+  try {
+    if (!idle()) return;
+    const fresh = await api('/setup');
+    if (idle() && fresh?.step) setSetup(fresh);
+  } catch {} finally { scheduleSetup(); }
 }
 
+let stateTimer, readingState = false, statePending = false;
 async function tick() {
-  try { show(await api(`/state?after=${seen}`)); } catch { setText($('tick'), '连接中断'); }
-  setTimeout(tick, busy ? 250 : 1200);
+  clearTimeout(stateTimer);
+  if (readingState) { statePending = true; return; }
+  readingState = true;
+  try {
+    const state = await api(`/state?after=${seen}`);
+    if (!statePending) {
+      const previous = gen;
+      show(state);
+      if (onWindows && previous !== null && previous !== gen) statePending = true;
+    }
+  } catch { setText($('tick'), '连接中断'); }
+  readingState = false;
+  stateTimer = setTimeout(tick, statePending ? 0 : busy ? 250 : 1200);
+  statePending = false;
 }
+if (onWindows) window.refreshTarget = tick;
 tick();
 checkSetup();
 checkStatistics();
@@ -1130,7 +1362,7 @@ function fileTile(tile, name) {
   tile.prepend(kind, label);
 }
 function attachmentTile(path) {
-  const name = path.split('/').pop();
+  const name = baseName(path);
   const tile = document.createElement('div');
   tile.title = path;
   tile.onclick = () => native?.postMessage({ openFile: path });
@@ -1209,6 +1441,7 @@ function showAttached() {
   updateSend();
 }
 window.addPoint = (p) => {
+  if (textOnly) { textOnlyNotice(); native?.postMessage({ unpoint: p.n }); return; }
   points = [...points.filter((q) => q.n !== p.n), p];
   learn('point');
   showAttached();
@@ -1218,8 +1451,15 @@ window.addPoint = (p) => {
 // Holding ⌃ on the window: the box says what a press there does.
 window.setAiming = (on) => { $('say').placeholder = on ? '点一下圈住它，拖一下圈一片，拖过字就选字…' : '跟 Tako 说…'; };
 window.dropPoint = (n) => { points = points.filter((q) => q.n !== n); showAttached(); };
-window.addFiles = async (paths) => {
+window.addFiles = async (paths, intended = activeContext) => {
+  if (textOnly) { textOnlyNotice(); return; }
   await api('/offer', { paths });
+  if (onWindows && intended !== activeContext) {
+    // Picking a file and reading a pasted image can outlive a tab change.
+    const draft = unsent.get(intended);
+    rememberDraft(intended, draft?.text || '', [...new Set([...(draft?.files || []), ...paths])], draft?.marks || []);
+    return;
+  }
   attachments = [...new Set([...attachments, ...paths])];
   learn('file');
   showAttached();
@@ -1244,20 +1484,24 @@ $('say').addEventListener('paste', (e) => {
   const images = [...e.clipboardData.files].filter((file) => file.type.startsWith('image/'));
   if (!images.length) return;
   e.preventDefault();
+  if (textOnly) { textOnlyNotice(); return; }
+  const intended = activeContext;
   images.forEach((file) => {
     const reader = new FileReader();
     reader.onload = async () => {
       const r = await api('/upload', { name: file.name || 'paste.png', data: reader.result.split(',')[1] });
-      window.addFiles([r.path]);
+      if (r.path) await window.addFiles([r.path], intended);
     };
     reader.readAsDataURL(file);
   });
 });
 $('f').onsubmit = async (e) => {
   e.preventDefault();
-  if (busy && !$('say').value.trim()) { await api('/stop', {}); return; }
+  if (busy && !$('say').value.trim() && !attachments.length && !points.length) { await api('/stop', onWindows ? {gen} : {}); return; }
   const text = $('say').value.trim();
   if (!text && !attachments.length && !points.length) return;
+  if (textOnly && (attachments.length || points.length)) { textOnlyNotice(); return; }
+  const targetContext = activeContext, requestGeneration = gen;
   const files = attachments, pointed = [...points].sort((a, b) => a.n - b.n);
   $('say').value = '';
   attachments = [];
@@ -1267,16 +1511,24 @@ $('f').onsubmit = async (e) => {
   grow();
   showError('');
   try {
-    await api('/ask', { text, files, points: pointed });
+    const response = await api('/ask', { text, files, points: pointed, ...(onWindows ? {gen: requestGeneration} : {}) });
+    if (onWindows && !response.ok) throw new Error(response.error || '窗口刚切换，原草稿已保留。');
     learn('ask');
     mayOweRing(text, pointed);
-  } catch {
-    // Never lose what the owner wrote: it goes back in the box.
-    $('say').value = text; attachments = files; points = pointed; showAttached(); grow();
-    showError('没发出去，Tako 的后台刚才断了一下，再按一次试试。', true);
+  } catch (error) {
+    // A late request must never move the draft into a different conversation.
+    if (onWindows && targetContext !== activeContext) {
+      const later = unsent.get(targetContext);
+      rememberDraft(targetContext, [text, later?.text].filter(Boolean).join('\n'),
+        [...new Set([...files, ...(later?.files || [])])], [...pointed, ...(later?.marks || [])]);
+    } else {
+      $('say').value = [text, $('say').value].filter(Boolean).join('\n');
+      attachments = [...new Set([...files, ...attachments])]; points = [...pointed, ...points]; showAttached(); grow();
+    }
+    showError(error.message?.includes('窗口') ? error.message : '没有提交，草稿已保留，稍后可重试。', true);
   }
 };
-$('add').onclick = () => { native?.postMessage({ pickFiles: true }); };
+$('add').onclick = () => { native?.postMessage(onWindows ? { pickFiles: true, context: activeContext } : { pickFiles: true }); };
 $('who').onclick = () => {
   if (!document.body.classList.contains('wechat')) return;
   $('picker').classList.toggle('show');
@@ -1298,7 +1550,7 @@ $('q').oninput = () => {
   }, 220);
 };
 addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || !opened) return;
+  if (e.key !== 'Escape' || !opened || e.isComposing || e.keyCode === 229) return;
   if (document.body.classList.contains('history')) hideHistory(); else window.setOpen(false);
 });
 layout();

@@ -1,12 +1,25 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType><TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms><EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable><ImplicitUsings>disable</ImplicitUsings><AssemblyName>Tako</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>../icon/TAKO.ico</ApplicationIcon>
+    <Product>Tako</Product>
+    <Version>0.3.23-preview.20261222</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <DisableTransitiveFrameworkReferenceDownloads>true</DisableTransitiveFrameworkReferenceDownloads>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <DebugType>none</DebugType><DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup><PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4314.35" /></ItemGroup>
+  <PropertyGroup Condition="'$(DesktopVerify)'=='true'">
+    <DefineConstants>$(DefineConstants);DESKTOP_VERIFY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(DesktopVerify)'=='true'">
+    <Compile Include="../tests/windows/DesktopCheck.cs" />
+    <Compile Include="../tests/windows/InteractionCheck.cs" />
+    <Compile Include="../tests/windows/AssistantCheck.cs" />
+  </ItemGroup>
 </Project>

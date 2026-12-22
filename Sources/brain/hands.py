@@ -89,9 +89,14 @@ class Hands:
         card["id"], card["job"] = secrets.token_hex(4), job
         card["future"] = self.loop.create_future()
         self.pending[card["id"]] = card
+        timing = getattr(job, "timing", None)
+        if timing:
+            timing.change("approval", 1)
         try:
             return await card["future"]
         finally:
+            if timing:
+                timing.change("approval", -1)
             self.pending.pop(card["id"], None)
 
     def _dismiss_cards(self, job):
@@ -111,8 +116,20 @@ class Hands:
         self.waiting[request] = future
         self.outbox.put({"id": request, "command": command, "expires": time.time() + timeout, **{k: v for k, v in args.items() if v is not None}})
         try:
-            return await asyncio.wait_for(future, timeout)
+            start = time.monotonic()
+            result = await asyncio.wait_for(future, timeout)
+            if sys.platform == "win32" and self.feedback.measuring and command in {"resolve", "look", "fill", "step", "titles", "previewFile"}:
+                total = round(1000 * (time.monotonic() - start))
+                native = min(total, max(0, int(result.pop("_native_ms", 0))))
+                raw = result.pop("_stages", {})
+                keys = ("dispatch", "locate", "field", "check", "write", "focus", "readback", "identity", "verify")
+                stages = {key + "_ms": min(native, max(0, raw[key])) for key in keys if type(raw.get(key)) is int}
+                note_metric(kind="windows", action=command, ms=total, native_ms=native, wait_ms=total-native, **stages,
+                            result="ok" if result.get("ok") else fb.failure_kind(result.get("error")))
+            return result
         except asyncio.TimeoutError:
+            if sys.platform == "win32" and self.feedback.measuring and command in {"resolve", "look", "fill", "step", "titles", "previewFile"}:
+                note_metric(kind="windows", action=command, ms=round(timeout * 1000), result="timeout")
             return {"ok": False, "noAnswer": True, "error": "TAKO 那边没有回应"}
         finally:
             self.waiting.pop(request, None)
@@ -188,7 +205,7 @@ class Hands:
             return
         job.hands_on = {"id": found, "app": window.get("app"), "bundle": window.get("bundle")}
         if job.chat:
-            self.worked[f"window:{window.get('bundle')}:{found}"] = job.chat
+            self.worked[f"window:{window.get('bundle')}:{window.get('seat') or found}"] = job.chat
         if not job.following:
             job.following = True
             self._later(self._follow_hands(job))
@@ -297,9 +314,11 @@ class Hands:
         return f"（系统提示，不是 {OWNER} 说的：还排着：{waiting}，TA切过去就自动放。下面这句话如果是不要了，调 fill_input 传 cancel:true（带 chat 只取消给那个人的）；给同一个地方再调 fill_input 会换掉排着的那条。）\n"
 
     def native_done(self, request, result):
-        future = self.waiting.get(request)
-        if future and not future.done():
-            self.loop.call_soon_threadsafe(future.set_result, result)
+        def finish():
+            future = self.waiting.get(request)
+            if future and not future.done():
+                future.set_result(result)
+        self.loop.call_soon_threadsafe(finish)
 
     @staticmethod
     def _reply(text, image=None, ok=True):
@@ -341,6 +360,11 @@ class Hands:
         job.call_waiting = None
         job.tools_running += 1
         job.status = "working"
+        timing = getattr(job, "timing", None)
+        phase = "window" if name in {"look_at_window", "list_windows", "fill_input", "operate_window"} else "tool"
+        if timing:
+            timing.change(phase, 1)
+            timing.reads += int(name == "look_at_window")
         try:
             result = self._once_is_enough(await self._run_tool(name, args, job), job, name)
             job.trail.append(f"{name}:{'ok' if result.get('success', True) else 'failed'}")
@@ -350,6 +374,8 @@ class Hands:
             self.feedback.error(f"tool.{name}", exc)
             return self._reply(f"这一步出错了（{type(exc).__name__}），没有做成。", ok=False)
         finally:
+            if timing:
+                timing.change(phase, -1)
             job.tools_running -= 1
             # A tool can outlive its turn when the owner stops it, and it must not bring the busy state back.
             if not job.tools_running and job.status == "working":
@@ -358,6 +384,8 @@ class Hands:
     async def _run_tool(self, name, args, job):
         # Tied to where it was asked: the goo may be on another window by now.
         window = str(args.get("window") or "") or job.window_id
+        if sys.platform == "win32" and not window and name in {"look_at_window", "operate_window", "fill_input"}:
+            return self._reply("任务没有绑定可用的窗口。需要其他窗口时先查看窗口列表，无法确认时请保留草稿。", ok=False)
         if name == "list_windows":
             result = await self.native("windows")
             lines = [f"{w['id']}｜{w['app']}｜{w['title']}" + ("｜TAKO 粘在这里" if w.get("stuck") else "") for w in result.get("windows", [])]
@@ -410,7 +438,10 @@ class Hands:
             lines.append(result["note"])
         if result.get("imageScale", 1) != 1:
             lines.append(f"截图比例：1 个窗口坐标点 = {result['imageScale']:.3f} 像素")
-        if document := result.get("document") or await asyncio.to_thread(file_in_title, result.get("title")):
+        document = result.get("document")
+        if not document and sys.platform != "win32":
+            document = await asyncio.to_thread(file_in_title, result.get("title"))
+        if document:
             lines.append(f"文件：{document}")
         if result.get("elements"):
             lines.append("可以按的元素（编号 角色 名称 (x,y,宽,高)，编号到下次看窗口前有效）：\n" + str(result["elements"])[:14000])
@@ -421,10 +452,18 @@ class Hands:
         return self._reply("\n".join(lines), result.get("image"))
 
     async def _look_at_file(self, path, first):
-        try:
-            pages = await asyncio.to_thread(file_pictures, path, max(1, first))
-        except (OSError, subprocess.SubprocessError) as exc:
-            return self._reply(f"这个文件转不成图片（{type(exc).__name__}），先读它的内容。", ok=False)
+        if sys.platform == "win32" and Path(path).suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".pdf"}:
+            preview = await self.native("previewFile", path=str(path), page=max(1, first), timeout=15)
+            if preview.get("image"):
+                return self._reply("文件预览，第 %d 页。" % max(1, first), preview["image"])
+            pages = preview.get("pages")
+            if not pages:
+                return self._reply(preview.get("error") or "没有读到图片或 PDF。", ok=False)
+        else:
+            try:
+                pages = await asyncio.to_thread(file_pictures, path, max(1, first))
+            except (OSError, subprocess.SubprocessError) as exc:
+                return self._reply(f"这个文件转不成图片（{type(exc).__name__}），先读它的内容。", ok=False)
         if not pages:
             return self._reply("这个文件转不成图片，或者已经没有更多页了。先读它的内容。", ok=False)
         said = f"{Path(path).name}：从第 {max(1, first)} 页起的 {len(pages)} 页。一次最多 6 页，后面还有就把 first 往后传。"
@@ -706,7 +745,7 @@ class Hands:
                 return {"ok": False, "error": f"微信里有几个「{chat}」：{'、'.join(others[:5])}。问 {OWNER} 是哪一个，再填，chat 写全名"}
         why = None
         # A web page fills from inside, in the background, whatever editor it uses: nothing to wait for (Joe 2026-11-04).
-        if job and not chat:
+        if job and not chat and sys.platform != "win32":
             shown = await self.native("resolve", window=window)
             if shown.get("ok") and shown.get("bundle") in webfill.BROWSERS:
                 self._hands_on(job, shown)
@@ -719,7 +758,10 @@ class Hands:
                 result, why = await self._fill_page(text, field, shown, str(shown.get("id") or window or ""))
                 if result is not None:
                     return result
-        result = await self._place(text, files, window, chat, job)
+        if field and sys.platform == "win32":
+            result = await self._place(text, files, window, chat, job, field)
+        else:
+            result = await self._place(text, files, window, chat, job)
         if job and result.get("needsFront"):
             result = self._hold_fill(key, text, files, WECHAT if result.get("bundle") == WECHAT else str(result.get("id") or window or ""), chat, job, result.get("app") or "那个窗口", result.get("why"))
         if why:  # the model hears why the page's own way was missed, and can tell the owner the one thing that turns it on
@@ -727,9 +769,15 @@ class Hands:
             result = {**result, told: f"{result.get(told) or ''}（网页里的后台填法没用上：{why}）"}
         return result
 
-    async def _place(self, text, files, window, chat, job):
+    async def _place(self, text, files, window, chat, job, field=None):
         """WeChat must be showing the conversation this was written for, checked again every time: the owner may have moved on since it was asked."""
         hand = self.native if job else lambda command, **args: self._unless_needs_front(None, command, **args)
+        if sys.platform == "win32" and not chat:
+            # A live ID is already pinned. The native writer resolves it and
+            # checks the heading again immediately before changing the value.
+            source = (job.window if job else self.window) or {}
+            if window and source.get("id") == window and source.get("bundle", "").startswith("windows:"):
+                return await hand("fill", timeout=15, text=text, files=list(files), window=window, field=field)
         shown = await self.native("resolve", window=window or (WECHAT if chat else None))
         # A chat is a WeChat chat, whichever window it was asked in. Left to the job's own window, the file goes into the document.
         if chat and shown.get("bundle") != WECHAT:
@@ -737,11 +785,19 @@ class Hands:
         if not shown.get("ok"):
             return shown
         window = str(shown.get("id") or "") or window
-        if not job:
+        if not job and sys.platform != "win32":
             await self.native("bringForward", window=window)
         self._hands_on(job, shown)
         asked = job.chat if job else self.chat
         waiting = {"needsFront": True, "app": shown.get("app"), "bundle": shown.get("bundle"), "id": shown.get("id")}
+        if sys.platform == "win32" and shown.get("bundle") == WECHAT:
+            # A Windows UIA heading is not OCR. Never fuzzy-match a sibling chat.
+            heading = await self.native("titles", timeout=6, window=window)
+            lines = heading.get("lines") or []
+            target = str(chat or (asked or {}).get("name") or "").strip()
+            if not target or lines != [target]:
+                return {"ok": False, "error": "微信对话无法准确核对，已保留草稿，没有填入。"}
+            return await hand("fill", timeout=15, text=text, files=list(files), window=window, expectedChat=target, field=field)
         if shown.get("bundle") == WECHAT:
             want = chat or ((asked or {}).get("name") if (asked or {}).get("kind", "wechat") != "window" and (job or shown.get("stuck")) else None)
             # Without the optional reader no draft belongs to a chat: it goes where the owner is looking, and nothing is sent.
@@ -769,7 +825,8 @@ class Hands:
                     else:
                         if await asyncio.to_thread(self._could_be_someone_else, seen, want):
                             return {"ok": False, "error": f"微信标题读到的是「{(seen or ['看不清'])[0]}」，对不上「{want}」，没有填。要是 {OWNER} 说开着的就是它，look_at_window 看一眼，对就不传 chat 再填"}
-        result = await hand("fill", timeout=20, text=text, files=list(files), window=window)
+        options = {"field": field} if field else {}
+        result = await hand("fill", timeout=20, text=text, files=list(files), window=window, **options)
         if result.get("needsFront"):
             return {**result, **waiting}
         if result.get("ok") and shown.get("bundle") == WECHAT and asked and (not chat or same_chat(chat, asked["name"])):

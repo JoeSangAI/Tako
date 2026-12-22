@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from concurrent.futures import Future
 import datetime
 import os
 import platform
@@ -73,7 +74,7 @@ def merge_into(source, target):
     with contextlib.suppress(OSError):
         source.rmdir()
     return moved
-from turns import Turns
+from turns import Turns, Job
 
 
 class Companion(Chats, Turns, Hands, Lectures, Agents):
@@ -179,6 +180,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         status = job.status if job else self.status
         partial = job.partial if job else ""
         return {"chat": self.chat and self.chat["name"], "status": status, "error": self.error,
+                **({"context": str((self.chat or {}).get("username") or "")} if sys.platform=="win32" else {}),
                 "gen": self.generation, "events": self.events[after:],
                 "kind": self.chat.get("kind", "wechat") if self.chat else "", "app": (self.window or {}).get("app", ""),
                 "greeting": (self.chat or {}).get("greeting", ""),
@@ -192,10 +194,11 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
 
     def shared(self, path):
         """A file the panel may show: it came from the owner, or the conversation itself names it."""
-        if path in self.offered or os.path.realpath(path).startswith(os.path.realpath(INBOX) + "/"):
+        if path in self.offered or os.path.realpath(path).startswith(os.path.realpath(INBOX) + os.sep):
             return True
         groups = [self.events, *(s["events"] for s in self.saved.values())]
-        return any(path in event["text"] or path in unquote(event["text"]) for group in groups for event in group)
+        paths = (path, Path(path).as_posix()) if os.name == "nt" else (path,)
+        return any(name in event["text"] or name in unquote(event["text"]) for group in groups for event in group for name in paths)
 
     # ---- the history and Tako's folder ----
     def history(self, find="", days=None):
@@ -247,21 +250,50 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
 
     async def start_over(self):
         """Codex's login or settings just changed under the running server: a new one reads them. `_alive` brings it back."""
-        await self.runtime.close()
+        async with self.reviving:
+            if not self.active:
+                await self.runtime.close()
         await self.warm()
 
-    def ask(self, text, files=(), points=()):
-        # On the loop, in the order things arrived: a sentence right after sticking to a window belongs to that window.
-        self.submit(self._ask(text, list(files), list(points)))
+    def ask(self, text, files=(), points=(), generation=None):
+        # Recheck on the same loop that changes the target. The HTTP handler
+        # only waits for acceptance, never for the model or an approval.
+        accepted = Future() if generation is not None else None
+        self.submit(self._ask(text, list(files), list(points), generation, accepted))
+        if accepted is None:
+            return True
+        try:
+            return accepted.result(timeout=5)
+        except TimeoutError:
+            if accepted.cancel():
+                return False
+            return accepted.result()
 
-    async def _ask(self, text, files, points=()):
+    async def panel_fill(self, text, files, window, chat, generation):
+        if generation is not None and generation != self.generation:
+            return {"ok": False, "error": "窗口已经切换，草稿没有填入。"}
+        if not window and not chat:
+            window = (self.window or {}).get("id")
+            if not window:
+                return {"ok": False, "error": "还没有选中要填入的窗口。"}
+        return await self.fill(text, files, window, chat)
+
+    async def _ask(self, text, files, points=(), generation=None, accepted=None):
         await self.settle_chat()
+        if accepted is not None:
+            if not accepted.set_running_or_notify_cancel():
+                return
+            current = generation == self.generation
+            accepted.set_result(current)
+            if not current:
+                return
+        where = (self.chat, self.events, self.window)
         reply = None if files or points else greet.secret(text)
         if reply:
             self.add("owner", text)
             self.add("tako", reply)
             return
-        names = "".join(f"\n[{Path(f).name}](</{f.lstrip('/')}>)" for f in files)
+        names = "".join(f"\n[{Path(f).name}](</{Path(f).as_posix().lstrip('/')}>)" for f in files)
         circled = "　".join(f"{chr(0x2460 + int(p.get('n') or 1) - 1)} {point_label(p)}" for p in points)
         self.add("owner", text + names + (f"\n\n{circled}" if circled else ""))
         self.said = [*self.said, (secrets.token_hex(8), text)][-50:]
@@ -272,9 +304,13 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         self.last_spoke[here] = time.time()
         self.held.pop(here, None)  # They said something else: that comes first, and it decides what is still wanted.
         self.picked_up.pop(here, None)
-        words = self._waiting_fill_note() + text
+        text_only = (office.current() or {}).get("id") == "qwenwork"
+        words = text if text_only else self._waiting_fill_note() + text
         if files or points or not await self._steer(words):
-            await self.turn(words, attachments=files, where=(self.chat, self.events, self.window), points=points)
+            job = Job(*where)
+            if text_only:
+                job.panel_text = text
+            await self.turn(words, attachments=files, where=where, points=points, job=job)
 
 
 async def main():

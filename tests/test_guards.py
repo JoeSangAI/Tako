@@ -955,6 +955,15 @@ class AnOfficeAgentsOwnTools(unittest.TestCase):
         self.assertIn("--setting-sources", argv)
 
     def test_qoder_keeps_only_the_search_and_a_throwaway_thread_nothing(self):
+        from unittest.mock import patch
+        # Check the arguments independently of a developer's local installation.
+        # The peer is never launched. A missing installation must fail closed.
+        with patch.object(self.office, "_qoder_cli", return_value=None):
+            with self.assertRaisesRegex(self.office.RuntimeErrorCode, "agent_missing"):
+                self.office.command({"id": "qoder"}, tools=True)
+        peer = ROOT / "tests/fake_acp.py"
+        self.assertTrue(peer.is_file())
+        self.enterContext(patch.object(self.office, "_qoder_cli", return_value=peer))
         argv, _, _ = self.office.command({"id": "qoder"}, tools=True)
         self.assertEqual(argv[argv.index("--tools") + 1:], ["WebSearch"])
         argv, _, _ = self.office.command({"id": "qoder"}, tools=False)
