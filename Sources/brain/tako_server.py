@@ -23,6 +23,7 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -321,19 +322,48 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
 
     async def start_over(self):
         """Codex's login or settings just changed under the running server: a new one reads them. `_alive` brings it back."""
-        await self.runtime.close()
+        async with self.reviving:
+            if not self.active:
+                await self.runtime.close()
         await self.warm()
 
-    def ask(self, text, files=(), points=(), shown=None):
-        # On the loop, in the order things arrived: a sentence right after sticking to a window belongs to that window.
-        self.submit(self._ask(text, list(files), list(points), asked_at=time.time(), shown=shown))
+    def ask(self, text, files=(), points=(), shown=None, *, generation=None):
+        # HTTP waits for admission on the same event loop as chat changes, never for the model.
+        accepted = Future() if generation is not None else None
+        self.submit(self._ask(text, list(files), list(points), asked_at=time.time(), shown=shown,
+                              generation=generation, accepted=accepted))
+        if accepted is None:
+            return True
+        try:
+            return accepted.result(timeout=4)
+        except TimeoutError:
+            if accepted.cancel():
+                return False
+            return accepted.result()
 
-    async def _ask(self, text, files, points=(), asked_at=None, shown=None):
-        """`shown`: the key of the chat the panel showed when the owner pressed send. Said without a panel (an agent, a test), the chat is read again here."""
+    async def _ask(self, text, files, points=(), asked_at=None, shown=None, *, generation=None, accepted=None):
+        """New panels identify a particular view, even with multiple windows showing the same title."""
         asked_at = time.time() if asked_at is None else asked_at
-        if shown is None:
+        if accepted is not None:
+            # A short, still-pending header refresh often confirms the same chat.
+            # Don't move an old draft into the next one or reattach a stale window.
+            until = time.monotonic() + 3.1
+            while self.looking_since and self.generation == generation and time.monotonic() < until:
+                await asyncio.sleep(.04)
+            if not accepted.set_running_or_notify_cancel():
+                return
+            valid = (type(generation) is int and generation == self.generation and not self.looking_since
+                     and shown == (self.chat or {}).get("username", ""))
+            accepted.set_result(valid)
+            if not valid:
+                return
+            unknown = bool((self.chat or {}).get("unknown"))
+        elif shown is None:
             await self.settle_chat()
-        elif await self.chat_shown(shown):
+            unknown = False
+        else:
+            unknown = await self.chat_shown(shown)
+        if unknown:
             self.add("note", "没认出这是哪段对话，先当作这个窗口里的事来做；要接着某段聊天，点上面选它再说。")
         if self.chat is None and not self.window:
             await self.desktop()
@@ -345,7 +375,8 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         names = "".join(f"\n[{Path(f).name}](</{f.lstrip('/')}>)" for f in files)
         circled = "　".join(f"{chr(0x2460 + int(p.get('n') or 1) - 1)} {point_label(p)}" for p in points)
         # Said while something here is under way and not yet answered: it joins that (`_join`), and the desktop bubble says so (side.html `asideNews`).
-        joined = any(job.events is self.events and not job.stopping and not job.answer for job in self.active)
+        text_only = (office.current() or {}).get("id") == "qwenwork"
+        joined = not text_only and any(job.events is self.events and not job.stopping and not job.answer for job in self.active)
         where = (self.chat, self.events, self.window)
         here = conversation_key(self.chat, self.events)
         event = self.add("owner", text + names + (f"\n\n{circled}" if circled else ""), **({"joined": True} if joined else {}))
@@ -361,16 +392,18 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
             self.keep_now()
             self._later(self.native("entrustedSync", **self.entrusted.native_state(), timeout=30))
             return
-        words = self._waiting_fill_note() + text
+        words = text if text_only else self._waiting_fill_note() + text
         # One window, one thing: words, files and rings said while something is under way here are more of it (`_join`), never a thing of their own behind it.
         async with self.joining.setdefault(here, asyncio.Lock()):
             correction_error = await self.memory.correct(text, event, here, where[0] or {})
             if correction_error or correction_error == "":
                 # Landed or not, the panel says which: the answer that follows comes from the model and proves neither.
                 self.add("note", correction_error or self.memory.receipt, where[1])
-            if await self._join(words, files, points, asked_at, where[1]):
+            if not text_only and await self._join(words, files, points, asked_at, where[1]):
                 return
             job = Job(*where)
+            if text_only:
+                job.panel_text = text
             job.by_owner = True  # their own words: the one kind of turn that may bring an app they name to the front
             self.active.append(job)  # from now on, what is said here joins this one
         await self.turn(words, attachments=files, where=where, job=job, points=points, asked_at=asked_at)

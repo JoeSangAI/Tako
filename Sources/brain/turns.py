@@ -12,7 +12,8 @@ import urllib.request
 from pathlib import Path
 
 import records
-from brain import current as current_brain
+from brain import current as current_brain, revision as brain_revision
+import desktop_ai
 import feedback as fb
 from file_access import protected_denial
 from memory_engine import desk_terminal
@@ -278,6 +279,12 @@ def too_old(exc):
 def plain_failure(exc):
     """What the owner reads in the panel when a turn fails. It may have done part of the work, so nothing is retried for them."""
     code = str(getattr(exc, "code", "") or "")
+    if blocked := office.selection_problem():
+        return blocked
+    if code == "account_changed":
+        return "当前连接与所选账号不符，任务没有提交。请打开模型设置重新确认。"
+    if code.startswith("desktop_"):
+        return desktop_ai.MESSAGES.get(code[8:], desktop_ai.MESSAGES["unavailable"])
     if isinstance(exc, asyncio.TimeoutError):
         return "这一轮太久没有动静，已停下。可能只做了一半，再说一次我接着看。"
     agent = office.current()
@@ -316,7 +323,9 @@ def plain_failure(exc):
 class Turns:
     async def warm(self):
         """Have the shared thread ready before the owner's first sentence. A thread of each conversation's own starts with that conversation; only the process is got ready."""
-        if PER_CONVERSATION:
+        if self.setup.discovery.first_use():
+            return
+        if PER_CONVERSATION or (office.current() or {}).get("id") == "qwenwork":
             with contextlib.suppress(Exception):
                 await self._alive()
             return
@@ -332,7 +341,8 @@ class Turns:
     # ---- which thread a conversation is on ----
     def _brain_for(self, key):
         """The standing thread of a conversation. Without `per_conversation_threads` every conversation maps to the same one: that is the whole difference."""
-        key = key if PER_CONVERSATION else ""
+        # The desktop assistant gets panel text only. Keep even opted-in shared local threads out of it.
+        key = key if PER_CONVERSATION or (office.current() or {}).get("id") == "qwenwork" else ""
         if key not in self.brains:
             # A new conversation thread owes this conversation what was said before it; the shared one only what the last run left behind.
             self.brains[key] = Brain(key, lost=True if PER_CONVERSATION else bool(self.saved))
@@ -364,7 +374,7 @@ class Turns:
         # Cheap local change checks; the model runs only for new traces, while idle.
         while True:
             await asyncio.sleep(5)
-            if self.active or self.keeping or self.setup.state().get("step") != "ready":
+            if self.active or self.keeping or (office.current() or {}).get("id") == "qwenwork" or self.setup.state().get("step") != "ready":
                 continue
             try:
                 await self.memory.refresh(self._reader, idle=lambda: not self.active and not self.keeping)
@@ -547,12 +557,47 @@ class Turns:
         if result.get('status')=='ok': return 'DeepSeek · '+mode+'（原文未改）\n'+result['text']
         return '未取得可核实的结果，已停止，未自动重试。'
 
+    async def _assistant_text(self, job, attachments):
+        """Only explicit panel text crosses this connection. No history, context, background agent or host tools."""
+        job.sealed = True
+        text = getattr(job, "panel_text", "")
+        if not job.by_owner or job.points or attachments or job.later or not text.strip():
+            raise RuntimeErrorCode("desktop_explicit_only")
+        await self._alive()
+        runtime = self.runtime
+        if not isinstance(runtime, desktop_ai.Runtime):
+            raise RuntimeErrorCode("desktop_unavailable")
+        brain = job.brain
+        if not brain.thread:
+            started = await runtime.start_thread("", owner_input=True)
+            brain.renew(started["thread"]["id"], job.asked_at)
+        job.thread = brain.thread
+        if job.stopping:
+            return ""
+        try:
+            if job.timing and job.timing.active["prepare"]:
+                job.timing.change("prepare", -1)
+            begun = await runtime.start_turn(job.thread, text, owner_input=True)
+            await self._running(job, job.thread, begun["turn"]["id"])
+            answer = await self._finish(job)
+            job.running = None
+            if job.stopping and brain.thread == job.thread:
+                self._leave_thread(brain)
+            return answer
+        except BaseException:
+            if brain.thread == job.thread:
+                self._leave_thread(brain)
+            raise
+
     async def _run(self, job, instruction, attachments):
         chat, events, window = job.chat, job.events, job.window
         began = time.time()
         output, work, before, kept, ended = None, None, {}, None, "出错"
         made = None
-        job.timing = fb.TurnTiming(current_brain().get("kind")) if self.feedback.active else None
+        if self.feedback.active:
+            choice = current_brain()
+            route = "qwenwork" if choice.get("kind") == "acp" and choice.get("agent") == "qwenwork" else choice.get("kind")
+            job.timing = fb.TurnTiming(route)
         try:
             # In a thread: on a new Mac this is what asks for the Desktop permission, and everything would wait for the answer.
             output = await asyncio.to_thread(make_output_dir, chat)
@@ -562,6 +607,21 @@ class Turns:
             prior_context = brain.lost, brain.told.copy()
             kept = await asyncio.to_thread(records.begin, conversation_key(chat, events), (chat or {}).get("name") or (window or {}).get("app"), instruction, output)
             job.record_id = kept
+            if office.selection_problem():
+                raise RuntimeErrorCode("agent_missing")
+            if (office.current() or {}).get("id") == "qwenwork":
+                answer = await self._assistant_text(job, attachments)
+                if job.stopping:
+                    ended = records.STOPPED
+                elif answer:
+                    job.answer, ended = answer, "答完了"
+                    self.add("tako", answer, events)
+                    self.entrusted.ladder.helped()
+                    self.feedback.count("job.finished")
+                    self.feedback.count("turn", time.time() - began)
+                else:
+                    self._say_failed(job, "千问办公未返回文字结果。")
+                return
             if job.by_owner and not os.environ.get('TAKO_HOME'):
                 local = await self._selection_route(job, attachments)
                 if local is not None:
@@ -827,6 +887,8 @@ class Turns:
 
     async def _reader(self, instructions, text, *, effort="medium", kind):
         """A throwaway thread with no tools and no network: it can only read what it is given and talk."""
+        if (office.current() or {}).get("id") == "qwenwork":
+            raise RuntimeErrorCode("desktop_explicit_only")
         await self._alive()
         began = time.time()
         runtime = self.runtime
@@ -909,7 +971,7 @@ class Turns:
     async def _alive(self):
         # A turn and a glance can both find the process gone: only one of them brings it back.
         async with self.reviving:
-            if not self.runtime.closed:
+            if not self.runtime.closed and getattr(self.runtime, "choice", None) == brain_revision():
                 return
             await self.runtime.close()
             self.runtime = brain_runtime(self.on_server_request)
@@ -919,6 +981,9 @@ class Turns:
                 brain.lost = brain.lost or bool(brain.thread)
                 brain.thread = None
             await self.runtime.start()
+            if self.runtime.choice != brain_revision():
+                await self.runtime.close()
+                raise RuntimeErrorCode("runtime_closed")
 
     async def _owner_thread(self):
         return await self.runtime.start_thread(
@@ -1046,6 +1111,11 @@ class Turns:
                         job.file_permission_reported = True
                         await self.native("filePermission", timeout=5)
                 if item.get("type") in ("agentMessage", "assistantMessage"):
+                    # Desktop clients may deliver the entire reply in a single event.
+                    if item.get("text"):
+                        job.first_text = job.first_text or time.time()
+                        if job.timing and job.timing.first is None:
+                            job.timing.first = time.monotonic() - job.timing.started
                     job.partial = ""
                     if item.get("phase") == "commentary":
                         aside = item.get("text") or aside
@@ -1088,6 +1158,8 @@ class Turns:
     async def _steer(self, job, words, files, points, asked_at):
         """Into the running turn: the words with their number in this thing, files as paths, pictures as pictures, rings as `pointed_at`.
         Where the turn may write was fixed when it started: a file handed over now that it may not write goes through the approval card (`Hands`)."""
+        if isinstance(self.runtime, desktop_ai.Runtime):
+            return False  # No steer or file inspection. Queue the next explicit turn in this conversation.
         thread, turn = job.running
         n = len(job.items) + 1
         images = [path for path in files if Path(path).suffix.lower() in IMAGE_SUFFIXES]
@@ -1144,8 +1216,10 @@ class Turns:
             with contextlib.suppress(Exception):
                 await self.runtime.interrupt(thread, turn)
 
-    async def stop(self):
+    async def stop(self, *, panel_generation=None):
         """Stops what the panel is showing. A job in another window goes on."""
+        if panel_generation is not None and (panel_generation != self.generation or self.looking_since):
+            return
         job = self._here()
         self._drop_fills(conversation_key(self.chat, self.events))
         if job:

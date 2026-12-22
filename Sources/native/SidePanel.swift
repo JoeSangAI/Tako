@@ -266,7 +266,7 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
             presentProduct(path, reveal: body["revealFile"] != nil)
         }
         if let spec = body["goTo"] as? String { goTo(spec, chat: body["chat"] as? String ?? "") }
-        if body["pickFiles"] != nil { pickFiles() }
+        if body["pickFiles"] != nil { pickFiles(context: body["context"] as? String) }
         if body["connectSources"] != nil { systemSources.connect() }  // the owner's own tap: only now may the system ask
         if let now = body["chooseFolder"] as? String { chooseFolder(from: now) }
         if let action = body["update"] as? String { updater.act(action) }

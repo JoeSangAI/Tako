@@ -60,7 +60,7 @@
 
 ## 安装与权限
 
-[**安装 Tako →**](https://joesang.me/tako/#install)　Apple 尚未公证，请按[安装指南](docs/CONFIG.md#安装与连接)使用脚本。已有可用的 Codex、WorkBuddy、Qoder 或千问办公登录时优先复用，也可以连接自己的模型密钥。模型费用和额度由所选服务商决定。还没账号？[先看改写示例](docs/CONFIG.md#免账号看示例)。
+[**安装 Tako →**](https://joesang.me/tako/#install)　Apple 尚未公证，请按[安装指南](docs/CONFIG.md#安装与连接)使用脚本。首次打开会检查本机登录，推荐一个可用的 AI。可以选 ChatGPT、WorkBuddy、Qoder CN、[千问办公桌面版](docs/CONFIG.md#安装与连接)（仅面板文字），也可以用自己的密钥。切换失败会保留原设置。还没账号？[先看改写示例](docs/CONFIG.md#免账号看示例)。
 
 **授权之前**　Tako 可以操作窗口、读本机文件和密钥配置、执行命令。任务所需的文字和截图可能发给你选的模型服务商。匿名使用统计默认开启，可关闭。请核对草稿和操作结果。
 

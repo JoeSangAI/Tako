@@ -1648,8 +1648,7 @@ class OfficeSessionRecords(unittest.TestCase):
         self.assertTrue(nested.is_symlink() and outside.exists() and own.exists())
 
     def test_other_office_agents_keep_their_own_project_layouts(self):
-        for agent, home in (("workbuddy", self.office.RUNTIME / "workbuddy-agent"), ("qoder", self.office.QODER_HOME),
-                            ("qwenwork", self.office.QODER_HOME)):
+        for agent, home in (("workbuddy", self.office.RUNTIME / "workbuddy-agent"), ("qoder", self.office.QODER_HOME)):
             with self.subTest(agent=agent):
                 project = home / "projects" / self.folder.name
                 own = self.record(project / self.session)
@@ -1657,6 +1656,13 @@ class OfficeSessionRecords(unittest.TestCase):
                 self.office.clear_records({"id": agent})
                 self.assertTrue(outside.exists())
                 self.assertFalse(own.exists())
+
+
+    def test_retired_qwenwork_profile_cannot_clean_qoder_sessions(self):
+        project = self.office.QODER_HOME / "projects" / self.folder.name
+        record = self.record(project / self.session)
+        self.office.clear_records({"id": "qwenwork"})
+        self.assertTrue(record.exists())
 
 
 class AnOfficeAgentsOwnTools(unittest.TestCase):
@@ -3422,15 +3428,20 @@ class ArrivalCadence(unittest.IsolatedAsyncioTestCase):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
         from hands import Hands, WECHAT
-        mark = {"events": [], "app": "微信", "what": "这段话", "placed": asyncio.Event()}
-        host = SimpleNamespace(held={"k": mark}, placing=asyncio.Lock(), _placed=AsyncMock(),
-                               native=AsyncMock(return_value={"front": True, "ok": True}),
-                               _place=AsyncMock(return_value={"needsFront": True, "bundle": WECHAT,
-                                                            "why": "hand_moving", "attempted": False}))
-        await asyncio.wait_for(Hands._place_when_back(host, "k", mark, "帮我回一下", [], WECHAT, None, None), 4)
+        mark = {"events": [], "app": "微信", "what": "这段话", "where": "微信", "key": "k",
+                "payload": ("帮我回一下", ()), "placed": asyncio.Event()}
+        host = Hands()
+        host.held, host.placing = {"k": mark}, asyncio.Lock()
+        host._placed = AsyncMock(wraps=host._placed)
+        host._say_to_owner, host._tell_threads = unittest.mock.Mock(), unittest.mock.Mock()
+        host.native = AsyncMock(return_value={"front": True, "ok": True})
+        host._place = AsyncMock(return_value={"needsFront": True, "bundle": WECHAT,
+                                              "why": "hand_moving", "attempted": False})
+        await asyncio.wait_for(host._place_when_back("k", mark, "帮我回一下", [], WECHAT, None, None), 4)
         self.assertEqual(host._place.await_count, 2)
         self.assertFalse(host._placed.await_args.args[1]["ok"])
-        self.assertIn("帮我回一下", host._placed.await_args.args[1]["error"])
+        self.assertIn("帮我回一下", host._say_to_owner.call_args.args[1])
+        self.assertNotIn("帮我回一下", host._tell_threads.call_args.args[0])
         self.assertNotIn("k", host.held)
 
     async def test_job_follows_owner_before_short_task_finishes(self):

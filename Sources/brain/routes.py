@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 
 import records
 import wechat_reader as reader
+import desktop_ai
 from settings import DINGTALK, HAS_WECHAT, HERE, INBOX, RUNTIME
 
 for _kind, _suffix in (("image/heic", ".heic"), ("image/heif", ".heif"), ("image/avif", ".avif"), ("image/webp", ".webp")):
@@ -166,11 +167,13 @@ def serve(companion, token, port, agent_token=None):
                 return self.reply(companion.submit(hand_over()).result(timeout=10))
             points = [p for p in body.get("points") or [] if isinstance(p, dict)][:20]
             if url.path == "/ask" and (str(body.get("text", "")).strip() or body.get("files") or points):
-                companion.ask(str(body.get("text", "")).strip() or ("看看这些文件。" if body.get("files") else "看看我指的这些。"),
-                              [str(f) for f in body.get("files") or []], points, body["key"] if isinstance(body.get("key"), str) else None)
-                return self.reply({"ok": True})
+                accepted = companion.ask(
+                    str(body.get("text", "")).strip() or ("看看这些文件。" if body.get("files") else "看看我指的这些。"),
+                    [str(f) for f in body.get("files") or []], points, body["key"] if isinstance(body.get("key"), str) else None,
+                    generation=body.get("gen"))
+                return self.reply({"ok": accepted} if accepted else {"ok": False, "targetChanged": True})
             if url.path == "/stop":
-                companion.submit(companion.stop())
+                companion.submit(companion.stop(panel_generation=body.get("gen")))
                 return self.reply({"ok": True})
             if url.path == "/decide" and body.get("id"):
                 companion.decide(str(body["id"]), bool(body.get("accepted")))
@@ -181,7 +184,7 @@ def serve(companion, token, port, agent_token=None):
                 if body.get("gen") not in (None, companion.generation):
                     return self.reply({"ok": False, "error": "刚切换了窗口或对话，这份草稿不是写给现在这里的，没有填"})
                 future = companion.submit(companion.fill(str(body.get("text", "")), [str(f) for f in body.get("files") or []],
-                                                         body.get("window"), body.get("chat")))
+                                                         body.get("window"), body.get("chat"), panel_generation=body.get("gen")))
                 try:
                     return self.reply(future.result(timeout=60))
                 except TimeoutError:
@@ -199,6 +202,12 @@ def serve(companion, token, port, agent_token=None):
                 path = INBOX / f"{secrets.token_hex(4)}-{name}"
                 path.write_bytes(base64.b64decode(body["data"]))
                 return self.reply({"path": str(path)})
+            if url.path == "/native/assistant-current":
+                try:
+                    ok = companion.submit(desktop_ai.confirm(companion, body.get("gate"), body.get("phase"))).result(timeout=1)
+                except (AttributeError, TimeoutError):
+                    ok = False
+                return self.reply({"ok": bool(ok)})
             if url.path == "/native/result" and body.get("id"):
                 companion.native_done(str(body["id"]), body.get("result") or {})
                 return self.reply({"ok": True})
@@ -244,17 +253,17 @@ def serve(companion, token, port, agent_token=None):
             if url.path == "/setup/login":
                 companion.setup.use_login()
                 return self.reply(companion.setup.state())
+            if url.path == "/setup/scan":
+                companion.setup.rescan()
+                return self.reply(companion.setup.state())
             if url.path == "/setup/choose":
                 companion.setup.choose()
                 return self.reply(companion.setup.state())
             if url.path == "/setup/close":
                 companion.setup.close()
                 return self.reply(companion.setup.state())
-            if url.path == "/setup/qwen-login":
-                companion.setup.connect_qwen()
-                return self.reply(companion.setup.state())
             if url.path == "/setup/office":
-                companion.setup.use_office(str(body.get("agent") or ""), shared=body.get("shared") is True)
+                companion.setup.use_office(str(body.get("agent") or ""), follow=body.get("follow") is True)
                 return self.reply(companion.setup.state())
             if url.path == "/current":
                 # Which chat a chat app shows: `looking` when it may be changing, then what was read. The reply comes once it is matched, with the answer,

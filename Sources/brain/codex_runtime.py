@@ -16,6 +16,7 @@ import tempfile
 from collections import defaultdict, deque
 from typing import Awaitable, Callable
 
+import brain
 import provider
 from settings import CONFIG, RUNTIME
 
@@ -36,7 +37,7 @@ def fresh_codex_state(executable: str):
     CODEX_STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory() as empty, contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run([executable, "app-server", "--listen", "stdio://"], input=b"", capture_output=True, timeout=30,
-                       env={**os.environ, "CODEX_HOME": empty, "CODEX_SQLITE_HOME": str(CODEX_STATE)})
+                       env={**brain.client_env(), "CODEX_HOME": empty, "CODEX_SQLITE_HOME": str(CODEX_STATE)})
     for log in CODEX_STATE.glob("logs_*.sqlite"):
         with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(log)) as db, db:
             db.execute("DELETE FROM logs")
@@ -49,6 +50,8 @@ class CodexRuntime:
         self.executable = executable
         self.on_request = on_request
         self.process = None
+        self.chatgpt = None  # True only for a confirmed ChatGPT login. Custom providers use their own key.
+        self.provider_id = ""
         self._next_id = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._events: dict[str, deque] = defaultdict(deque)
@@ -67,11 +70,17 @@ class CodexRuntime:
             raise RuntimeErrorCode("already_started")
         await asyncio.to_thread(fresh_codex_state, self.executable)
         own_key = provider.current()  # A key of the owner's own instead of a ChatGPT login: read again on every start, the panel may just have saved one.
+        if own_key is not None and not own_key["key"]:
+            raise RuntimeErrorCode("unauthorized")
+        if own_key is None and brain.current().get("kind") != "codex":
+            raise RuntimeErrorCode("account_changed")
+        self.provider_id = "tako" if own_key else "openai"
+        args = provider.codex_args(own_key) if own_key else ["-c", 'model_provider="openai"']
         self.process = await asyncio.create_subprocess_exec(
-            self.executable, "app-server", "--listen", "stdio://", *provider.codex_args(own_key),
+            self.executable, "app-server", "--listen", "stdio://", *args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024,
-            env={**os.environ, "CODEX_SQLITE_HOME": str(CODEX_STATE), **provider.codex_env(own_key)})
+            env={**brain.client_env(), "CODEX_SQLITE_HOME": str(CODEX_STATE), **provider.codex_env(own_key)})
         self.closed = False
         self._reader = asyncio.create_task(self._read())
         self._stderr = asyncio.create_task(self._drain_stderr())
@@ -79,10 +88,31 @@ class CodexRuntime:
             # Dynamic tools still count as experimental in the server.
             result = await self.request("initialize", {"clientInfo": {"name": "tako", "title": "Tako", "version": "0.1.0"}, "capabilities": {"experimentalApi": True}})
             await self._send({"method": "initialized", "params": {}})
+            if self.provider_id == "openai":
+                await self._confirm_chatgpt()
             return result
         except BaseException:
             await self.close()
             raise
+
+    async def _confirm_chatgpt(self):
+        """Read only the auth type; never request a refresh, token or account change."""
+        try:
+            status = await self.request("account/read", {"refreshToken": False}, timeout=10)
+        except RuntimeErrorCode as exc:
+            if exc.code != "rpc_error_-32601":
+                raise
+            # Older app servers may not implement account/read. Only the same binary's explicit status counts.
+            from first_run import chatgpt_status
+            confirmed, _ = await asyncio.to_thread(chatgpt_status, self.executable)
+        else:
+            account = status.get("account") if isinstance(status, dict) else None
+            confirmed = (isinstance(account, dict) and account.get("type") == "chatgpt"
+                         and status.get("requiresOpenaiAuth") is not False)
+        if not confirmed or self.chatgpt is False:
+            self.chatgpt = False
+            raise RuntimeErrorCode("unauthorized")
+        self.chatgpt = True
 
     async def _drain_stderr(self):
         # Diagnostic output may contain paths/context; drain without persisting.
@@ -100,6 +130,8 @@ class CodexRuntime:
                 raise RuntimeErrorCode("runtime_disconnected") from exc
 
     async def request(self, method: str, params: dict | None = None, *, timeout: float = 30):
+        if self.provider_id == "openai" and method in ("thread/start", "thread/resume", "turn/start", "turn/steer") and self.chatgpt is not True:
+            raise RuntimeErrorCode("unauthorized")
         self._next_id += 1
         request_id = self._next_id
         future = asyncio.get_running_loop().create_future()
@@ -158,6 +190,10 @@ class CodexRuntime:
                             future.set_result(message.get("result"))
                 else:
                     params = message.get("params", {})
+                    if message.get("method") == "account/updated" and self.provider_id == "openai":
+                        if params.get("authMode") != "chatgpt":
+                            self.chatgpt = False
+                        continue
                     thread = params.get("threadId") or (params.get("thread") or {}).get("id") or ""
                     if not thread:
                         # Global notifications have no consumer; retaining them
@@ -226,6 +262,9 @@ class CodexRuntime:
         if base_instructions is not None:
             params["baseInstructions"] = base_instructions
         result = await self.request("thread/start", params)
+        reported = (result.get("thread") or {}).get("modelProvider") or result.get("modelProvider")
+        if reported and reported != self.provider_id:
+            raise RuntimeErrorCode("account_changed")
         return result
 
     async def start_turn(self, thread_id: str, text: str, *, execution_directory: str | None = None, writable: list[str] | None = None,

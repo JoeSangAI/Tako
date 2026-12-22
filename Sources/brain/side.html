@@ -254,14 +254,16 @@
   #notice .why { color: var(--accent); margin-top: 5px; }
   #notice .choice { display: block; width: 100%; text-align: left; margin-top: 7px; padding: 7px 10px; border: 0; border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; cursor: pointer; box-shadow: inset 0 0 0 1px var(--line); }
   #notice .choice:hover { box-shadow: inset 0 0 0 1px var(--muted); }
+  #notice .choice.suggested { margin-top: 9px; padding: 10px 12px; }
+  #notice .choice.suggested .name { font-size: 14px; }
+  #notice .choice .sub, #notice .choice .why { line-height: 1.5; overflow-wrap: anywhere; }
+  #notice button:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
   #notice .choice .name { font-weight: 600; }
   #notice .choice .sub { color: var(--muted); margin-top: 1px; }
   #notice .choice .why { margin-top: 1px; }
-  #notice .office-login { margin-top: 7px; padding-bottom: 8px; border-radius: 8px; background: var(--paper); box-shadow: inset 0 0 0 1px var(--line); }
-  #notice .office-login .choice { margin: 0; padding-bottom: 0; box-shadow: none; background: transparent; }
-  #notice .office-login .choice:hover .name { text-decoration: underline; }
-  #notice .office-login .card-actions { justify-content: flex-start; padding: 0 10px; }
-  #notice .office-login .card-actions button { white-space: normal; }
+  #notice .choice:disabled { cursor: default; }
+  #notice .choice[aria-busy=true] { box-shadow: inset 0 0 0 1px var(--muted); }
+  #notice .choice[aria-current=true] .sub { color: var(--ink); }
 
   #err { display: none; font-size: 12px; padding: 0 14px 6px; }
   #err { color: var(--accent); }
@@ -292,6 +294,8 @@
   .compose button { width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 8px; cursor: pointer; }
   .compose svg { display: block; }
   #add { background: none; color: var(--muted); }
+  #add[hidden] { display: none; }
+  #add[hidden] + #send { margin-left: auto; }
   #add:hover { background: var(--card); color: var(--ink); }
   #send { background: var(--btn); color: var(--btn-ink); transition: opacity .12s; }
   #send:disabled { opacity: .28; cursor: default; }
@@ -475,11 +479,13 @@ function button(label, onclick, main) {
   return b;
 }
 function fillButton(text, files) {
+  const targetGeneration = gen;
   const b = button('填入', async () => {
     b.disabled = true; b.textContent = '填入中…';
     native?.postMessage({ pop: .5 });
     try {
-      const r = await api('/fill', { text, files, gen });
+      const r = await api('/fill', { text, files, gen: targetGeneration });
+      if (gen !== targetGeneration) return;
       if (r.unverified || (r.attempted && !r.ok) || r.stage === 'duplicate') {
         b.textContent = r.stage === 'duplicate' ? '已有内容' : '请核对输入框';
         showError(r.error || '请先核对输入框，不要重复粘贴。', true);
@@ -488,6 +494,7 @@ function fillButton(text, files) {
       b.textContent = r.ok ? '已填入' : '没填入';
       if (!r.ok) { showError(r.error || '没有填入', true); native?.postMessage({ oops: true }); }
     } catch {
+      if (gen !== targetGeneration) return;
       b.textContent = '请核对输入框';
       showError('没有收到填入结果，请先核对输入框，不要重复粘贴。', true);
       return;
@@ -994,13 +1001,47 @@ function showCards(cards) {
   if (cards.length) { native?.postMessage({ pop: .6 }); if (!asideOpening) window.setOpen(true, { quiet: true }); }
 }
 function placeholder(s) {
+  if (textOnly) return '问千问办公，仅提交你输入的文字…';
   const isDeck = /Powerpoint|Keynote|wpsoffice/i.test(s.bundle);
   return s.kind === 'window' ? (isDeck ? '让 Tako 看看或改这份文件…' : '问 Tako 这个窗口…') : '跟 Tako 说…';
 }
 // The chat the panel shows right now: a word sent goes to exactly this one (`Chats.chat_shown`), never to one read again after the press.
 let shownKey = '';
 let doingSince = null, desktopOldest = Infinity, desktopLoading = false, desktopDone = false, onDesktop = false;
+// Drafts stay in memory, scoped to the conversation whose panel the owner typed in.
+const unsent = new Map();
+let activeContext = null;
+function rememberDraft(context, text, files, marks) {
+  unsent.delete(context);
+  if (text || files.length || marks.length) unsent.set(context, {text, files: [...files], marks: [...marks]});
+  if (unsent.size > 24) unsent.delete(unsent.keys().next().value);
+}
+function changeContext(context) {
+  if (context === activeContext) return;
+  // The first snapshot can arrive just after the owner drops a file.
+  if (activeContext === null) { activeContext = context; return; }
+  rememberDraft(activeContext, $('say').value, attachments, points);
+  activeContext = context;
+  const draft = unsent.get(context);
+  unsent.delete(context);
+  $('say').value = draft?.text || '';
+  attachments = draft?.files || [];
+  points = draft?.marks || [];
+  showAttached();
+  grow();
+}
+function restoreDraft(context, text, files, marks) {
+  const here = context === activeContext;
+  const later = here ? { text: $('say').value, files: attachments, marks: points } : unsent.get(context);
+  const words = [text, later?.text].filter(Boolean).join('\n');
+  const paths = [...new Set([...files, ...(later?.files || [])])];
+  const marked = [...new Map([...marks, ...(later?.marks || [])].map(p => [p.n, p])).values()];
+  if (!here) { rememberDraft(context, words, paths, marked); return; }
+  $('say').value = words; attachments = paths; points = marked; showAttached(); grow();
+}
 function show(s) {
+  // Transient OCR refreshes do not create a draft or move it to another chat.
+  if (!s.looking) changeContext(s.key || ('window:' + s.gen));
   let switched = false;
   if (s.gen !== gen) {
     // another conversation: start from its own history on the next look
@@ -1207,8 +1248,8 @@ function showTry(s) {
 let setup = null, update = null, noticeKey = '', noticeUp = false;
 // The owner chose to give a key of their own instead of logging in; what they typed survives a redraw.
 let keyHint = "", keyForm = false, keyDraft = { service: '', key: '', base_url: '', model: '' }, keyChecking = false;
-// Or the office agent they already use (WorkBuddy, Qoder, 千问办公), on the login its app keeps: picked here when there are several.
-let officeChecking = '';  // which office agent's login is being read
+// Each account is checked independently. Starting a login must wake the panel even if it was idle.
+let officeChecking = '', connectionRevision = 0, setupTimer = 0;
 const PERMISSION_WORDS = {
   accessibility: ['让我帮你操作窗口', '打开“辅助功能”后，我能帮你点按钮、填草稿。消息仍由你发送。请在系统设置里打开 Tako 的开关。'],
   screen: ['让我看懂你指的内容', '在“录屏与系统录音”中打开 Tako。处理任务需要的截图可能发给你接入的 AI。列表里没有 Tako，就点列表下面的“+”，在“应用程序”里选它。开了我会自己重开一次。'],
@@ -1234,22 +1275,25 @@ const ADHOC_HINT = '自己编译的 Tako 每次重新编译都会这样，用固
 const SETUP_WORDS = {
   install: ['还差一步：装个小帮手', '密钥存好了。装好免费的小帮手就能开始，大约一分钟。', '装上', '正在装，大约一分钟…'],
   update: ['还差一步：更新小帮手', '我跟模型说话用的那个小帮手太旧了。更新后不用重新登录。', '更新', '正在更新，大约一分钟…'],
-  login: ['你平时用哪个 AI？', '', '', '在浏览器里确认，好了这里会自动继续…'],
+  login: ['你平时用哪个 AI？', '', '', '请在浏览器中确认授权，完成后会自动接上。'],
   config: ['还差一步：修一下设置', '我跟模型说话用的那个小帮手读不懂自己的设置文件，所以登不上。可以把那个文件改个名留在原处（不删），用默认设置继续。', '改名并继续'],
   office: ['还差一步：接上 {name}', '', '再试一次'],
   finding: ['看看这台 Mac 上有没有现成的登录…', '', '', '一会儿就好。'],
 };
 // The first card asks one thing: an account or a key. An account is an office agent found on this Mac, or ChatGPT last.
 function useName(name, tail = '') { const gap = /^[A-Za-z]/.test(name) ? ' ' : ''; return `用${gap}${name}${tail ? gap + tail : ''}`; }
-async function useOffice(agent, action = '') {
-  if (officeChecking) return;
+async function useOffice(agent, endpoint = '/setup/office') {
+  if (officeChecking || keyChecking) return;
+  const revision = ++connectionRevision;
   officeChecking = agent; showNotice();
   let next;
   try {
-    next = action === 'login' ? await api('/setup/qwen-login', {}) : await api('/setup/office', { agent, shared: action === 'shared' });
+    next = await api(endpoint, endpoint === '/setup/office' ? {agent, follow: true} : {});
+    if (!next?.step) throw Error('setup');
   } catch {
-    next = { ...setup, qwen_action: '', error_for: agent, error: '这次没连上，稍后点这里再试。' };
+    next = { ...setup, error_for: agent, error: '这次没连上，稍后点这里再试。' };
   }
+  if (revision !== connectionRevision) return;
   officeChecking = ''; setSetup(next);
 }
 function choice(name, line, go, failed) {
@@ -1277,44 +1321,104 @@ function sampleCard(box) {
   box.append(chips, noticeLine('sample', options[sampleMode][1]),
     button('返回', () => { sampleMode = -1; showNotice(); }));
 }
+let moreModels = false;
 function showLoginChoices(box) {
-  if (sampleMode >= 0 && !setup.choosing) { sampleCard(box); return; }
-  const offices = setup.offices || [];
-  box.append(noticeLine('title', setup.choosing ? '模型设置' : SETUP_WORDS.login[0]));
-  if (setup.choosing) box.append(noticeLine('body', setup.current ? `现在用的是 ${setup.current}。选一个换上，不选就照旧。` : '选一个接上。'));
-  // Every way in is one tap from here: what this Mac is already logged in to comes first.
-  const rows = [...offices.map((o) => ({ id: o.id, name: useName(o.name), line: o.id === 'qwenwork' ? '优先用千问办公的连接，部分版本使用 Qoder 登录和积分' : '这台 Mac 上已经装了，用你在它那里的登录和积分', go: () => useOffice(o.id) })),
-    { id: 'chatgpt', name: '用 ChatGPT 登录', line: 'ChatGPT 会员，在浏览器里确认', go: () => api('/setup/next', {}).then(setSetup) },
-    { id: 'key', name: '用自己的密钥', line: '选服务商，粘贴密钥并验证', go: () => { keyForm = true; showNotice(); } }];
-  for (const r of rows) {
-    const failed = !!setup.error && setup.error_for === r.id && officeChecking !== r.id;
-    const extra = failed && r.id === 'qwenwork' && setup.qwen_action;
-    const option = choice(r.name, officeChecking === r.id ? '核对登录中…' : failed ? setup.error : r.line, r.go, failed && !extra);
-    if (extra === 'login' || extra === 'shared') {
-      const group = document.createElement('div'), actions = document.createElement('div');
-      group.className = 'office-login'; actions.className = 'card-actions';
-      actions.append(button(extra === 'login' ? '在终端登录 Qoder' : '使用 Qoder 登录和积分', () => useOffice(r.id, extra), true));
-      group.append(option, actions); box.append(group);
-    } else box.append(option);
-  }
-  if (!setup.choosing) box.append(button('看个示例', () => { sampleMode = 0; showNotice(); }));
-  if (setup.error && !rows.some((r) => r.id === setup.error_for)) box.append(noticeLine('why', setup.error));
-  if (setup.choosing) {
+  if (setup.connecting === 'qwenwork') {
+    const permit = setup.desktop_state === 'permission';
+    box.append(noticeLine('title', permit ? '允许 Tako 连接千问办公' : '正在连接千问办公'));
+    box.append(noticeLine('body', permit ? '在系统设置中允许辅助功能，打开后会自动继续。' :
+      setup.desktop_state === 'closed' ? '正在等待千问办公打开。若没有打开，请手动启动，登录后会自动继续。' :
+      '请在千问办公里确认登录。连上后会自动继续。'));
     const actions = document.createElement('div');
     actions.className = 'card-actions';
-    actions.append(button('关闭', closeModelSettings));
+    if (permit) actions.append(button('打开辅助功能', () => askPermission('accessibility'), true));
+    actions.append(button('取消', () => useOffice('scan', '/setup/scan')));
     box.append(actions);
+    return;
   }
+  if (sampleMode >= 0 && !setup.choosing) { sampleCard(box); return; }
+  const expanded = setup.choosing || moreModels;
+  const ready = new Set(setup.confirmed || []);
+  const primary = setup.migration ? 'qwenwork' : setup.recommended || 'chatgpt';
+  const pending = !!officeChecking;
+  const checking = setup.scanning && !expanded && !setup.error && !pending;
+  const prompt = setup.choosing ? '模型设置' : expanded ? '选择你的 AI' :
+    checking ? '正在查找这台电脑上的 AI…' : ready.has(primary) ? '找到了已登录的 AI' : '用你自己的 AI 账号';
+  box.append(noticeLine('title', prompt));
+  if (setup.migration) box.append(noticeLine('body', setup.migration));
+  else if (setup.choosing) box.append(noticeLine('body', (setup.current ? '当前使用 ' + setup.current + '。' : '') + '新账号连上后才会切换。'));
+  else if (checking) box.append(noticeLine('body', '只检查本机连接，不发送任务，不消耗额度。'));
+  const details = {
+    workbuddy: ready.has('workbuddy') ? '使用本机 WorkBuddy 的账号和积分。' : '已安装，点这里确认 WorkBuddy 登录。',
+    qoder: ready.has('qoder') ? '使用 Qoder CN 的账号和积分。' : '已安装，点这里确认 Qoder 登录。',
+    qwenwork:
+      (setup.desktop_state === 'closed' ? '打开已安装的千问办公。' : '') +
+      '自动提交你输入的文字，使用桌面版当前账号的额度和权限。',
+  };
+  const rows = [...(setup.offices || []).map(o => ({id: o.id, label: o.name, name: useName(o.name),
+    line: details[o.id] || '使用这个应用自己的账号。', go: () => useOffice(o.id)})),
+    {id: 'chatgpt', name: ready.has('chatgpt') ? '用 ChatGPT' : '用 ChatGPT 登录', label: 'ChatGPT',
+      line: ready.has('chatgpt') ? '沿用本机登录，使用你的 ChatGPT 额度。' : '在浏览器里登录，不需要密钥。',
+      go: () => useOffice('chatgpt', '/setup/next')},
+    {id: 'key', name: '用自己的密钥', line: 'DeepSeek、通义千问、Kimi 等服务商或自定义地址。', go: () => { resetKeyForm(); keyForm = true; showNotice(); }}];
+  const pick = rows.find(row => row.id === primary) || rows.find(row => row.id === 'chatgpt');
+  if (setup.error && !rows.some(r => r.id === setup.error_for && (expanded || r === pick))) {
+    box.append(noticeLine('why', setup.error));
+  }
+  for (const r of checking ? [] : expanded ? [pick, ...rows.filter(row => row !== pick)] : [pick]) {
+    const failed = !!setup.error && setup.error_for === r.id && officeChecking !== r.id;
+    const active = !failed && !!setup.current && setup.current === r.label;
+    const looking = officeChecking === r.id;
+    const suffix = active ? '　·　当前使用' : r === pick && ready.has(r.id) && !setup.choosing ? '　·　推荐' : '';
+    const option = choice(r.name + suffix, looking ? '正在确认连接…' : failed ? setup.error : r.line, r.go, failed);
+    option.disabled = pending;
+    option.dataset.agent = r.id;
+    if (looking) option.setAttribute('aria-busy', 'true');
+    if (active) option.setAttribute('aria-current', 'true');
+    if (r === pick && !expanded) option.classList.add('suggested');
+    box.append(option);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'card-actions';
+  if (!pending && setup.error_for === 'qwenwork' && setup.desktop_state === 'permission' && !canMove) {
+    actions.append(button('打开辅助功能', () => askPermission('accessibility'), true));
+  }
+  if (!pending && !setup.choosing) {
+    const more = button(moreModels ? '返回推荐' : '换一个', () => {
+      moreModels = !moreModels; showNotice();
+      box.querySelector('.choice')?.focus();
+    });
+    more.setAttribute('aria-expanded', String(moreModels));
+    actions.append(more);
+  }
+  if (!pending && (expanded || setup.error)) {
+    actions.append(button('重新扫描', () => useOffice('scan', '/setup/scan')));
+  }
+  if (!setup.choosing && !expanded && !pending && !checking) actions.append(button('看个示例', () => { sampleMode = 0; showNotice(); }));
+  if (setup.choosing) actions.append(button('关闭', closeModelSettings));
+  if (actions.childElementCount) box.append(actions);
 }
 // 模型设置 in the menu: the same first card, over a model that already works. Closing it changes nothing.
 window.chooseModel = async () => {
-  if (keyChecking) return; resetKeyForm();
-  try { setSetup(await api('/setup/choose', {})); } catch {}
+  if (keyChecking || officeChecking) return;
+  const revision = ++connectionRevision;
+  moreModels = false; resetKeyForm();
+  try {
+    const next = await api('/setup/choose', {});
+    if (revision !== connectionRevision) return;
+    setSetup(next);
+  } catch {}
   window.setOpen(true);
 };
 async function closeModelSettings() {
-  if (keyChecking) return; resetKeyForm();
-  try { setSetup(await api('/setup/close', {})); } catch {}
+  if (keyChecking) return;
+  const revision = ++connectionRevision;
+  officeChecking = ''; resetKeyForm();
+  try {
+    moreModels = false;
+    const next = await api('/setup/close', {});
+    if (revision === connectionRevision) setSetup(next);
+  } catch {}
 }
 function noticeLine(cls, text) { const el = document.createElement('div'); el.className = cls; el.textContent = text; return el; }
 function showNotice() {
@@ -1323,7 +1427,7 @@ function showNotice() {
   const permission = !canMove ? 'accessibility' : !canRead ? 'screen' : null;
   const stale = !!permission && permissionAsked[permission] !== undefined && performance.now() - permissionAsked[permission] > STALE_AFTER
     && (permission === 'accessibility' || permissionState.screen === 'off');
-  const key = JSON.stringify([permission, stale, repaired, permissionAsked.screen !== undefined, permissionState, notificationNeeded, filePermissionNeeded, pending ? setup : null, update, busy, keyForm, keyChecking, officeChecking, keyHint, sampleMode]);
+  const key = JSON.stringify([permission, stale, repaired, permissionAsked.screen !== undefined, permissionState, notificationNeeded, filePermissionNeeded, pending ? setup : null, update, busy, keyForm, keyChecking, officeChecking, keyHint, sampleMode, moreModels]);
   if (key === noticeKey) return;
   noticeKey = key;
   document.body.classList.toggle('sample-only', sampleMode >= 0 && !busy && !cardsUp && !update && setup?.step === 'login' && !setup.choosing);
@@ -1377,17 +1481,19 @@ function showNotice() {
   if (pending && !updateFirst) {
     const words = SETUP_WORDS[setup.step];
     const named = (text) => text.replace('{name}', setup.name || '');
-    box.append(noticeLine('title', named(words[0])));
+    const title = setup.busy && setup.step === 'login' ? '正在连接' + (/^[A-Za-z]/.test(setup.name) ? ' ' : '') + setup.name : named(words[0]);
+    box.append(noticeLine('title', title));
     if (setup.busy || words[1]) box.append(noticeLine('body', setup.busy ? named(words[3]) : words[1]));
     if (setup.error && !setup.busy) box.append(noticeLine(setup.step === 'office' ? 'body' : 'why', setup.error));
+    if (setup.office === 'qwenwork' && !canMove && !setup.busy) actions.append(button('打开辅助功能', () => askPermission('accessibility')));
     if (!setup.busy) {
-      if (setup.step === 'office') actions.append(button('换个账号', () => api('/setup/choose', {}).then(setSetup)));
-      actions.append(button(setup.action || words[2], () => api('/setup/next', {}).then(setSetup), true));
+      if (setup.step === 'office') actions.append(button('换个账号', window.chooseModel));
+      actions.append(button(officeChecking ? '正在检查…' : setup.action || words[2], () => useOffice(setup.office || 'chatgpt', '/setup/next'), true));
       box.append(actions);
     }
     else if (setup.step === 'login') {
       if (setup.link) actions.append(button('浏览器没打开？', () => { if (native) native.postMessage({ openURL: setup.link }); else window.open(setup.link); }));
-      actions.append(button('取消', () => api('/setup/cancel', {}).then(setSetup)));
+      actions.append(button('取消', () => useOffice('cancel', '/setup/cancel')));
       box.append(actions);
     }
     return;
@@ -1482,7 +1588,7 @@ function showKeyForm(box, actions) {
     input.value = keyDraft[name]; input.disabled = keyChecking;
     input.oninput = () => {
       keyDraft[name] = input.value.trim();
-      if (custom && name !== 'model') {
+      if (name !== 'model') {
         keyDraft.model = ''; setup.models = [];
         box.querySelector('select')?.remove();
         box.querySelector('input[placeholder="模型名"]')?.remove();
@@ -1496,7 +1602,7 @@ function showKeyForm(box, actions) {
   if (custom) box.append(field('地址，比如 https://api.example.com/v1', 'base_url'));
   const input = field(`粘贴 ${custom ? '' : (chosen.name || '') + ' 的 '}密钥`, 'key', 'password');
   box.append(input);
-  if (custom && (setup.models?.length || keyDraft.model)) {
+  if (setup.models?.length || (custom && keyDraft.model)) {
     const models = setup.models || [];
     if (models.length) {
       const pick = document.createElement('select');
@@ -1513,7 +1619,7 @@ function showKeyForm(box, actions) {
     box.append(get);
   }
   if (keyChecking) box.append(noticeLine('body', '核对中…'));
-  else if (keyHint || setup.error) box.append(noticeLine('why', keyHint || setup.error));
+  else if (keyHint || (setup.error && (!setup.error_for || setup.error_for === 'key'))) box.append(noticeLine('why', keyHint || setup.error));
   const back = button('← 返回', () => {
     if (keyChecking) return;
     resetKeyForm();
@@ -1528,7 +1634,11 @@ function showKeyForm(box, actions) {
   if (!keyChecking && !keyDraft.key && !custom) setTimeout(() => input.focus());
 }
 // Which service the owner's key is for ('' with a ChatGPT login), told to the goo: a DeepSeek key puts on the little whale.
-let gooService = null;
+let gooService = null, textOnly = false;
+function textOnlyNotice() {
+  showError('千问办公仅接收文字。要处理文件或圈选内容，请先切换 AI。', true);
+  window.setOpen(true);
+}
 // A step Tako can't work without (a model, then each switch) and nobody has told its owner the panel exists: it opens once by
 // itself for each, on the step that is missing (`openForStep`). The model ready, the app asks for the one next step (a switch).
 let openedFor = new Set(), foundTold = false;
@@ -1540,10 +1650,15 @@ function setSetup(next) {
   if (next?.step !== 'login' || next?.choosing || next?.busy) sampleMode = -1;
   const waiting = (s) => !!s && s.step !== 'ready' && !s.choosing;
   if (waiting(next) && next.step !== 'finding') openForStep('model');
-  // A login this Mac already had was taken up: said once, nothing to press.
+  // Previous releases can already have a working account.
   if (next?.found && !foundTold) { foundTold = true; const line = document.createElement('div'); line.className = 'tip'; line.textContent = `用的是你在 ${next.found} 的登录，已经接上了。`; $('log').append(line); }
   if (next?.step === 'ready' && setup && setup.step !== 'ready') native?.postMessage({ nextStep: true });
-  setup = next; showNotice();
+  if (next?.step === 'ready') {
+    moreModels = false;
+    textOnly = next.service === 'qwenwork';
+    $('add').hidden = textOnly;
+  }
+  setup = next; scheduleSetup(); showNotice();
   if (!['ready', 'key', 'login'].includes(next?.step)) return;
   const service = next.service || '';
   if (service !== gooService) { gooService = service; native?.postMessage({ service }); }
@@ -1556,10 +1671,18 @@ async function checkStatistics() {
     if (seen.can) native?.postMessage({ statistics: seen.on });
   } catch { setTimeout(checkStatistics, 5000); }
 }
+function scheduleSetup() {
+  clearTimeout(setupTimer);
+  setupTimer = setTimeout(checkSetup, setup?.step === 'ready' ? 60000 : setup?.busy || setup?.scanning ? 350 : setup?.connecting ? 800 : 2000);
+}
 async function checkSetup() {
-  const previous = setup;
-  try { const fresh = await api('/setup'); if (!keyChecking && !officeChecking && previous === setup) setSetup(fresh); } catch {}
-  setTimeout(checkSetup, setup && setup.step === 'ready' ? 60000 : 2000);
+  const previous = setup, revision = connectionRevision;
+  const idle = () => !keyChecking && !keyForm && setup?.step !== 'key' && !officeChecking && previous === setup && revision === connectionRevision;
+  try {
+    if (!idle()) return;
+    const fresh = await api('/setup');
+    if (idle() && fresh?.step) setSetup(fresh);
+  } catch {} finally { scheduleSetup(); }
 }
 
 // The app says when the chat open in a chat app changed (`tickSoon`), so a switch shows as soon as it is known, not on the next round.
@@ -1594,7 +1717,7 @@ function updateSend() {
   const empty = !$('say').value.trim() && !attachments.length && !points.length;
   const stopping = busy && empty;
   $('send').classList.toggle('stopping', stopping);
-  $('send').disabled = empty && !stopping;
+  $('send').disabled = (empty && !stopping) || gen === null || document.body.classList.contains('looking');
   $('send').setAttribute('aria-label', stopping ? '停止' : '发送');
   $('send').title = stopping ? '停止' : '发送';
 }
@@ -1687,6 +1810,7 @@ function showAttached() {
   updateSend();
 }
 window.addPoint = (p) => {
+  if (textOnly) { textOnlyNotice(); native?.postMessage({ unpoint: p.n }); return; }
   points = [...points.filter((q) => q.n !== p.n), p];
   learn('point');
   showAttached();
@@ -1696,8 +1820,13 @@ window.addPoint = (p) => {
 // Holding ⌃ on the window: the box says what a press there does.
 window.setAiming = (on) => { $('say').placeholder = on ? '点一下圈住它，拖一下圈一片，拖过字就选字…' : '跟 Tako 说…'; };
 window.dropPoint = (n) => { points = points.filter((q) => q.n !== n); showAttached(); };
-window.addFiles = async (paths) => {
+window.addFiles = async (paths, intended = activeContext) => {
+  if (textOnly) { textOnlyNotice(); return; }
   await api('/offer', { paths });
+  if (intended !== null && intended !== activeContext) {
+    restoreDraft(intended, '', paths, []);
+    return;
+  }
   attachments = [...new Set([...attachments, ...paths])];
   learn('file');
   showAttached();
@@ -1722,20 +1851,28 @@ $('say').addEventListener('paste', (e) => {
   const images = [...e.clipboardData.files].filter((file) => file.type.startsWith('image/'));
   if (!images.length) return;
   e.preventDefault();
+  if (textOnly) { textOnlyNotice(); return; }
+  const intended = activeContext;
   images.forEach((file) => {
     const reader = new FileReader();
     reader.onload = async () => {
       const r = await api('/upload', { name: file.name || 'paste.png', data: reader.result.split(',')[1] });
-      window.addFiles([r.path]);
+      if (r.path) await window.addFiles([r.path], intended);
     };
     reader.readAsDataURL(file);
   });
 });
 $('f').onsubmit = async (e) => {
   e.preventDefault();
-  if (busy && !$('say').value.trim()) { await api('/stop', {}); return; }
+  if (gen === null || document.body.classList.contains('looking')) {
+    window.tickSoon?.();
+    return;
+  }
+  if (busy && !$('say').value.trim() && !attachments.length && !points.length) { await api('/stop', {gen}); return; }
   const text = $('say').value.trim();
   if (!text && !attachments.length && !points.length) return;
+  if (textOnly && (attachments.length || points.length)) { textOnlyNotice(); return; }
+  const targetContext = activeContext, requestGeneration = gen;
   const files = attachments, pointed = [...points].sort((a, b) => a.n - b.n);
   $('say').value = '';
   attachments = [];
@@ -1745,12 +1882,18 @@ $('f').onsubmit = async (e) => {
   grow();
   showError('');
   try {
-    await api('/ask', { text, files, points: pointed, key: shownKey });
+    const reply = await api('/ask', { text, files, points: pointed, key: shownKey, gen: requestGeneration });
+    if (!reply.ok) {
+      restoreDraft(targetContext, text, files, pointed);
+      showError('对话刚切换，草稿留在原来的对话里。', true);
+      window.tickSoon?.();
+      return;
+    }
     learn('ask');
     mayOweRing(text, pointed);
   } catch {
     // Never lose what the owner wrote: it goes back in the box.
-    $('say').value = text; attachments = files; points = pointed; showAttached(); grow();
+    restoreDraft(targetContext, text, files, pointed);
     showError('没发出去，Tako 的后台刚才断了一下，再按一次试试。', true);
     if (aside) openAside();
   }
@@ -1758,15 +1901,28 @@ $('f').onsubmit = async (e) => {
 // The speaking key's words (spoken, or typed in its bubble): sent by the same send as the box, with whatever is circled or
 // attached here, so they come in as the newest line just as typed ones do. Anything half-typed in the box stays there.
 // `beside`: on the desktop with the panel closed, the answer goes to the bubble (`takeAside`).
-window.sayFromKey = (text, beside) => {
+window.sayFromKey = async (text, beside) => {
+  if (beside && !onDesktop) {
+    // /desktop may have returned before the panel's next state snapshot.
+    for (let i = 0; ticking && i < 40; i++) await new Promise(done => setTimeout(done, 25));
+    await tick();
+    if (!onDesktop) {
+      restoreDraft('desktop', text, [], []);
+      showError('窗口刚切换，语音文字已留在桌面对话。', true);
+      return;
+    }
+  }
   if (beside && !opened) startAside(text);
   const typed = $('say').value;
   $('say').value = text;
   $('f').requestSubmit();
-  if (!$('say').value) { $('say').value = typed; grow(); updateSend(); }
+  // If the chat is changing or files are unsupported, the form can refuse the
+  // submission synchronously. Keep both the spoken words and the typed draft.
+  $('say').value = [$('say').value, typed].filter(Boolean).join('\n');
+  grow(); updateSend();
   if (beside) window.tickSoon?.(300);
 };
-$('add').onclick = () => { native?.postMessage({ pickFiles: true }); };
+$('add').onclick = () => { native?.postMessage({ pickFiles: true, context: activeContext }); };
 $('fold').onclick = () => window.setOpen(false);
 $('who').onclick = () => {
   if (!document.body.classList.contains('wechat')) return;

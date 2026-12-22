@@ -1,6 +1,7 @@
 """What stands between a new install and its first answer: finding a Codex that works, installing or updating it, logging in or giving it a key."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import collections
 import contextlib
@@ -17,6 +18,9 @@ import threading
 import time
 from pathlib import Path
 
+import brain
+import connections
+import desktop_ai
 import office
 import provider
 from settings import RUNTIME
@@ -27,6 +31,16 @@ OWN_CODEX = RUNTIME / "codex"
 LOGIN_LINK = re.compile(r"https://auth\.openai\.com/\S+")
 COLOR = re.compile(r"\x1b\[[0-9;]*m")
 SETTINGS_ERROR = re.compile(r"Error loading configuration: (.+?config\.toml):(\d+):\d+: ")
+
+
+def chatgpt_status(codex):
+    """Check this exact client. A successful exit can also mean a paid API-key login."""
+    done = subprocess.run([codex, "login", "status"], stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, errors="replace", timeout=8, env=_with_its_folder(codex))
+    report = COLOR.sub("", done.stdout + "\n" + done.stderr)
+    confirmed = (done.returncode == 0 and bool(re.search("ChatGPT", report, re.I))
+                 and not re.search(r"api[ _-]?key|not (?:logged|signed) in|未登录|logged out", report, re.I))
+    return confirmed, "" if confirmed else _unreadable_settings(report)
 
 
 class Setup:
@@ -49,36 +63,130 @@ class Setup:
         self.signing_in = None  # an office agent's own sign-in while it runs (`_sign_in`)
         self.login = None      # The `codex login` still waiting for the browser
         self.cancelled = False
-        self.starting = threading.Lock()
+        self.starting = threading.RLock()
+        self.revision = 0  # invalidate discovery, network checks and late browser replies together
+        self.checking = None
+        self.login_agent = ""
         self.key_refused = False  # The service said no to the owner's own key; only a new key gets past that.
         self.models = []          # What a relay offered when the owner hadn't picked a model yet.
         self.office_refused = False  # The office agent turned a turn away for its login: only opening the app gets past that.
+        self.refreshing = None
         self.office_seen = (0.0, None, "")  # when its login was last read from disk, for which agent, and what stands in the way
-        self.qwen_action = ""  # Offered only after an explicit pick. Never during automatic discovery.
         self.failed_for = ""  # which way of logging in `failed` is about: an office agent's id, or "chatgpt"
         self.choosing = False  # The owner opened 模型设置 from the menu: the first card again, over a model that already works.
         self.seen = set()  # The steps shown since Tako started, each counted once (`_count`).
         self.outdated = False  # A turn was refused because this Codex is older than the model it is set to needs: only an update gets past that.
-        # Reuse an active Codex or office-agent login without asking. Check the office-agent login once per run,
-        # and the panel only says what was used. Never in an isolated run: a test must not take up this Mac's real logins.
-        self.adopt = not os.environ.get("TAKO_HOME")
-        self.finding = False  # looking at the office agents' logins on disk (a few seconds at most), once
-        self.found = ""       # the one taken up this run, for the panel to say so once
+        self.discovery = connections.Discovery(companion)
+        self.adopt = self.discovery.local and not brain.selected()  # upgrade from an existing unsaved ChatGPT installation only
+        self.finding = False
+        self.found = ""
+        self.desktop_problem = ""
+        self.pending_desktop = None
+
+    def rescan(self):
+        with self.starting:
+            if self.working or self.checking:
+                return
+            self._invalidate()
+            self.discovery.reset()
+            self.failed = self.failed_for = self.desktop_problem = ""
+            self.office_seen = (0.0, None, "")
+
+    def _probe(self, agent):
+        if desktop_ai.matches(agent):
+            return desktop_ai.check(self.companion, brain.current())[1:]
+        return office.office_status(agent)
 
     def offices(self):
         return [{"id": key, "name": office.AGENTS[key]["name"]} for key in office.installed()]
 
-    def office_problem(self, agent, fresh=False):
-        """Read from what the app keeps on disk, at most every half minute: the panel asks every two seconds while a step is open."""
-        when, which, problem = self.office_seen
+    def _available(self, agent):
+        if getattr(self.companion, "active", None):
+            self.failed, self.failed_for = "还有任务在进行，完成后就可以切换账号。", agent
+            return False
+        return True
+
+    def _invalidate(self):
+        if self.pending_desktop:
+            self.pending_desktop.stop.set()
+            self.pending_desktop = None
+        self.revision += 1
+        self.checking = self.refreshing = None
+        self.finding = self.adopt = False
+
+    def _begin(self, agent):
+        with self.starting:
+            if self.working or self.checking or not self._available(agent):
+                return None
+            self._invalidate()
+            self.checking = self.revision
+            self.failed, self.failed_for, self.models = "", "", []
+            return self.revision
+
+    def _finish(self, stamp, agent):
+        if self.checking != stamp or stamp != self.revision:
+            return False
+        self.checking = None
+        return self._available(agent)
+
+    def _connected(self):
+        self.discovery.reset()
+        self.desktop_problem = ""
+        self.failed, self.failed_for, self.models, self.found = "", "", [], ""
+        self.office_refused = self.key_refused = self.choosing = False
+        self.office_seen = (0.0, None, "")
+        self.broken = ""
+        self.logged_in, self.checked = None, 0.0
+        self._invalidate()
+
+    def office_status(self, agent, fresh=False):
+        """A background refresh must not pause the app's event loop or an active turn."""
         current = (agent["id"], agent.get("profile"))
-        if fresh or which != current or time.time() - when > 30:
-            reason, problem = office.office_status(agent)
-            # Count explicit attempts only. Polls of an open panel are not additional failures.
-            if fresh and agent["id"] in ("qwenwork", "qoder", "workbuddy"):
-                self._count(f"office.{agent['id']}.{reason}")
-            self.office_seen = (time.time(), current, problem)
-        return problem
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        when, which, last = self.office_seen
+        if not fresh and desktop_ai.matches(agent) and getattr(self.companion, "active", None):
+            # The native adapter is busy reading a result. Do not interleave a login probe.
+            return last if which == current else ("ready", "")
+        if not fresh and which == current and time.time() - when < (4 if last[1] else 30):
+            return last
+        # HTTP and the desktop status loop may arrive together. Only one check can publish for this choice.
+        stamp = (self.revision, current)
+        previous = last if which == current else ("checking", "")
+        if not fresh and self.refreshing == stamp:
+            return previous
+        if not fresh and (which == current or (on_loop and agent["id"] in ("qwenwork", "qoder", "claude"))):
+            if not self.starting.acquire(blocking=False):
+                return previous
+            try:
+                if self.refreshing == stamp or stamp[0] != self.revision:
+                    return previous
+                self.refreshing = stamp
+            finally:
+                self.starting.release()
+            def refresh():
+                try:
+                    result = self._probe(agent)
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    result = ("unknown", "暂时无法确认登录，请稍后再试。")
+                with self.starting:
+                    if self.refreshing == stamp:
+                        self.refreshing = None
+                        if self.revision == stamp[0] and not self.office_refused:
+                            self.office_seen = (time.time(), current, result)
+            threading.Thread(target=refresh, daemon=True).start()
+            return previous
+        result = self._probe(agent)
+        if fresh and agent["id"] in ("qwenwork", "qoder", "workbuddy"):
+            self._count(f"office.{agent['id']}.{result[0]}")
+        with self.starting:
+            if stamp[0] == self.revision:
+                self.refreshing = None
+                self.office_seen = (time.time(), current, result)
+        return result
 
     def _count(self, name):
         """Fixed words only (`setup.saw.<step>`, `setup.failed.<what>`, `setup.ok.<way>`): where a new install gets stuck, never what was typed or said."""
@@ -92,23 +200,48 @@ class Setup:
         if not seen["busy"] and step not in self.seen:
             self.seen.add(step)
             self._count(f"saw.{step}")
-        if seen.get("error_for") == "qwenwork" and seen.get("error") and self.qwen_action:
-            seen["qwen_action"] = self.qwen_action
         return seen
 
-    def _state(self):
-        if self.working:
-            return {"step": self.working, "busy": True, "error": "", "link": self.link}
+    def _choices(self, error=""):
+        offices = self.offices()
+        migration = error == office.LEGACY_QWEN and any(item["id"] == "qwenwork" for item in offices)
+        result = {"step": "login", "busy": False, "error": self.failed or ("" if migration else error), "error_for": self.failed_for,
+                  "services": provider.services(), "models": self.models, "offices": offices}
+        def chatgpt():
+            codex = find_codex()
+            return "ready" if codex and chatgpt_status(codex)[0] else "signed_out"
+        result.update(self.discovery.describe(offices, chatgpt, lambda agent: office.for_setup(agent)[1],
+                                             preferred="qwenwork" if migration else "", selected=connections.selected_id()))
+        if self.desktop_problem:
+            result["desktop_state"] = self.desktop_problem
+        if migration:
+            result["migration"] = "旧版连接已暂停。重新选择千问办公，就能用桌面版当前账号的额度。"
         if self.choosing:
-            return {"step": "login", "busy": False, "choosing": True, "current": self.current_name(), "error": self.failed, "error_for": self.failed_for,
-                    "services": provider.services(), "models": self.models, "offices": self.offices()}
+            result.update(choosing=True, current=self.current_name())
+        return result
+
+    def _state(self):
+        waiting = self.pending_desktop
+        if waiting is not None:
+            return {"step": "login", "busy": False, "error": "", "connecting": desktop_ai.PROVIDER,
+                    "desktop_state": waiting.reason, "choosing": self.choosing}
+        if self.working:
+            name = office.AGENTS.get(self.login_agent, {}).get("name", "ChatGPT")
+            return {"step": self.working, "busy": True, "error": "", "link": self.link, "name": name}
+        blocked = office.selection_problem()
+        if self.choosing or blocked or self.discovery.first_use():
+            return self._choices(blocked)
         agent = office.current()
         if agent:
-            # No Codex at all: the office agent is the brain, on the login its own app keeps.
-            problem = self.office_problem(agent)
+            reason, problem = self.office_status(agent)
+            if reason == "checking" and not self.office_refused:
+                return {"step": "finding", "busy": True, "error": ""}
             if problem or self.office_refused:
+                action = office.sign_in_action(agent) if reason == "signed_out" or self.office_refused else None
+                if desktop_ai.matches(agent) and reason == "closed":
+                    action = "打开千问办公"
                 return {"step": "office", "busy": False, "error": self.failed or problem or office.stale_login(agent).replace("然后再说一次", "然后点“再试一次”"),
-                        "office": agent["id"], "name": agent["name"], "offices": self.offices(), **({"action": act} if (act := office.sign_in_action(agent)) else {})}
+                        "office": agent["id"], "name": agent["name"], "offices": self.offices(), **({"action": action} if action else {})}
             return {"step": "ready", "busy": False, "error": "", "service": agent["id"], **({"found": self.found} if self.found else {})}
         codex = find_codex()
         if (not codex and _installed()) or (codex and self.outdated):
@@ -123,63 +256,58 @@ class Setup:
                 return {"step": "key", "busy": False, "error": self.failed or ("这个 key 用不了了，换一个。" if own_key["key"] else ""), "service": own_key.get("preset") or "custom",
                         "services": provider.services(), "models": self.models}
             return {"step": "ready", "busy": False, "error": "", "service": own_key.get("preset") or "custom"}
-        if codex and (self.logged_in or self._logged_in()):
-            return {"step": "ready", "busy": False, "error": ""}
+        if codex:
+            revision = self.revision
+            if self.logged_in or self._logged_in():
+                with self.starting:
+                    if revision != self.revision:
+                        return self._state()
+                    if self.adopt and not brain.selected():
+                        # Remember the first confirmed choice across restarts, including after it expires.
+                        brain.save({"kind": "codex"})
+                    self.adopt = False
+                return {"step": "ready", "busy": False, "error": ""}
+            if self.logged_in is None:
+                return {"step": "finding", "busy": True, "error": ""}
         if self.broken:
             return {"step": "config", "busy": False, "error": self.broken}
-        if self.adopt and not self.working:
-            self.adopt, self.finding = False, True
-            threading.Thread(target=self._adopt, daemon=True).start()
-        if self.finding:
-            return {"step": "finding", "busy": True, "error": ""}
-        # The first card: an account (an office agent on this Mac, or ChatGPT, which Codex is installed for when it is picked) or a key.
-        return {"step": "login", "busy": False, "error": self.failed, "error_for": self.failed_for, "services": provider.services(), "models": self.models, "offices": self.offices()}
-
-    def _adopt(self):
-        """An office agent on this Mac already logged in becomes the brain, as if picked: its login read from disk, at no cost."""
-        try:
-            for agent in office.installed():
-                found, _, problem = office.for_setup(agent)
-                if found.get("profile") == "shared" and office.QWENWORK_HOME.is_dir():
-                    continue  # An alternative account belongs on the card, never an automatic switch.
-                if not problem:
-                    self.office_seen = (time.time(), (agent, found.get("profile")), "")
-                    office.save(agent, found.get("profile"))
-                    self._count("ok.adopted")
-                    self.found = found["name"] + ("（Qoder 登录）" if found.get("profile") == "shared" else "")
-                    self.companion.submit(self.companion.start_over())
-                    return
-        finally:
-            self.finding = False
+        return self._choices()
 
     def current_name(self):
-        """What the turns run on now, in the words of the first card."""
+        if office.selection_problem():
+            return ""
         agent = office.current()
         if agent:
+            if self.office_refused:
+                return ""
             return agent["name"]
         own_key = provider.current()
         if own_key:
             return provider.PRESETS.get(own_key.get("preset"), {}).get("name") or own_key.get("name") or "中转站"
-        return "ChatGPT" if find_codex() and self.logged_in else ""
+        return "ChatGPT" if self.logged_in else ""
 
     def choose(self):
-        """Only from 模型设置 in the menu: the first card comes back, and what works now keeps working until something else is picked."""
-        if not self.working:
-            self.choosing, self.failed, self.failed_for, self.models = True, "", "", []
+        with self.starting:
+            if not self.working:
+                self._invalidate()
+                self.discovery.reset()
+                self.desktop_problem = ""
+                self.choosing, self.failed, self.failed_for, self.models = True, "", "", []
 
     def close(self):
-        self.choosing, self.failed, self.failed_for, self.models = False, "", "", []
+        with self.starting:
+            self._invalidate()
+            self.cancel()
+            self.choosing, self.failed, self.failed_for, self.models = False, "", "", []
 
     def _logged_in(self):
         # Asked at most every few seconds; a slow answer is not evidence of a missing login, and neither is no answer yet.
         if time.time() - self.checked < 4:
-            return self.logged_in is None
+            return self.logged_in is True
         self.checked = time.time()
         codex = find_codex()
         try:
-            done = subprocess.run([codex, "login", "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=8, env=_with_its_folder(codex))
-            self.logged_in = done.returncode == 0
-            self.broken = "" if self.logged_in else _unreadable_settings(done.stdout + done.stderr)
+            self.logged_in, self.broken = chatgpt_status(codex)
         except subprocess.TimeoutExpired:
             self.logged_in = False
             self.failed = "暂时无法确认登录状态，请稍后重试。"
@@ -193,171 +321,194 @@ class Setup:
 
     def logged_out(self):
         """The model said so: ask again, so the panel can show the step."""
+        self.adopt = False
         self.logged_in, self.checked = False, 0.0
         self.key_refused = bool(provider.current())
         self.office_refused = bool(office.current())
+        self.refreshing = None
         if office.current():
             office.refused(office.current())
             self.office_seen = (0.0, None, "")  # not the half-minute-old answer: the panel is about to ask
 
-    def connect_qwen(self):
-        """Only a click on the separate sign-in action can open the vendor's interactive login."""
-        if self.working or self.qwen_action != "login" or self.failed_for != "qwenwork" or not self.failed:
-            return
-        self.qwen_action = ""
-        found, reason, problem = office.for_setup("qwenwork")
-        if reason == "ready":
-            self.failed = "检测到登录了，再点一次「用千问办公」。"
-        elif reason != "signed_out":
-            self.failed = problem
-        elif office.open_qwen_login():
-            self.failed = "请在终端里完成 Qoder 登录，再点一次「用千问办公」。"
-            self._count("office.qwenwork.login_opened")
-        else:
-            self.failed = "没能打开登录窗口。请更新千问办公，或选择其他账号。"
-            self._count("office.qwenwork.login_unavailable")
+    def use_office(self, agent, *, follow=False):
+        stamp = self._begin(agent)
+        if stamp is None:
+            return False
+        self.desktop_problem = ""
+        binding = None
+        try:
+            if not isinstance(agent, str) or agent not in office.AGENTS or agent not in office.installed():
+                found, reason, problem = {}, "missing", "这台 Mac 上没找到它。"
+            elif agent == desktop_ai.PROVIDER:
+                binding, reason, problem = desktop_ai.check(self.companion)
+                found = {"id": agent, "profile": desktop_ai.PROFILE}
+            else:
+                found, reason, problem = office.for_setup(agent)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            found, reason, problem = {}, "launch", "暂时无法检查这个账号，请稍后再试。"
+        with self.starting:
+            if not self._finish(stamp, agent):
+                return False
+            if binding is not None and reason != "ready":
+                self.desktop_problem = reason
+            if agent in ("qwenwork", "qoder", "workbuddy"):
+                self._count(f"office.{agent}.{reason}")
+            if reason == "signed_out" and office.sign_in_action(found):
+                return self._sign_in(agent)
+            if binding is not None and follow and reason in ("closed", "signed_out", "permission"):
+                self.pending_desktop = connections.PendingDesktop(self, reason)
+                self.pending_desktop.start()
+                return False
+            if problem or reason != "ready":
+                self.failed, self.failed_for = problem or "没能确认账号，请稍后再试。", agent
+                self._count("failed.office")
+                return False
+            self._save_office(agent, found.get("profile"), binding)
+            return True
 
-    def use_office(self, agent, *, shared=False):
-        """An office agent on this Mac as the brain, only from the panel's button. Its login is read first, at no cost, and kept only if it is good."""
-        self.adopt = False
-        confirm = shared and agent == self.failed_for == "qwenwork" and self.qwen_action == "shared" and bool(self.failed)
-        self.qwen_action = ""
-        if self.working:
-            return False
-        if agent not in office.installed():
-            self.failed, self.failed_for = "这台 Mac 上没找到它。", agent
-            return False
-        found, reason, problem = office.for_setup(agent, shared=confirm)
-        alternate = not problem and found.get("profile") == "shared" and office.QWENWORK_HOME.is_dir() and not confirm
-        if agent in ("qwenwork", "qoder", "workbuddy"):
-            self._count(f"office.{agent}.{'shared_available' if alternate else reason}")
-        if agent == "qwenwork" and reason == "signed_out" and os.access(office.QWENWORK_CLI, os.X_OK):
-            self.qwen_action = "login"
-        if alternate:
-            # Do not silently charge a different account when the desktop has its own profile.
-            self.failed, self.failed_for = "没检测到千问办公的登录。也可以用这台 Mac 上已登录的 Qoder。", agent
-            self.qwen_action = "shared"
-            return False
-        if problem and office.sign_in_action(found) and not self.working:
-            return self._sign_in(agent, picked=True)
-        if problem:
-            self.failed, self.failed_for = problem, agent
-            self._count("failed.office")
-            return False
-        self.office_seen = (time.time(), (agent, found.get("profile")), "")
-        office.save(agent, found.get("profile"))
+    def _save_office(self, agent, profile, binding):
+        office.save(agent, profile, binding=binding)
+        self._connected()
+        self.office_seen = (time.time(), (agent, profile), ("ready", ""))
         self._count("ok.office")
-        provider.forget()
-        self.failed, self.office_refused, self.key_refused, self.choosing = "", False, False, False
         self.companion.submit(self.companion.start_over())
-        return True
 
     def use_key(self, service, key, base_url="", model=""):
         """The owner's own key, only from the panel's button: a service in `provider.PRESETS`, or any address that speaks Responses (`custom`, a relay).
         Checked first, at no cost, so a wrong one says so now; the models the service offers come back for the owner to pick from."""
-        self.adopt = False
+        stamp = self._begin("key")
+        if stamp is None:
+            return False
         key = (key or "").strip()
-        self.models = []
-        if (service not in provider.PRESETS and service != "custom") or not key:
-            self.failed = "选你用的服务，再粘贴密钥。"
-            return False
-        problem, self.models = provider.check(service, key, base_url, model)
-        if problem:
-            self.failed = problem
-            self._count("failed.key")
-            return False
-        provider.save(service, key, base_url, model)
-        self._count("ok.key")
-        office.forget()
-        self.failed, self.key_refused, self.models, self.choosing = "", False, [], False
+        if (service not in provider.PRESETS and service != "custom") or not key or re.search(r"\s", key):
+            problem, models = "选你用的服务，再粘贴完整的密钥。", []
+        else:
+            try:
+                problem, models = provider.check(service, key, base_url, model)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                problem, models = "没能确认密钥，请检查网络和服务地址。", []
         with self.starting:
-            if not find_codex() and not self.working:  # The key is kept; Codex goes in, and the brain starts once it is there.
+            if not self._finish(stamp, "key"):
+                return False
+            if problem:
+                self.failed, self.failed_for, self.models = problem, "key", models
+                self._count("failed.key")
+                return False
+            provider.save(service, key, base_url, model)
+            self._connected()
+            self._count("ok.key")
+            if not find_codex():
                 self.working = "install"
                 threading.Thread(target=self._run, args=("install",), daemon=True).start()
                 return True
-        self.companion.submit(self.companion.start_over())
-        return True
+            self.companion.submit(self.companion.start_over())
+            return True
 
     def use_login(self):
-        """Back to a ChatGPT login: the key Tako kept is gone from this Mac, and so is the choice of an office agent."""
-        self.adopt = False
-        provider.forget()
-        office.forget()
-        self.failed, self.key_refused, self.office_refused, self.logged_in, self.checked, self.choosing = "", False, False, None, 0.0, False
-        self.companion.submit(self.companion.start_over())
+        """Old panels used this route. It no longer discards a key before ChatGPT is ready."""
+        self.choose()
+        self.next_step()
 
     def _accept_chatgpt(self):
-        provider.forget()
-        office.forget()
-        self.choosing, self.failed, self.failed_for = False, "", ""
-        self.key_refused = self.office_refused = False
-        self.models = []
+        if not self._available("chatgpt"):
+            return False
+        if brain.current()["kind"] != "codex" or not brain.selected():
+            brain.save({"kind": "codex"})
+        self._connected()
+        self.logged_in, self.checked = True, time.time()
+        return True
 
     def next_step(self):
         """Only ever runs because the owner pressed the button."""
         with self.starting:
-            if self.choosing and not self.working:
-                # Keep the active provider until the replacement actually signs in.
-                self.checked = 0.0
-                if find_codex() and self._logged_in() and self.logged_in is True:
-                    self._accept_chatgpt()
-                    self.companion.submit(self.companion.start_over())
-                    return
-                self.working, self.failed, self.failed_for = "login", "", ""
-                threading.Thread(target=self._run, args=("login",), daemon=True).start()
+            if self.working or self.checking or not self._available("chatgpt"):
                 return
-            step = self.state()["step"]
+            self._invalidate()
+            step = "login" if self.choosing else self.state()["step"]
             if step == "office":
-                # "再试一次": the login is read again, and a good one starts the agent afresh.
                 agent = office.current()
-                if agent and not self.office_problem(agent, fresh=True):
-                    self.failed, self.office_refused = "", False
-                    self.companion.submit(self.companion.start_over())
-                elif agent and office.sign_in_action(agent):
-                    self._sign_in(agent["id"])
-                elif agent:
-                    self.failed = ""
+                if agent:
+                    reason, problem = self.office_status(agent, fresh=True)
+                    if desktop_ai.matches(agent) and reason in ("closed", "permission", "signed_out"):
+                        self.pending_desktop = connections.PendingDesktop(self, reason, saved=brain.current())
+                        self.pending_desktop.start()
+                        return
+                    if reason == "signed_out" or (self.office_refused and reason == "ready"):
+                        if office.sign_in_action(agent):
+                            self._sign_in(agent["id"])
+                            return
+                    if not problem:
+                        self.failed, self.office_refused = "", False
+                        self.companion.submit(self.companion.start_over())
+                    else:
+                        self.failed = problem
             elif step == "config":
                 self._set_settings_aside()
-            elif step in ("install", "update", "login") and not self.working:
+            elif step in ("install", "update", "login"):
+                if step == "login":
+                    self.checked = 0.0
+                    if find_codex() and self._logged_in() and self.logged_in is True:
+                        if self._accept_chatgpt():
+                            self.companion.submit(self.companion.start_over())
+                        return
                 self.working, self.failed, self.failed_for = step, "", ""
+                self.cancelled, self.login_agent = False, "chatgpt"
                 threading.Thread(target=self._run, args=(step,), daemon=True).start()
 
-    def _sign_in(self, agent, picked=False):
-        """An office agent that signs in by itself (WorkBuddy): the browser opens on its own sign-in, and a good one starts the agent afresh. `picked`: from the
-        first card, where the owner chose it, so what it replaces goes as it does when a login that was already good is picked."""
-        self.working, self.failed, self.failed_for, self.link = "login", "", "", ""
-        self.signing_in = office.WorkBuddyLogin(on_url=lambda url: setattr(self, "link", url))
-        threading.Thread(target=self._run_sign_in, args=(agent, picked, self.signing_in), daemon=True).start()
+    def _sign_in(self, agent):
+        factory = {"workbuddy": office.WorkBuddyLogin, "qoder": office.QoderLogin}[agent]
+        self.working, self.failed, self.failed_for, self.link, self.login_agent = "login", "", "", "", agent
+        self.cancelled = False
+        stamp = self.revision
+        def on_url(url):
+            if (self.revision == stamp and self.working == "login" and not self.cancelled
+                    and isinstance(url, str) and re.fullmatch(r"https://[^\s]+", url)):
+                self.link = url
+        self.signing_in = factory(on_url=on_url)
+        threading.Thread(target=self._run_sign_in, args=(agent, stamp, self.signing_in), daemon=True).start()
         return True
 
-    def _run_sign_in(self, agent, picked, signing_in):
+    def _run_sign_in(self, agent, stamp, signing_in):
         done = False
         try:
-            done = signing_in.run()
-            if done:
+            success = signing_in.run()
+            with self.starting:
+                if stamp != self.revision or self.cancelled or signing_in.cancelled:
+                    return
+                if not success:
+                    self.failed, self.failed_for = signing_in.failed or "没有完成授权，请再试一次。", agent
+                    self._count("failed.office_sign_in")
+                    return
+                if not self._available(agent):
+                    return
+                if agent == "workbuddy":
+                    signing_in.accept()
                 office.save(agent)
-                if picked:
-                    provider.forget()
-                self.failed, self.office_refused, self.key_refused, self.choosing = "", False, False, False
+                self._connected()
+                self.office_seen = (time.time(), (agent, None), ("ready", ""))
                 self._count("ok.office_sign_in")
-            elif not signing_in.cancelled:
-                self.failed, self.failed_for = signing_in.failed, agent
-                self._count("failed.office_sign_in")
+                done = True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            with self.starting:
+                if self.revision == stamp and not self.cancelled:
+                    self.failed, self.failed_for = "没能完成连接。请重新选择账号。", agent
+                    self._count("failed.office_sign_in")
         finally:
-            self.working, self.link, self.signing_in = None, "", None
-            self.office_seen = (0.0, None, "")
+            with self.starting:
+                self.working, self.link, self.signing_in, self.login_agent = None, "", None, ""
             self.companion.submit(self.companion.start_over() if done else self.companion.warm())
 
     def cancel(self):
-        """The owner changed their mind. The script npm puts in front of Codex and Codex itself both go, so nothing is left holding the login's port."""
-        if self.signing_in:
-            self.signing_in.cancel()
-        process = self.login
-        if process and process.poll() is None:
+        """Invalidate late replies before stopping the selected process, including the startup race."""
+        with self.starting:
+            self._invalidate()
             self.cancelled = True
-            with contextlib.suppress(OSError):
-                os.killpg(process.pid, signal.SIGKILL)
+            if self.signing_in:
+                self.signing_in.cancel()
+            process = self.login
+            if process and process.poll() is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(process.pid, signal.SIGKILL)
 
     def _set_settings_aside(self):
         """Only for the button that says so: the file keeps its contents and its folder, under another name."""
@@ -381,9 +532,13 @@ class Setup:
                     if found and not self.link:
                         self.link = found[0]
 
-        self.link, self.cancelled = "", False
+        self.link = ""
+        if self.cancelled:
+            return False
         self.login = subprocess.Popen([codex, "login"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                       env=_with_its_folder(codex), start_new_session=True)
+        if self.cancelled:
+            self.cancel()
         listening = threading.Thread(target=listen, args=(self.login.stdout,), daemon=True)
         listening.start()
         try:
@@ -402,7 +557,11 @@ class Setup:
             self.failed = _why_login_failed(said)
             self._count(f"failed.login.{_login_failure_kind(said)}")
             return False
-        self.logged_in, self.broken = True, ""
+        self.checked = 0.0
+        if not self._logged_in() or self.logged_in is not True:
+            self.failed = "还没有确认 ChatGPT 登录。请在浏览器中确认账号后再试。"
+            return False
+        self.broken = ""
         self._count("ok.chatgpt")
         return True
 
@@ -410,7 +569,7 @@ class Setup:
         try:
             # Four minutes: where OpenAI and GitHub crawl (mainland China) the mirror below is quicker than waiting longer.
             done = not subprocess.run(["/bin/sh", "-c", self.INSTALL], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240,
-                                      env={**os.environ, "CODEX_NON_INTERACTIVE": "1"}).returncode
+                                      env={**brain.client_env(), "CODEX_NON_INTERACTIVE": "1"}).returncode
         except subprocess.TimeoutExpired:
             done = False
         if done:
@@ -437,10 +596,10 @@ class Setup:
                         self.failed_for = "chatgpt"
                         return
                     self.working = "login"
-                changed = self._log_in()
-                if changed and self.choosing:
-                    self._accept_chatgpt()
-                if not changed:
+                success = self._log_in()
+                with self.starting:
+                    changed = success and not self.cancelled and self._accept_chatgpt()
+                if not changed and not self.cancelled:
                     self.failed_for = "chatgpt"
             else:
                 changed = self._install()
@@ -452,8 +611,9 @@ class Setup:
             self.failed = "这一步没有走通，检查网络后再试一次。"
             self._count(f"failed.{step}")
         finally:
-            self.working, self.login, self.link = None, None, ""
-            self.checked = 0.0
+            with self.starting:
+                self.working, self.login, self.link, self.login_agent = None, None, "", ""
+                self.checked = 0.0
             self.companion.submit(self.companion.start_over() if changed else self.companion.warm())
 
 
@@ -463,7 +623,7 @@ def _codex_home():
 
 def _with_its_folder(executable):
     """Codex's own tools, and the node a Codex from npm needs, sit next to it."""
-    return {**os.environ, "PATH": f"{Path(executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"}
+    return {**brain.client_env(), "PATH": f"{Path(executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"}
 
 
 def _unreadable_settings(said):

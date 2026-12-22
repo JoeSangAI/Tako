@@ -1,0 +1,341 @@
+"""Mac WeChat regressions. Reuse the isolated brain and public cases from test_turns and wechat_fill.swift."""
+import asyncio
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import test_turns as scenes
+
+
+class WeChatCompatibility(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        scenes.Inside.setUpClass()
+        cls.addClassCleanup(scenes.Inside.tearDownClass)
+
+    async def asyncSetUp(self):
+        self.tako = scenes.Inside.server.Companion(None)
+        self.tako.loop = asyncio.get_running_loop()
+        self.addAsyncCleanup(self.tako.runtime.close)
+        self.app = scenes.Inside.server.WECHAT
+        self.window = {"app": "微信", "bundle": self.app, "id": "9", "title": "微信"}
+        self.title = "产品讨论组 (12)"
+        self.text = "周三下午两点开产品评审，每人准备一页纸。"
+        self.enterContext(patch("chats.HAS_WECHAT", False))
+        self.enterContext(patch("chats.reader.WXEXPORT", None))
+        self.enterContext(patch("hands.HAS_WECHAT", False))
+        await self.tako.stick(self.window)
+        await self.tako.follow_header([self.title], window_id="9")
+        self.job = scenes.Inside.turns.Job(self.tako.chat, self.tako.events, self.window)
+
+    async def test_panel_generation_is_checked_on_the_loop_before_any_native_work(self):
+        calls = []
+        async def native(command, **args):
+            calls.append(command)
+            return {"ok": False}
+        self.tako.native = native
+        shown = self.tako.generation
+        await self.tako.stick({**self.window, "id": "10"})
+        await self.tako.follow_header([self.title], window_id="10")
+        calls.clear()
+        self.assertNotEqual(self.tako.generation, shown)
+        result = await self.tako.fill(self.text, panel_generation=shown)
+        self.assertTrue(result["targetChanged"])
+        self.assertFalse(result["attempted"])
+        self.assertEqual(calls, [])
+
+    async def test_switch_while_submitting_does_not_move_the_question_or_stop_the_next_task(self):
+        generation = self.tako.generation
+        shown = self.tako.chat["username"]
+        self.tako.looking(self.app)
+        pending = asyncio.create_task(asyncio.to_thread(self.tako.ask, self.text, shown=shown, generation=generation))
+        await asyncio.sleep(.06)
+        self.assertFalse(pending.done())
+        await self.tako.follow_header(["文件传输助手"], window_id="9")
+        self.assertFalse(await pending)
+        self.assertFalse(self.tako.active)
+        self.assertNotIn(self.text, [e.get("text") for e in self.tako.events])
+        with patch.object(self.tako, "_drop_fills") as clear:
+            await self.tako.stop(panel_generation=generation)
+            clear.assert_not_called()
+        self.assertEqual(self.tako.chat["name"], "文件传输助手")
+
+    async def test_delayed_panel_request_cannot_follow_a_same_name_to_another_window(self):
+        generation = self.tako.generation
+        shown = self.tako.chat["username"]
+        await self.tako.stick({**self.window, "id": "10"})
+        await self.tako.follow_header([self.title], window_id="10")
+        self.assertFalse(await asyncio.to_thread(self.tako.ask, self.text, shown=shown, generation=generation))
+        self.assertFalse(self.tako.active)
+        self.assertFalse(self.tako.events)
+
+    async def test_current_panel_request_after_a_short_refresh_preserves_its_recipient(self):
+        generation = self.tako.generation
+        shown = self.tako.chat["username"]
+        self.tako.looking(self.app, selection=False)
+        with patch.object(scenes.Inside.server.greet, "secret", return_value=self.title):
+            accepted = asyncio.create_task(asyncio.to_thread(self.tako.ask, self.text, shown=shown, generation=generation))
+            await asyncio.sleep(.06)
+            self.tako.stop_looking()
+            self.assertTrue(await accepted)
+            await asyncio.sleep(0)
+        self.assertEqual([e.get("text") for e in self.tako.events if e.get("role") == "owner"], [self.text])
+
+    async def test_same_name_reselected_while_the_native_hand_waits(self):
+        # After the title check, the native hand waits for the pointer. The
+        # panel can open another same-named group before it takes the clipboard.
+        permission = []
+
+        async def native(command, **args):
+            if command == "resolve":
+                return dict(self.window, ok=True, stuck=True)
+            if command == "titles":
+                return {"ok": True, "lines": [self.title]}
+            self.assertEqual(command, "fill")
+            current = args["_current"]
+            permission.append(current())
+            self.tako.looking(self.app, selection=True)
+            permission.append(current())
+            await self.tako.follow_header([self.title], window_id="9")
+            permission.append(current())
+            return {"ok": False, "attempted": False, "stage": "header"}
+
+        self.tako.native = native
+        result = await self.tako.fill(self.text, job=self.job)
+        self.assertEqual(permission, [True, False, False])
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.tako.held)
+
+    async def test_late_settle_does_not_attach_an_old_window_to_a_new_one(self):
+        # A title read started before the current window and click changed.
+        async def native(command, **args):
+            self.assertEqual(command, "titles")
+            await self.tako.stick(dict(self.window, id="10"))
+            await self.tako.follow_header(["小林"], window_id="10")
+            return {"ok": True, "lines": [self.title]}
+
+        self.tako.native = native
+        await self.tako.settle_chat()
+        self.assertEqual(self.tako.chat["name"], "小林")
+        self.assertEqual(self.tako.chat["visible_window"], "10")
+
+    async def test_near_name_or_secondary_title_does_not_select_a_recipient(self):
+        name = "产品讨论组"
+        room = {"username": "project@chatroom", "name": name}
+        with patch("chats.HAS_WECHAT", True), patch("chats.reader.WXEXPORT", scenes.Inside.home):
+            self.tako._index_names = lambda: {name: [room]}
+            self.tako._sessions = lambda: {room["username"]: 1}
+            self.assertTrue(self.tako.fill_target(name, [self.title], [], room))
+            for target in (room, None):
+                self.assertFalse(self.tako.fill_target(name, ["产品讨论群 (12)"], [self.title], target))
+                self.assertFalse(self.tako.fill_target(name, ["小林", self.title], [], target))
+            with patch.object(self.tako, "_index_names", side_effect=PermissionError):
+                self.assertFalse(self.tako.fill_target(name, [self.title], [], room))
+        person = {"username": "xiaolin", "name": "小林"}
+        self.assertFalse(self.tako.fill_target("小林", ["小林"], [], person), "lost reader")
+
+    async def test_truncation_is_never_a_shorter_room_or_a_name_only_address(self):
+        # The visible prefix is also a complete name in the contact list.
+        prefix = "产品讨论组"
+        small = {"username": "g3@chatroom", "name": prefix}
+        large = {"username": "g6@chatroom", "name": prefix + "1"}
+        self.tako._index_names = lambda: {c["name"]: [c] for c in (small, large)}
+        self.tako.groups = {"sizes": {small["username"]: 3, large["username"]: 6}}
+        self.tako.groups_stamp = (1,)
+        partial = [prefix + "… (6)"]
+        self.assertFalse(self.tako.fill_target(prefix, partial, []))
+        self.assertIsNone(self.tako.open_chat(partial))
+        with patch("chats.HAS_WECHAT", True), patch("chats.reader.WXEXPORT", scenes.Inside.home), \
+             patch("chats.reader.contact_signature", return_value=(1,)):
+            self.assertEqual(self.tako.open_chat(partial), large)
+            self.assertTrue(self.tako.fill_target(large["name"], partial, [], large))
+            self.assertFalse(self.tako.fill_target(prefix, partial, [], small))
+            self.assertFalse(self.tako.fill_target(prefix, partial, []))
+            self.assertIsNone(self.tako.open_chat([prefix + "..."]))
+            self.tako.groups["sizes"][small["username"]] = 6
+            self.assertIsNone(self.tako.open_chat(partial))
+            self.assertFalse(self.tako.fill_target(large["name"], partial, [], large))
+
+    async def test_closed_window_keeps_the_queued_text_available_without_pasting(self):
+        callbacks, messages = [], []
+        self.tako._later = callbacks.append
+        self.tako._say_to_owner = lambda _, text, mark: messages.append(text)
+        self.tako._tell_threads = lambda *a, **kw: None
+
+        async def native(command, **args):
+            self.assertIn(command, ("isBack", "followDone"))
+            return {"error": "窗口已关闭"}
+
+        self.tako.native = native
+        key = self.tako._fill_key(self.job, "9", self.title)
+        self.tako._hold_fill(key, self.text, [], "9", None, self.job, "微信")
+        await callbacks.pop()
+        self.assertFalse(self.tako.held)
+        self.assertEqual(__import__("guards").last_draft(messages[-1]), self.text)
+
+    async def test_a_cached_unnamed_room_is_not_proof_after_losing_access(self):
+        self.tako._index_names = lambda: {}
+        self.tako._sessions = lambda: {}
+        self.tako.groups = {"unnamed": [("g3@chatroom", 3, ["阿青", "老马"])]}
+        self.tako.groups_stamp = (1,)
+        title = ["阿青、老马(3)"]
+        with patch("chats.HAS_WECHAT", True), patch("chats.reader.WXEXPORT", scenes.Inside.home), \
+             patch("chats.reader.contact_signature", return_value=(1,)) as signature:
+            room = self.tako.open_chat(title)
+            self.assertEqual(room["username"], "g3@chatroom")
+            self.assertTrue(self.tako.fill_target(room["name"], title, [], room))
+            signature.side_effect = PermissionError
+            self.assertFalse(self.tako.fill_target(room["name"], title, [], room))
+            self.assertNotEqual((self.tako.open_chat(title) or {}).get("username"), room["username"])
+
+    async def test_files_not_verified_leave_only_a_never_attempted_caption(self):
+        files = [str(scenes.ROOT / "docs/assets/icon.png")]
+        for attempted in (False, True):
+            calls = []
+            job = scenes.Inside.turns.Job(self.tako.chat, self.tako.events, self.window)
+
+            async def native(command, **args):
+                if command == "resolve":
+                    return dict(self.window, ok=True, stuck=True)
+                if command == "titles":
+                    return {"ok": True, "lines": [self.title]}
+                self.assertEqual(command, "fill")
+                calls.append(command)
+                return {"ok": False, "attempted": True, "filesAttempted": True, "textAttempted": attempted,
+                        "unverified": True, "error": "请核对附件"}
+
+            self.tako.native = native
+            for _ in range(2):
+                result = await self.tako.fill(self.text, files=files, job=job)
+                self.assertTrue(result["unverified"])
+            self.assertEqual(calls, ["fill"])
+            shown = self.tako._with_unplaced_draft(job, result["error"])
+            self.assertEqual(__import__("guards").last_draft(shown) or "", "" if attempted else self.text)
+
+
+@unittest.skipUnless(shutil.which("swiftc"), "needs Swift")
+class NativeCompatibility(unittest.TestCase):
+    def test_header_and_editor(self):
+        # Timings and dimensions measured on the main window. Only public
+        # names, text and real project files are used to exercise the draft.
+        harness = r'''
+import Foundation
+import QuartzCore
+@main struct Checks {
+    static func main() async {
+        let title = ["产品讨论组 (12)"]
+        let text = "周三下午两点开产品评审，每人准备一页纸。"
+        let first = String(text.prefix(6)), rest = String(text.dropFirst(6))
+        let draft = WeChatDraft(proof: title, files: [], text: text, textAttempted: true)
+        precondition(draft.alreadyPresent(in: [first, rest]))
+        precondition(draft.alreadyPresent(in: ["PNG", first, rest, "GIF"]))
+        precondition(!draft.alreadyPresent(in: [first, String(rest.dropLast())]))
+        precondition(!draft.verified(before: [first, rest], after: [text]))
+        precondition(draft.verified(before: [], after: [first, rest]))
+        let mixed = WeChatDraft(proof: title, files: [], text: text + "\n" + text, textAttempted: true)
+        precondition(mixed.alreadyPresent(in: [first, rest, first, rest]))
+        precondition(mixed.verified(before: [], after: [first, rest, first, rest]))
+        precondition(!mixed.verified(before: [], after: [first, rest, first, String(rest.dropLast())]))
+        let asset = URL(fileURLWithPath: "docs/assets/icon.png")
+        precondition(FileManager.default.fileExists(atPath: asset.path))
+        let batch = WeChatDraft(proof: title, files: [asset.path], text: text, filesAttempted: true, textAttempted: true)
+        precondition(batch.verified(before: [], after: [asset.lastPathComponent, first, rest], withFiles: [asset.lastPathComponent]))
+        precondition(!batch.verified(before: [], after: [first, rest], withFiles: [asset.lastPathComponent]))
+        let search: WeChatHeaderLayout.Observation = (156, 195, 20/62, 34/62, "Q 搜索", [])
+        let chat: WeChatHeaderLayout.Observation = (316, 427, 19/62, 34/62, title[0], [])
+        let menu: WeChatHeaderLayout.Observation = (716, 732, 19/62, 34/62, "更多", [])
+        let above: WeChatHeaderLayout.Observation = (316, 427, 0, 12/62, "微信", [])
+        let result = WeChatHeaderLayout.read([above, search, menu, chat], width: 758, known: 0)
+        precondition(result.lines == title)
+        let a = WeChatHeaderRound.titleStamp((1, title, [], result.listEnd))
+        let b = WeChatHeaderRound.titleStamp((2, title, ["小林"], result.listEnd))
+        precondition(a != nil && a == b)
+        precondition(a != WeChatHeaderRound.titleStamp((2, ["产品讨论组 (13)"], [], result.listEnd)))
+        var round = WeChatHeaderRound()
+        let start = round.observe(band: a, sent: 0, waiting: true, elapsed: 0.592, duration: 0.469)
+        precondition(start.send && !start.settled && (start.delay ?? 1) < 0.12)
+        let end = round.observe(band: b, sent: a!, waiting: true, elapsed: 0.806, duration: 0.105)
+        precondition(end.send && end.settled && end.delay == nil)
+        var redraw = WeChatHeaderRound()
+        _ = redraw.observe(band: a, sent: a!, waiting: true, elapsed: 0.126, duration: 0.061)
+        let old = redraw.observe(band: b, sent: a!, waiting: true, elapsed: 0.396, duration: 0.059)
+        precondition(old.send && old.settled && old.delay != nil)
+        var slowList = WeChatHeaderRound(selection: true)
+        _ = slowList.observe(band: a, sent: a!, waiting: true, elapsed: 0.126, duration: 0.061)
+        _ = slowList.observe(band: b, sent: a!, waiting: true, elapsed: 0.396, duration: 0.059)
+        let lastCheck = slowList.observe(band: b, sent: a!, waiting: false, elapsed: 0.91, duration: 0.059)
+        precondition(!lastCheck.send && lastCheck.delay != nil)
+        let late = slowList.observe(band: 43, sent: a!, waiting: false, elapsed: 1.76, duration: 0.061)
+        let newTitle = slowList.observe(band: 43, sent: 43, waiting: false, elapsed: 1.98, duration: 0.061)
+        precondition(late.send && !late.settled && newTitle.send && newTitle.settled && newTitle.delay == nil)
+        let editClick = redraw.observe(band: b, sent: a!, waiting: false, elapsed: 0.92, duration: 0.059)
+        precondition(!editClick.send && editClick.delay == nil)
+        let window = CGRect(x: -800, y: 80, width: 800, height: 530)
+        let spot = WeChatDraft.spot(in: window, listEnd: 270)!
+        let field = CGRect(x: -510, y: 450, width: 490, height: 125)
+        func accepts(_ role: String, _ subrole: String = "", _ box: CGRect? = nil, _ length: Int? = nil) -> Bool {
+            WeChatDraft.editor(role: role, subrole: subrole, box: box, in: window, at: spot,
+                               selection: length.map { CFRange(location: 0, length: $0) })
+        }
+        precondition(accepts("AXTextArea", "", field, 0))
+        precondition(accepts("AXTextField", "", field))
+        precondition(accepts("AXGroup"))
+        precondition(!accepts("AXTextArea", "", field, 1))
+        precondition(!accepts("AXTextField", "AXSecureTextField", field, 0))
+        precondition(!accepts("AXTextField", "AXSearchField", field, 0))
+        precondition(!accepts("AXTextArea", "", window, 0))
+        precondition(!accepts("AXTextArea", "", field.offsetBy(dx: 800, dy: 0), 0))
+        precondition(!accepts("AXButton", "", field))
+        precondition(WeChatDraft.ownsFocus(window: 9, focused: 9, first: 10))
+        precondition(!WeChatDraft.ownsFocus(window: 9, focused: 10, first: 9))
+        precondition(WeChatDraft.ownsFocus(window: 9, focused: nil, first: 9))
+        precondition(!WeChatDraft.ownsFocus(window: 9, focused: nil, first: 10))
+        precondition(!WeChatDraft.ownsFocus(window: 9, focused: nil, first: nil))
+        let cached = HeaderCapture(reader: { _, width, _, _, _ in
+            (Int(width), title, [], 0)
+        }, front: { _ in true }, maxAge: 10)
+        let wide = await cached.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
+        let narrow = await cached.read(windowID: 9, width: 758, listEnd: 0, frontPID: 1)
+        precondition(wide?.band == 800 && narrow?.band == 758)
+        actor Permission {
+            var on = true
+            var reads = 0
+            func grant(_ v: Bool) { on = v }
+            func read() -> Int { reads += 1; return reads }
+        }
+        let permission = Permission()
+        let gated = HeaderCapture(reader: { _, _, _, _, _ in
+            let n = await permission.read()
+            if n == 2 { await permission.grant(false) }
+            return (n, title, [], 0)
+        }, front: { _ in await permission.on }, maxAge: 10)
+        let initial = await gated.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
+        await permission.grant(false)
+        let revoked = await gated.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
+        await permission.grant(true)
+        let revokedDuringRead = await gated.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
+        await permission.grant(true)
+        let fresh = await gated.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
+        await gated.discard()
+        let afterReset = await gated.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
+        precondition(initial?.band == 1 && revoked == nil && revokedDuringRead == nil)
+        precondition(fresh?.band == 3 && afterReset?.band == 4)
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="tako-wechat-") as directory:
+            root = pathlib.Path(directory)
+            script, binary = root / "Checks.swift", root / "checks"
+            script.write_text(harness)
+            cache = os.environ.get("SWIFT_MODULECACHE_PATH") or str(root / "cache")
+            subprocess.run(["swiftc", "-parse-as-library", "-module-cache-path", cache,
+                            "Sources/native/HeaderCapture.swift", str(script), "-o", str(binary)], cwd=scenes.ROOT, check=True)
+            subprocess.run([str(binary)], cwd=scenes.ROOT, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

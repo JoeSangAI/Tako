@@ -1,6 +1,8 @@
 # 换大脑前先跑的基线
 
-Tako 的大脑可以换：主人自己的 Codex 登录、`provider.py` 里任何讲 Responses 的服务商，或 `office.py` 里的 ACP 智能体（WorkBuddy、Qoder、千问办公，以及主人自己写上的 Claude Code）。换哪一个都只改 Tako 文件夹里的 `brain.json` 这一个文件（`brain.py`），上面的 Tako 不变：
+Tako 可以使用本机的 ChatGPT 登录、支持 Responses 的密钥服务，以及 WorkBuddy、Qoder 和手动配置的 Claude Code。模型选择由 `brain.py` 保存在 `brain.json` 中。
+
+[千问办公桌面版](PRIVACY.md#千问办公独立连接)只接收用户主动提交的面板文字。运行 `tests/test_desktop_ai.py` 检查选择、取消、追问、重复提交保护和旧配置迁移。真实任务须用获准使用的账号验证，并单独记录版本和用量。下列窗口操作基线适用于支持本机工具的连接。
 
 ```
 {"kind": "codex", "model": "<模型>"}

@@ -27,6 +27,7 @@ SETTLE_SECONDS = 3   # the longest a word in a chat app waits to know which chat
 LOOKING_SECONDS = 3  # a chat app said its chat may be changing and never said what it read: by then it is a chat it could not tell
 FIRST_READ = threading.RLock()  # the name list, chat list and groups are read the first time once, by whoever comes first
 SHOW_LOOKING_SECONDS = 0.5  # unconfirmed this long, the panel says 正在看… instead of the chat before; a quicker answer goes straight from one name to the next
+CLIPPED_TITLE = re.compile(r"(?:[⋯…]+|\.{2,})\s*(?:[(（]\s*\d{1,5}\s*[)）])?\s*$")
 
 
 def render(rows):
@@ -427,28 +428,46 @@ class Chats:
         return [i["id"] for i in held if any(normalized(name) in there for name in [i["place"]["chat"], *str(i["place"].get("names") or "").split("\n")] if name)]
 
     def _group_headers(self):
-        return self._kept("groups", reader.group_headers, reader.contact_signature) or {}
+        headers = self._kept("groups", reader.group_headers, reader.contact_signature)
+        # The cache can survive a permission change or an account refresh.
+        # Names assembled from members need the same proof as matching counts.
+        if not headers or self.index_health.get("groups", ("ready",))[0] != "ready":
+            return {}
+        with contextlib.suppress(Exception):
+            if self.groups_stamp and self.groups_stamp == reader.contact_signature() and headers is self.groups:
+                return headers
+        return {}
 
-    def _room_by_count(self, titles, rooms):
+    def _room_by_count(self, titles, rooms, *, clipped=False):
         """Two actual rooms with the same title. Only the first reading counts,
         and only when every candidate has a current, known membership."""
         if not titles or not all(c["username"].endswith("@chatroom") for c in rooms):
             return None
         key = normalized(titles[0])
         count = re.search(r"[(（]\s*(\d{1,5})\s*[)）]\s*$", titles[0])
-        if not key or not count or any(normalized(c["name"]) != key for c in rooms):
+        if not key or not count or not rooms:
             return None
-        headers = self._group_headers()
-        sizes = headers.get("sizes") or {}
-        try:
-            if not self.groups_stamp or self.groups_stamp != reader.contact_signature() or headers is not self.groups:
-                return None
-        except Exception:
+        if not clipped and any(normalized(c["name"]) != key for c in rooms):
             return None
+        sizes = self._group_headers().get("sizes") or {}
         if not all(c["username"] in sizes for c in rooms):
             return None
         matches = [c for c in rooms if sizes[c["username"]] == int(count[1])]
         return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _cut_name(titles):
+        # Unnamed rooms have a separate, member-based resolver.
+        return bool(titles and "、" not in titles[0] and CLIPPED_TITLE.search(titles[0]))
+
+    def _cut_room(self, titles):
+        # An ellipsis is not an exact match for a shorter contact. A room
+        # requires both a substantial prefix and its current, unique count.
+        prefix = normalized(titles[0])
+        if len(prefix) < 4 or not HAS_WECHAT or not reader.WXEXPORT:
+            return None
+        rooms = [c for key, choices in self._index_names().items() if key.startswith(prefix) for c in choices]
+        return self._room_by_count(titles, rooms, clipped=True)
 
     def _candidates(self, titles):
         """Chats whose name matches what was read off the window header. Every exact match before any near one: a second guess read right beats a first guess read nearly.
@@ -514,6 +533,8 @@ class Chats:
     def which_chat(self, titles):
         """The chat a header read means: (key, chat) or (None, None). The one answer to "which chat is open": the panel follows it, and a fill checks against it,
         so Tako never tells the owner it is in a chat and then refuses to write there."""
+        if self._cut_name(titles):
+            return normalized(titles[0]), self._cut_room(titles)
         key, chats = self._candidates(titles)
         if not chats:
             return None, None
@@ -532,6 +553,8 @@ class Chats:
                 return self._by_title(titles)[1]
         # A visible title alone is not a stable account or contact id. Only
         # the primary reading counts, including punctuation and group size.
+        if self._cut_name(titles):
+            return None
         title = titles[0].strip() if titles else ""
         if not normalized(title):
             return None
@@ -546,7 +569,13 @@ class Chats:
                     return normalized(chat["name"]) == normalized(want)
                 if key:
                     return False
-        return any(same_chat(want, line) for line in titles)
+        return not self._cut_name(titles) and any(same_chat(want, line) for line in titles)
+
+    def _visible_current(self, chat, window):
+        """A title without a stable id belongs only to this one selection."""
+        shown = self.window or {}
+        return bool(not self.looking_since and not self.visible_selection and self.chat is chat
+                    and shown.get("bundle") == WECHAT and chat.get("visible_window") == str(shown.get("id")) == str(window))
 
     def fill_target(self, name, primary, alternatives, current=None):
         """Bind to the conversation that took the request. Group display names
@@ -556,21 +585,30 @@ class Chats:
             return False
         if not name or not normalized(name):
             return False
+        if self._cut_name(primary):
+            if not (current or {}).get("username", "").endswith("@chatroom"):
+                return False
+            with contextlib.suppress(Exception):
+                room = self._cut_room(primary)
+                return bool(room and room["username"] == current["username"])
+            return False
         if (current or {}).get("visible"):
-            return bool(not self.looking_since and not self.visible_selection and self.chat is current
-                        and current.get("visible_window") == str((self.window or {}).get("id"))
+            return bool(self._visible_current(current, current.get("visible_window"))
                         and len(primary) == 1 and primary[0].strip() == name == current["name"])
         requested = (current or {}).get("username", "")
         stable = requested and not requested.startswith(("title:", "window:"))
+        first = normalized(primary[0])
+        if not first:
+            return False
         if HAS_WECHAT and reader.WXEXPORT:
             try:
-                # A clear first reading cannot be overruled by an alternative.
-                _, choices = self._candidates(primary)
-                # For the current room an OCR alternative must not turn
-                # an unrecognised primary header into permission to write.
-                if not choices and alternatives and not current:
-                    _, choices = self._candidates(primary + alternatives)
+                # Recognition can suggest a nearby spelling to the panel. A
+                # paste needs an exact primary title. For unnamed groups the
+                # member-based resolver returns the actual rendered title.
+                _, choices = self._candidates(primary[:1])
                 if choices:
+                    if any(normalized(c["name"]) != first for c in choices):
+                        return False
                     ids = {c.get("username") for c in choices}
                     if len(ids) > 1:
                         # The recent list can lag or omit a room. A count can
@@ -593,13 +631,13 @@ class Chats:
                 # A title is not proof of a database identity if the lookup failed.
                 if stable:
                     return False
-        if stable and requested.endswith("@chatroom"):
-            # Losing the reader cannot downgrade an established group ID
-            # to a comparison of two (possibly shared) display names.
+        if stable:
+            # Losing the reader cannot downgrade an established account,
+            # contact or room id to a comparison of two display names.
             return False
         if current:
-            return any(normalized(name) == normalized(t) for t in primary)
-        return any(same_chat(name, t, allow_typo=False) for t in primary)
+            return normalized(name) == first
+        return same_chat(name, primary[0], allow_typo=False)
 
     def looking(self, bundle, seq=None, *, selection=True):
         """A click on the chat app's window, or the app coming forward: the chat may be changing. The answer is unconfirmed until the app says what it read;
@@ -816,12 +854,23 @@ class Chats:
         app = chat_app((self.window or {}).get("bundle"))
         if not app:
             return
-        seen = await self.native("titles", timeout=SETTLE_SECONDS, window=str(self.window.get("id") or ""))
+        # While Vision or a cold index is running another event may already
+        # have identified the new chat. The earlier answer belongs only there.
+        def origin():
+            shown = self.window or {}
+            return str(shown.get("id") or ""), shown.get("bundle"), self.generation, self.header_seq, self.looking_since
+
+        before = origin()
+        seen = await self.native("titles", timeout=SETTLE_SECONDS, window=before[0])
+        if origin() != before:
+            return
         lines = [str(t) for t in (seen.get("lines") or []) + (seen.get("others") or [])][:12]
         if app == "dingtalk":
             chat = dingtalk_chat(lines[0])[1] if lines and normalized(lines[0]) else None
         else:
             chat = await asyncio.to_thread(self.open_chat, lines) if lines else None
+            if origin() != before:
+                return
         # DingTalk's Accessibility is exact: no name there is no chat open. WeChat's picture read is not: nothing read now (a pop-up over the strip, say)
         # leaves a chat confirmed since the last click where it is; unconfirmed, it is one it could not tell.
         if chat or app == "dingtalk" or not (self.chat and not self.looking_since and not self.chat.get("unknown")):

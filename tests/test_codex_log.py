@@ -33,7 +33,15 @@ db.commit()
 for line in sys.stdin:
     message = json.loads(line)
     if "id" in message:
-        print(json.dumps({{"id": message["id"], "result": {{}}}}), flush=True)
+        result = {{}}
+        if message.get("method") == "account/read":
+            assert message.get("params") == {{"refreshToken": False}}
+            result = {{"account": {{"type": os.environ.get("ACCOUNT_KIND", "chatgpt")}}, "requiresOpenaiAuth": True}}
+        if message.get("method") == "thread/start":
+            result = {{"thread": {{"modelProvider": os.environ.get("THREAD_PROVIDER", "openai")}}}}
+            if os.environ.get("SWITCH_TO_KEY"):
+                print(json.dumps({{"method": "account/updated", "params": {{"authMode": "apikey"}}}}), flush=True)
+        print(json.dumps({{"id": message["id"], "result": result}}), flush=True)
 """
 
 
@@ -67,6 +75,39 @@ class CodexLog(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.state / "logs_2.sqlite")) as db, db:
             db.execute("INSERT INTO logs (feedback_log_body) VALUES ('a whole screenshot')")
             return db.execute("SELECT feedback_log_body FROM logs").fetchall()
+
+    def test_an_api_key_is_not_a_chatgpt_login(self):
+        for mode in ("apiKey", "amazonBedrock", "agentIdentity"):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, ACCOUNT_KIND=mode):
+                with self.assertRaisesRegex(codex_runtime.RuntimeErrorCode, "unauthorized"):
+                    self._start()
+
+    def test_a_running_login_changing_to_an_api_key_stops_before_a_prompt(self):
+        async def go():
+            runtime = codex_runtime.CodexRuntime(str(self.codex))
+            try:
+                await runtime.start()
+                self.assertTrue(runtime.chatgpt)
+                await runtime.start_thread(str(self.folder))
+                self.assertFalse(runtime.chatgpt)
+                with self.assertRaisesRegex(codex_runtime.RuntimeErrorCode, "unauthorized"):
+                    await runtime.start_turn(self.id(), self.id())
+            finally:
+                await runtime.close()
+        with mock.patch.dict(os.environ, SWITCH_TO_KEY="1"):
+            asyncio.run(go())
+
+    def test_a_different_provider_in_the_new_thread_is_refused(self):
+        async def go():
+            runtime = codex_runtime.CodexRuntime(str(self.codex))
+            try:
+                await runtime.start()
+                with self.assertRaisesRegex(codex_runtime.RuntimeErrorCode, "account_changed"):
+                    await runtime.start_thread(str(self.folder))
+            finally:
+                await runtime.close()
+        with mock.patch.dict(os.environ, THREAD_PROVIDER="tako"):
+            asyncio.run(go())
 
     def test_a_screenshot_in_a_tool_result_is_not_kept(self):
         self._start()

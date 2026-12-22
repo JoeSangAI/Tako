@@ -1,6 +1,7 @@
 """First-run login, against a stand-in for `codex login`: no browser, no network, no real account.
 Run: python3 tests/test_first_run.py
 """
+import asyncio
 import json
 import os
 import pathlib
@@ -67,8 +68,10 @@ class Companion:
 
 class LoginStep(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
         self.home = pathlib.Path(tempfile.mkdtemp(prefix="tako-login-"))
         self.addCleanup(shutil.rmtree, self.home, True)
+        # This suite covers the offline build, even on a workstation set up for the separate relay tests.
         self.bin = self.home / "bin"
         self.bin.mkdir()
         self.codex = self.bin / "codex"
@@ -121,7 +124,46 @@ class LoginStep(unittest.TestCase):
         # The panel can ask again while the first check is still out. A logged-in owner must not see the login step flash by.
         (self.bin / "logged_in").write_text("")
         self.setup.checked = time.time()
+        self.assertEqual(self.setup.state()["step"], "finding")
+        self.assertFalse(brain.selected())
+        self.setup.checked = 0
         self.assertEqual(self.setup.state()["step"], "ready")
+
+    def test_the_first_confirmed_chatgpt_login_stays_selected_after_restart(self):
+        self.setup.adopt = True
+        (self.bin / "logged_in").touch()
+        self.assertEqual(self.setup.state()["step"], "ready")
+        self.assertTrue(brain.selected())
+        (self.bin / "logged_in").unlink()
+        fresh = first_run.Setup(self.companion)
+        self.assertFalse(fresh.adopt)
+        self.assertEqual(fresh.state()["step"], "login")
+
+    def test_a_changed_model_list_keeps_the_same_provider_and_requires_a_choice(self):
+        from unittest.mock import patch
+        # Exercise a revision of the catalogue using the model ids actually configured in this checkout.
+        previous = provider.PRESETS["qwen"]
+        old = {**previous, "model": provider.PRESETS["deepseek"]["model"]}
+        available = previous["model"]
+        with patch.dict(provider.PRESETS, {"qwen": old}), \
+             patch.object(provider, "_curl", return_value=(200, json.dumps({"data": [{"id": available}]}))) as probe:
+            self.assertFalse(self.setup.use_key("qwen", self.id()))
+            self.assertEqual(self.setup.models, [available])
+            self.assertFalse(brain.selected())
+            self.assertFalse(self.setup.use_key("qwen", self.id(), model=old["model"]))
+            self.assertTrue(self.setup.use_key("qwen", self.id(), model=available))
+            self.assertEqual(provider.current()["base_url"], previous["base_url"])
+            self.assertEqual(provider.model(), available)
+            self.assertTrue(all(call.args[0] == previous["base_url"] + "/models" for call in probe.call_args_list))
+
+    def test_zero_exit_is_not_a_chatgpt_login_on_its_own(self):
+        from unittest.mock import patch
+        for report in ("", "Logged in using an API key", "Not logged in using ChatGPT", "ChatGPT API Key"):
+            with self.subTest(report=report), patch.object(first_run, "find_codex", return_value=str(self.codex)), \
+                 patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, report, "")):
+                self.setup.checked = 0
+                self.assertFalse(self.setup._logged_in())
+        self.assertFalse(brain.selected())
 
     def test_logged_out_shows_the_step(self):
         self.assertEqual(self.setup.state()["step"], "login")
@@ -286,11 +328,20 @@ class OwnKey(unittest.TestCase):
         self.assertTrue(self.setup.use_key("qwen", "sk-new"))
         self.assertEqual(self.setup.state()["step"], "ready")
 
-    def test_back_to_chatgpt_forgets_the_key(self):
+    def test_the_legacy_chatgpt_route_does_not_discard_a_working_key_on_cancel(self):
         self.setup.use_key("deepseek", "sk-good")
+        before = brain.FILE.read_bytes()
+        self.setup.use_login()
+        LoginStep.until(self, lambda s: s.get("link"), "the ChatGPT authorization page")
+        self.setup.cancel()
+        LoginStep.until(self, lambda s: not s["busy"], "login cancelled")
+        self.assertEqual(brain.FILE.read_bytes(), before)
+        self.setup.close()
+        self.assertEqual(self.setup.state()["service"], "deepseek")
+        (self.bin / "logged_in").touch()
         self.setup.use_login()
         self.assertIsNone(provider.current())
-        self.assertEqual(self.setup.state()["step"], "login")
+        self.assertEqual(self.setup.state()["step"], "ready")
 
     def test_a_key_kept_in_the_owners_own_env_file(self):
         env = self.home / "keys.env"
@@ -319,6 +370,27 @@ class OwnKey(unittest.TestCase):
         self.assertEqual((found["base_url"], found["model"], found["key"]), ("https://relay.example.com/v1", "gpt-6.1-sol", "sk-relay"))
         self.assertEqual(self.setup.state()["service"], "custom")
         self.assertIn('model_providers.tako.base_url="https://relay.example.com/v1"', provider.codex_args())
+
+    def test_ambiguous_urls_and_stale_relay_destinations_cannot_receive_a_key(self):
+        from unittest.mock import patch
+        key = self.id()
+        for url in ("http://api.deepseek.com/v1", "file:///models", "https://api.deepseek.com@api.moonshot.cn/v1",
+                    "https://api.moonshot.cn/v1?key=", "https://api.moonshot.cn:90000", "https://{api.deepseek.com,api.moonshot.cn}"):
+            with self.subTest(url=url), patch.object(subprocess, "run", side_effect=AssertionError("unexpected probe")):
+                self.assertFalse(provider.address(url))
+                self.assertEqual(provider._curl(url, key), (0, ""))
+        for name, preset in provider.PRESETS.items():
+            bad = provider.PRESETS["kimi" if name != "kimi" else "glm"]["base_url"]
+            brain.save({"kind": "provider", "key": key, "preset": name, "base_url": bad})
+            self.assertEqual(provider.current()["base_url"], preset["base_url"])
+            self.assertNotIn(bad, " ".join(provider.codex_args()))
+            self.assertNotIn(key, " ".join(provider.codex_args()))
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "{}\\n200", "")) as invoked:
+            provider._curl(provider.PRESETS["qwen"]["base_url"], key, "{}")
+            command = invoked.call_args.args[0]
+            self.assertEqual(command[1], "-q")
+            self.assertNotIn(key, " ".join(command))
+            self.assertIn(key, invoked.call_args.kwargs["input"])
 
     def test_whatever_address_people_paste_becomes_the_api_root(self):
         for pasted, root in (("relay.example.com", "https://relay.example.com/v1"), ("https://relay.example.com/", "https://relay.example.com/v1"),
@@ -354,11 +426,35 @@ class FakeSignIn:
             login = office.WORKBUDDY_OWN / office._LOGIN_FILE
             login.parent.mkdir(parents=True, exist_ok=True)
             login.write_text(json.dumps({"auth": {"accessToken": "never read", "expiresAt": (time.time() + 86400) * 1000}}))
-            office._wb_keep(own=True, refused=None)
         return FakeSignIn.outcome
+
+    def accept(self):
+        office._wb_keep(own=True, refused=None)
 
     def cancel(self):
         self.cancelled = True
+
+
+class Applications(unittest.TestCase):
+    def test_qoder_never_runs_another_products_identically_named_component(self):
+        from unittest.mock import patch
+        folder = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        own = folder / ".qoder-cn"
+        binary = own / "bin/qoderclicn"
+        binary.parent.mkdir(parents=True)
+        foreign = folder / "QwenWorkCN.app/Contents/Resources/bin/qoderclicn"
+        foreign.parent.mkdir(parents=True)
+        shutil.copy2(sys.executable, foreign)
+        binary.symlink_to(foreign)
+        with patch.multiple(office, QODER_HOME=own, QODER_APP=folder / "Qoder CN.app"):
+            self.assertIsNone(office._qoder_cli())
+            binary.unlink()
+            binary.mkdir()
+            actual = binary / "qoderclicn-1.1.62"
+            shutil.copy2(sys.executable, actual)
+            self.assertEqual(office._qoder_cli(), actual)
+            with self.assertRaises(office.RuntimeErrorCode):
+                office.command({"id": "qwenwork", "cli": str(actual)}, tools=True)
 
 
 class OfficeSocket(unittest.IsolatedAsyncioTestCase):
@@ -450,7 +546,8 @@ class OfficeLogin(unittest.TestCase):
         self.assertEqual(seen["offices"][0]["name"], "WorkBuddy")
 
     def test_an_office_agent_that_says_no_names_itself(self):
-        self.assertFalse(self.setup.use_office("qoder"))
+        self.assertTrue(self.setup.use_office("qoder"))
+        self.settle()
         seen = self.setup.state()
         self.assertEqual(seen["error_for"], "qoder", "the error goes on that row")
 
@@ -521,8 +618,10 @@ class OfficeLogin(unittest.TestCase):
         self.assertEqual(office.problem({"id": "workbuddy"}), "")
 
     def test_qoder_asks_its_own_status(self):
-        self.assertFalse(self.setup.use_office("qoder"))
-        self.assertIn("Qoder 还没登录", self.setup.state()["error"])
+        self.assertTrue(self.setup.use_office("qoder"))
+        self.settle()
+        self.assertIn("Qoder", self.setup.state()["error"])
+        self.assertIsNone(office.current())
         (self.bin / "qoder_logged_in").write_text("")
         self.assertTrue(self.setup.use_office("qoder"))
         self.assertEqual(self.setup.state()["step"], "ready")
@@ -541,86 +640,154 @@ class OfficeLogin(unittest.TestCase):
         self.assertEqual(office._status_result("", "Account: Not logged in", 0), "signed_out")
         self.assertEqual(office.failure_info("login: fetch failed: ECONNRESET"), "httpConnectionFailed")
 
-    def test_qwen_selection_checks_the_same_client_it_would_run(self):
+    def test_a_qwenwork_choice_cannot_use_qoder_even_if_qoder_is_ready(self):
         from unittest.mock import patch
-        from types import SimpleNamespace
-        found = {**office.AGENTS["qwenwork"], "id": "qwenwork"}
-        counter = []
-        self.companion.feedback = SimpleNamespace(count=counter.append)
-        with patch.object(office, "installed", return_value=["qoder", "qwenwork"]), \
-             patch.object(office, "QWENWORK_CLI", self.bin / "qoderclicn"), \
-             patch.object(office, "_qoder_cli", return_value=None):
-            self.assertEqual(office.command(found, tools=False)[0][0], str(office.QWENWORK_CLI))
-            with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["status"], 6)):
-                self.assertFalse(self.setup.use_office("qwenwork"))
-            self.assertIn("响应较慢", self.setup.failed)
-            self.assertIsNone(office.current())
+        (self.bin / "qoder_logged_in").touch()
+        self.assertTrue(self.setup.use_office("qoder"))
+        before = brain.FILE.read_bytes()
+        self.setup.choose()
+        with patch.object(office, "_qoder_cli", side_effect=AssertionError("other client")), \
+             patch.object(office, "installed", return_value=["qwenwork"]):
             self.assertFalse(self.setup.use_office("qwenwork"))
-            self.assertIn("连接组件", self.setup.failed)
-            (self.bin / "qoder_logged_in").touch()
-            self.assertTrue(self.setup.use_office("qwenwork"))
-            self.assertEqual(self.setup.state()["step"], "ready")
-            self.assertEqual(office.current()["id"], "qwenwork")
-        self.assertEqual([c for c in counter if c.startswith("setup.office.")],
-                         ["setup.office.qwenwork." + code for code in ("timeout", "signed_out", "ready")])
+            self.assertEqual(self.setup.state()["error_for"], "qwenwork")
+            self.assertEqual(brain.FILE.read_bytes(), before)
+        self.setup.close()
+        self.assertEqual(self.setup.state()["service"], "qoder")
 
-    def test_qwenwork_and_qoder_logins_can_differ_and_an_alternate_needs_a_click(self):
+    def test_both_legacy_qwenwork_records_stay_inactive_until_a_real_choice(self):
         from unittest.mock import patch
-        desktop, shared = self.home / ".qwenworkcn", self.home / ".qoder-cn"
-        desktop.mkdir()
-        client = self.bin / "qoderclicn"
-        # Status fields kept from a fresh profile and a signed-in profile on the same Mac.
-        ready = {shared}
-        calls = []
+        for profile in ({}, {"profile": "desktop"}, {"profile": "shared"}):
+            with self.subTest(profile=profile):
+                brain.save({"kind": "acp", "agent": "qwenwork", **profile})
+                before = brain.FILE.read_bytes()
+                with patch.object(office, "_qoder_cli", side_effect=AssertionError("crossed accounts")), \
+                     patch.object(office, "installed", return_value=["workbuddy"]):
+                    fresh = first_run.Setup(self.companion)
+                    fresh.adopt = True
+                    state = fresh.state()
+                    self.assertEqual(state["step"], "login")
+                    self.assertIn("千问办公", state["error"])
+                    self.assertNotIn("qwenwork", [o["id"] for o in state["offices"]])
+                    self.assertNotEqual(office.office_status(office.current())[0], "ready")
+                    with self.assertRaises(office.RuntimeErrorCode):
+                        office.command(office.current(), tools=True)
+                    self.assertEqual(before, brain.FILE.read_bytes())
+                    self.assertFalse(fresh.finding)
 
-        def status(argv, *, env, **kwargs):
-            self.assertEqual(argv, [str(client), "status", "--output", "json"])
-            self.assertEqual(env["QODERCN_CONFIG_DIR"], env["QODER_CONFIG_DIR"])
-            root = pathlib.Path(env["QODER_CONFIG_DIR"])
-            calls.append(root)
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"logged_in": root in ready, "version": "1.1.71"}, indent=2), "")
-
-        with patch.multiple(office, QWENWORK_HOME=desktop, QODER_HOME=shared, QWENWORK_CLI=client, installed=lambda: ["qwenwork"]), \
-             patch.object(subprocess, "run", side_effect=status), patch.object(office, "open_qwen_login") as login:
-            self.assertFalse(self.setup.use_office("qwenwork", shared=True))  # no offer yet
-            self.assertEqual(calls, [desktop, shared])
-            self.assertEqual(self.setup.qwen_action, "shared")
-            self.assertIsNone(office.current())
-            self.setup.connect_qwen()
-            login.assert_not_called()
-            self.assertTrue(self.setup.use_office("qwenwork", shared=True))
-            self.assertEqual(office.current()["profile"], "shared")
-            ready.add(desktop)
-            self.assertEqual(office.command(office.current(), tools=False)[2], shared)
-            self.assertTrue(self.setup.use_office("qwenwork"))
-            self.assertEqual(office.current()["profile"], "desktop")
-            argv, env, root = office.command(office.current(), tools=False)
-            self.assertEqual((argv[0], root, env["QODER_CONFIG_DIR"], env["QODERCN_CONFIG_DIR"]), (str(client), desktop, str(desktop), str(desktop)))
-            ready.remove(desktop)
-            self.assertEqual(office.office_status(office.current())[0], "signed_out")
-            self.assertEqual(calls[-1], desktop)
-            self.assertFalse(self.setup.use_office("qwenwork"))
-            self.assertEqual(office.current()["profile"], "desktop")
-            ready.clear()
-            self.assertFalse(self.setup.use_office("qwenwork"))
-            self.assertEqual(self.setup.qwen_action, "login")
-            login.assert_not_called()
-            self.setup.connect_qwen()
-            self.setup.connect_qwen()
-            login.assert_called_once_with()
-            self.assertEqual(office.current()["profile"], "desktop")
-
-    def test_qwen_check_failure_never_opens_login_or_switches_profiles(self):
+    def test_only_qoder_binary_is_used_and_never_after_a_timeout(self):
         from unittest.mock import patch
-        with patch.multiple(office, QWENWORK_HOME=self.home, QWENWORK_CLI=self.bin / "qoderclicn", installed=lambda: ["qwenwork"]), \
-             patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["status"], 6)) as run, \
-             patch.object(office, "open_qwen_login") as login:
-            self.assertFalse(self.setup.use_office("qwenwork"))
+        (self.bin / "qoder_logged_in").touch()
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["status"], 6)) as run:
+            self.assertFalse(self.setup.use_office("qoder"))
             self.assertEqual(run.call_count, 1)
-            self.assertFalse(self.setup.qwen_action)
-            self.setup.connect_qwen()
-            login.assert_not_called()
-            self.assertIsNone(office.current())
+            self.assertIsNone(self.setup.working)
+            self.assertIn("较慢", self.setup.failed)
+        self.assertTrue(self.setup.use_office("qoder"))
+        argv, env, root = office.command(office.current(), tools=True)
+        self.assertEqual(pathlib.Path(argv[0]), self.bin / "qoderclicn")
+        self.assertEqual(env["QODERCN_CONFIG_DIR"], env["QODER_CONFIG_DIR"])
+        self.assertEqual(root, office.QODER_HOME)
+
+    def test_explicit_codex_cannot_be_replaced_by_office_after_logout(self):
+        self.workbuddy_logged_in()
+        brain.save({"kind": "codex"})
+        self.setup.adopt = True
+        self.assertEqual(self.setup.state()["step"], "login")
+        self.assertFalse(self.setup.finding)
+        self.assertEqual(brain.current()["kind"], "codex")
+
+    def test_inherited_credentials_do_not_override_the_selected_account(self):
+        from unittest.mock import patch
+        names = ("QODERCN_PERSONAL_ACCESS_TOKEN", "QODER_SERVICE_ACCOUNT_KEY", "CODEBUDDY_API_KEY",
+                 "ANTHROPIC_AUTH_TOKEN", "TAKO_PROVIDER_KEY", "OPENAI_API_KEY")
+        with patch.dict(os.environ, dict.fromkeys(names, self.id())):
+            argv, env, _ = office.command({"id": "qoder"}, tools=False)
+            self.assertFalse(set(names).intersection(office._environment(env)))
+            self.assertFalse(set(names).intersection(first_run._with_its_folder(self.codex)))
+            self.assertNotIn(self.id(), argv)
+        self.assertEqual(pathlib.Path(argv[0]), self.bin / "qoderclicn")
+
+    def test_a_damaged_selection_never_activates_a_different_login(self):
+        (self.bin / "logged_in").touch()
+        for value in ("{", '{"kind":"acp","agent":"qwen"}', '{"kind":"provider","preset":"qwenwork"}'):
+            with self.subTest(value=value):
+                brain.FILE.write_text(value)
+                self.assertEqual(self.setup.state()["step"], "login")
+                self.assertEqual(brain.FILE.read_text(), value)
+                with self.assertRaises(office.RuntimeErrorCode):
+                    asyncio.run(office.brain_runtime(None).start())
+
+    def test_invalid_workbuddy_state_is_not_a_working_login(self):
+        for text in ("{", "{}", '{"auth":{}}'):
+            self.login.write_text(text)
+            self.assertNotEqual(office.office_status({"id": "workbuddy"})[0], "ready")
+
+    def test_a_running_job_keeps_its_account_until_it_finishes(self):
+        self.workbuddy_logged_in()
+        self.assertTrue(self.setup.use_office("workbuddy"))
+        before = brain.FILE.read_bytes()
+        self.companion.active = [self.id()]
+        self.setup.choose()
+        self.assertFalse(self.setup.use_office("qoder"))
+        self.assertFalse(self.setup.use_key("qwen", self.id()))
+        self.setup.next_step()
+        self.assertIn("任务", self.setup.failed)
+        self.assertFalse(self.setup.working)
+        self.assertEqual(before, brain.FILE.read_bytes())
+
+    def test_a_slow_status_never_holds_the_desktop_loop_or_changes_a_new_choice(self):
+        from unittest.mock import patch
+        office.save("qoder")
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        def inspect(found):
+            started.set()
+            release.wait(4)
+            finished.set()
+            return "signed_out", "Qoder"
+        async def on_loop():
+            first = self.setup.state()
+            self.assertEqual(first["step"], "finding")
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            for _ in range(4):
+                self.assertEqual(self.setup.state()["step"], "finding")
+            self.assertFalse(finished.is_set())
+            self.setup.choose()
+            brain.save({"kind": "codex"})
+            self.setup.close()
+        with patch.object(office, "office_status", side_effect=inspect) as status:
+            try:
+                asyncio.run(on_loop())
+            finally:
+                release.set()
+                finished.wait(2)
+            self.assertEqual(status.call_count, 1)
+            self.assertIsNone(self.setup.office_seen[1])
+            self.assertEqual(brain.current(), {"kind": "codex"})
+
+    def test_a_late_check_cannot_replace_an_explicit_choice_or_reopen_the_panel(self):
+        from unittest.mock import patch
+        self.workbuddy_logged_in()
+        self.setup.choose()
+        checked, release = threading.Event(), threading.Event()
+        original = office.for_setup
+        def blocked(*args, **kwargs):
+            result = original(*args, **kwargs)
+            checked.set()
+            release.wait(5)
+            return result
+        with patch.object(office, "for_setup", blocked):
+            worker = threading.Thread(target=self.setup.use_office, args=("workbuddy",))
+            worker.start()
+            try:
+                self.assertTrue(checked.wait(3))
+                self.setup.close()
+            finally:
+                release.set()
+                worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(office.current())
+        self.assertFalse(self.setup.choosing)
+        self.assertFalse(self.companion.submitted)
 
     def test_not_on_this_mac_is_not_offered(self):
         self.assertFalse(self.setup.use_office("qwenwork"))
@@ -681,6 +848,8 @@ for line in sys.stdin:
         pages = []
         signing = office.WorkBuddyLogin(on_url=pages.append)
         self.assertTrue(signing.run())
+        self.assertFalse(office.workbuddy_own())
+        signing.accept()
         self.assertEqual(pages, ["https://example.invalid/login?state=1"])
         self.assertTrue((self.home / "own" / office._LOGIN_FILE).exists(), "in Tako's home, not the one its desktop app keeps")
         self.assertTrue(office.workbuddy_own())

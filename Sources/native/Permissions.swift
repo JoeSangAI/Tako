@@ -12,6 +12,7 @@
 import ApplicationServices
 import AppKit
 import Security
+import QuartzCore
 
 let askedAccessibilityKey = "askedAccessibility"
 
@@ -60,6 +61,7 @@ extension Controller {
         trustTimer = Timer.scheduledTimer(withTimeInterval: every, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.recheckTrust()
+            self.checkCaptureLoss()
             if !self.canCapture { self.checkCapture() }
             if self.trusted, !self.canCapture, self.captureAsked { self.restartOnceScreenIsOn() }
             self.lookAtSwitchesSoon()
@@ -82,7 +84,14 @@ extension Controller {
 
     func recheckTrust() {
         let now = AXIsProcessTrusted()
-        guard now != trusted else { return }
+        guard now != trusted else {
+            if now {
+                if let pointTap, !CFMachPortIsValid(pointTap) { self.pointTap = nil }
+                if pointTap == nil { installPointing() }
+            }
+            return
+        }
+        if !now { repairedOnce = true }  // A live revocation is a preference, not a stale signature.
         trusted = now
         log("accessibility trusted=\(now)")
         web?.evaluateJavaScript("setCanMove(\(now))")
@@ -91,12 +100,40 @@ extension Controller {
             makeRoom(animated: true)
             installPointing()
             teaching.nextStep(lines: false)   // the next step may be the screen now
+            if canCapture && isWeChat { noteHeaderActivity(switching: true) }
+        } else if let pointTap {
+            CFMachPortInvalidate(pointTap)
+            self.pointTap = nil
+            gesture = nil
         }
+    }
+
+    /// Notice a revoked grant too. Do not request it again or change the system switch.
+    func checkCaptureLoss() {
+        guard canCapture, !CGPreflightScreenCaptureAccess() else { return }
+        canCapture = false
+        screenTurn = false
+        captureAsked = false
+        screenWhy = "off"
+        log("screen capture trusted=false")
+        web?.evaluateJavaScript("setCanRead(false)")
+        tellPermissions()
+        if isWeChat, stuckOn, !desktopPanel, let id = target?.id {
+            headerClickAt = CACurrentMediaTime()
+            headerLooking = false
+            headerDue = 0
+            headerDeferred = false
+            sentBand = 0
+            openChat = ""
+            tellChat(["titles": [String](), "settled": true, "windowID": String(id)])
+        }
+        Task { await headerCapture.discard() }
     }
 
     /// Every couple of seconds until Screen Recording is on. The first no says which of three it is: the record belongs to another
     /// build (`identity`), or it is simply off (`off`); a fresh process saying yes later makes it `restart`.
     func checkCapture() {
+        let wasGranted = canCapture
         canCapture = CGPreflightScreenCaptureAccess()
         if canCapture {
             log("screen capture trusted=true")
@@ -104,6 +141,7 @@ extension Controller {
             screenWhy = ""
             web.evaluateJavaScript("setCanRead(true)")
             tellPermissions()
+            if !wasGranted && isWeChat && stuckOn { noteHeaderActivity(switching: true) }
             return
         }
         guard trusted, screenTurn, !captureAsked else { return }

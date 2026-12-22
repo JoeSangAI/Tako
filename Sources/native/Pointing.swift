@@ -78,7 +78,7 @@ extension Controller {
     func onPointer(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let pointTap { CGEvent.tapEnable(tap: pointTap, enable: true) }
+            if let pointTap, trusted, AXIsProcessTrusted() { CGEvent.tapEnable(tap: pointTap, enable: true) }
             return pass
         }
         if event.getIntegerValueField(.eventSourceUserData) == ownPress { return pass }

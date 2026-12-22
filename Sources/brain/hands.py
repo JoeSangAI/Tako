@@ -336,19 +336,28 @@ class Hands:
     async def _place_when_back(self, key, mark, text, files, window, chat, job):
         ending = f"文件在这里：{' '.join(f'[{Path(f).name}](</{f.lstrip(chr(47))}>)' for f in files)}" if files else ""
         deadline = time.time() + COMING_BACK_SECONDS
+        wechat = window == WECHAT or Hands._pinned_chat(job, window, chat) or bool(job and chat)
         here = False
         interrupted = 0
         try:
             while self.held.get(key) is mark:
                 if time.time() > deadline:
-                    self._say_to_owner(mark["events"], f"等了半小时{mark['app']}都没到前台，{mark['what']}没放进去。{ending}", mark)
+                    if wechat:
+                        await self._placed(mark, {"ok": False, "stage": "window", "attempted": False,
+                                                  "error": "等了半小时，原微信对话仍未就绪，已结束等待"}, ending)
+                    else:
+                        self._say_to_owner(mark["events"], f"等了半小时{mark['app']}都没到前台，{mark['what']}没放进去。{ending}", mark)
                     return
                 # Their hands rest 3 seconds before anything is put in, not 1.
                 seen = await self.native("isBack", timeout=5, window=window, still=PLACE_STILL_SECONDS)
                 if self.held.get(key) is not mark:
                     return
                 if seen.get("error") and not seen.get("noAnswer"):
-                    self._say_to_owner(mark["events"], f"{mark['app']}的窗口没了，{mark['what']}没放进去。{ending}", mark)
+                    if wechat:
+                        await self._placed(mark, {"ok": False, "stage": "window", "attempted": False,
+                                                  "error": "原微信窗口已关闭"}, ending)
+                    else:
+                        self._say_to_owner(mark["events"], f"{mark['app']}的窗口没了，{mark['what']}没放进去。{ending}", mark)
                     return
                 if seen.get("front") and not here:
                     await self.native("followTo", timeout=5, window=window)
@@ -378,15 +387,20 @@ class Hands:
                             if getattr(self, "feedback", None):
                                 self.feedback.count("wechat.queue.interrupted")
                             why = "微信输入框一直没稳定下来，已停止自动尝试，未粘贴。"
-                            if text and not any(text in (event.get("text") or "") for event in mark["events"]):
-                                why += "\n草稿：\n" + text
-                            await self._placed(mark, {"ok": False, "error": why}, ending)
+                            await self._placed(mark, {"ok": False, "attempted": False, "stage": "focus", "error": why}, ending)
                             return
                     else:
                         interrupted = 0
                     if result.get("chat_not_open"):  # their WeChat shows another chat: the panel's 现在放 opens it, nothing else does
                         mark["trouble"] = f"{mark['what']} 备好了，微信开着的不是「{chat}」。点「现在放」就打开它放进去，或者你自己点开它。"
-                        await asyncio.sleep(2)
+                        # An explicit press wakes the wait immediately. Still
+                        # recheck the owner has let go and the mark is current.
+                        try:
+                            await asyncio.wait_for(mark["wake"].wait(), 2)
+                            mark["wake"].clear()
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
                 await asyncio.sleep(0.7)
         finally:
             mark["placed"].set()
@@ -399,7 +413,10 @@ class Hands:
         if result.get("unverified") or result.get("attempted") and not result.get("ok"):
             why = result.get("error") or "微信里还看不清填写结果"
             self._tell_threads(f"（{why}。没有发送，不要重复粘贴。）", key=mark["key"])
-            self._say_to_owner(mark["events"], why if "未发送" in why else f"{why.rstrip('。')}。没有发送，请核对输入框。", mark)
+            message = why if "未发送" in why else f"{why.rstrip('。')}。没有发送，请核对输入框。"
+            if result.get("filesAttempted") and result.get("textAttempted") is False:
+                message = self._append_draft(message, mark["payload"][0])
+            self._say_to_owner(mark["events"], message, mark)
             return
         if result.get("ok"):
             said = str(result.get("message") or "").replace(" 用户 ", "你")
@@ -419,6 +436,8 @@ class Hands:
         for mark in self.held.values():
             if mark.get("id") == identity and mark.get("ask"):
                 mark["go"] = True
+                mark.pop("ask", None)
+                mark["wake"].set()
                 mark["trouble"] = f"好，手停下 3 秒就打开「{mark.get('chat') or mark.get('where') or '那段对话'}」放进去。"
                 return True
         return False
@@ -984,9 +1003,12 @@ class Hands:
             return f"{before.rstrip()}\n\n{card}\n\n{after.lstrip()}".strip()
         return f"{answer.rstrip()}\n\n{card}"
 
-    async def fill(self, text, files=(), window=None, chat=None, job=None, field=None):
+    async def fill(self, text, files=(), window=None, chat=None, job=None, field=None, *, panel_generation=None):
         """Into a window's input. `job` left out: the owner pressed the panel's button, right here. A job's fill that needs the window in front waits for the owner to get there, and that is not a failure."""
         generation = self.generation
+        # Check on the event loop too. A switch can finish after HTTP admission and before resolve.
+        if panel_generation is not None and panel_generation != generation:
+            return {"ok": False, "targetChanged": True, "attempted": False, "error": "窗口或对话已切换，这份草稿留在原处。"}
         if (chat and job and job.wechat_chat and job.window_id and
                 (job.window or {}).get("bundle") == WECHAT and "、" in chat and
                 (job.chat.get("username") or "").endswith("@chatroom") and
@@ -1076,7 +1098,10 @@ class Hands:
                 if pending:
                     pending[1]["placing"] = True
                 if args.get("chatProof"):
-                    args["_current"] = current
+                    # The native hand checks again after waiting for focus and
+                    # before each paste. Two selections can have identical pixels.
+                    visible = asked if here and (asked or {}).get("visible") else None
+                    args["_current"] = lambda: current() and (visible is None or self._visible_current(visible, window))
             if not job:
                 return await self._unless_needs_front(None, command, **args)
             return await self.native(command, **args)
@@ -1112,8 +1137,6 @@ class Hands:
         query = {}
         receipts = []
         if is_wechat:
-            if job and not pending:
-                job.unplaced_wechat = ""
             here = (asked or {}).get("kind", "wechat") == "wechat" and (pinned or not chat and (job or shown.get("stuck")))
             want = (asked or {}).get("name") if here else chat
             if not want or not normalized(want):
@@ -1136,6 +1159,8 @@ class Hands:
                     if all(job.paste_receipts.get(r) is earlier for r in receipts):
                         return {"ok": True, "message": "这份内容刚才已填过，没有重复粘贴，也没有发送。"}
                     return {"ok": False, "error": "部分内容已经填过。只处理缺少的部分，不要重复粘贴。"}
+                if not pending:
+                    job.unplaced_wechat = ""
 
             async def inspect():
                 seen = await self.native("titles", timeout=8, window=window)
@@ -1150,6 +1175,7 @@ class Hands:
                 # Waiting for the owner, it never searches WeChat and switches the chat they have open: the panel
                 # offers 现在放, and only that press (or their opening the chat themselves) lets it go on.
                 pending[1]["ask"] = True
+                pending[1].setdefault("wake", asyncio.Event())
                 return {**waiting, "ok": False, "why": "目标对话没开着，等用户点「现在放」", "chat_not_open": True}
             if not match and current() and chat and not here:
                 opened = await hand("openChat", timeout=15, window=window, name=want)
@@ -1200,6 +1226,11 @@ class Hands:
         if (is_wechat and job and not pending and current() and result.get("attempted") is False
                 and not result.get("ok") and not result.get("unverified")
                 and stage in ("header", "editor", "focus", "window")):
+            job.unplaced_wechat = text
+        if (is_wechat and job and not pending and current() and result.get("unverified")
+                and result.get("filesAttempted") and result.get("textAttempted") is False):
+            # The files may already be there. A caption known never to have
+            # been tried can still be copied without repeating the file batch.
             job.unplaced_wechat = text
         if is_wechat and job and (result.get("ok") or result.get("attempted") or result.get("unverified")):
             if not result.get("ok"):

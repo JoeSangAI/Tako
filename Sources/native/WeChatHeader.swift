@@ -22,10 +22,10 @@ extension Controller {
         entrusted.noteChatActivity(by: switching ? .switching : kind)
         guard isWeChat || isDingTalk, (goo.mode == .attached || goo.mode == .open), front?.processIdentifier == pid, !desktopPanel else { return }
         let now = CACurrentMediaTime()
+        var selection = switching
         if switching {
             // A click in the conversation itself can keep a visible-only
             // session. A list selection can open a room with the same title.
-            var selection = true
             if isWeChat, kind == .switching, let target, let edge = listEnds[target.id], edge > 0, pointerOnTarget {
                 selection = NSEvent.mouseLocation.x - target.frame.minX < edge
             }
@@ -42,7 +42,7 @@ extension Controller {
         }
         // Typing or scrolling only starts a round when none is under way; a click starts a new one, and reads from before it don't count.
         guard switching || now >= headerUntil else { return }
-        headerClickAt = now; headerUntil = now + WeChatHeaderRound.limit; headerRound = WeChatHeaderRound()
+        headerClickAt = now; headerUntil = now + WeChatHeaderRound.limit; headerRound = WeChatHeaderRound(selection: selection)
         if switching {
             // A scheduled read from the previous round can otherwise fire
             // milliseconds after this click, while the previous title is visible.
@@ -120,6 +120,7 @@ extension Controller {
             if headerLooking, !title { headerLooking = false; tellChat(["titles": NSNull(), "left": true]) }
             return
         }
+        checkCaptureLoss()
         guard canCapture else {
             if headerLooking {
                 headerLooking = false
@@ -153,7 +154,7 @@ extension Controller {
                     return
                 }
                 if let titles, titles.listEnd > 0 { self.listEnds[id] = titles.listEnd }
-                let band = titles.flatMap { $0.lines.isEmpty ? nil : $0.band }
+                let band = WeChatHeaderRound.titleStamp(titles)
                 let decision = self.headerRound.observe(band: band, sent: self.sentBand, waiting: self.headerLooking,
                                                         elapsed: now - clickAt, duration: now - began)
                 if decision.send {

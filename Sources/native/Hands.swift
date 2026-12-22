@@ -295,15 +295,20 @@ extension Controller {
     }
 
     @discardableResult
-    func attach(_ paths: [String]) -> Bool {
+    func attach(_ paths: [String], context: String? = nil) -> Bool {
         guard !paths.isEmpty, let data = try? JSONSerialization.data(withJSONObject: paths),
               let json = String(data: data, encoding: .utf8) else { return false }
-        web.evaluateJavaScript("addFiles(\(json))")
+        if let context {
+            web.callAsyncJavaScript("return window.addFiles(paths, context)", arguments: ["paths": paths, "context": context],
+                                    in: nil, in: .page, completionHandler: nil)
+        } else {
+            web.evaluateJavaScript("addFiles(\(json))")
+        }
         return true
     }
 
     /// The + in the panel. The open panel needs TAKO in front for a moment; the owner's app comes back after.
-    func pickFiles() {
+    func pickFiles(context: String? = nil) {
         let before = NSWorkspace.shared.frontmostApplication
         let open = NSOpenPanel()
         open.allowsMultipleSelection = true
@@ -314,7 +319,7 @@ extension Controller {
             before?.activate()
             guard let self else { return }
             self.side.makeKey()
-            if answer == .OK { self.attach(open.urls.map(\.path)) }
+            if answer == .OK { self.attach(open.urls.map(\.path), context: context) }
         }
     }
 
@@ -418,6 +423,7 @@ extension Controller {
         if name == "listenStop" { await stopListening()?.value; return ["ok": true, "flushed": true] }
         if name == "closeDocument" { return await closeDocument(command["document"] as? String ?? "", onlyIfHeld: command["held"] as? Bool ?? false) }
         if name == "openDocument" { return openDocument(command["document"] as? String ?? "", in: command["app"] as? String) }
+        if name == "desktopAI" { return await DesktopAI.run(command, base: url) }
         let window = command["window"] as? String ?? (command["window"] as? Int).map(String.init)
         guard let win = await resolve(window) else {
             if name == "fill", command["chatProof"] != nil {
@@ -463,7 +469,9 @@ extension Controller {
         case "point": return await point(win, at: command["text"] as? String ?? "")
         case "script": return await script(command["script"] as? String ?? "", to: command["bundle"] as? String, within: command["within"] as? Double ?? 80)
         case "closeFileChooser": return closeFileChooser(win)
-        case "openChat": return await openChat(command["name"] as? String ?? "", in: win)
+        case "openChat":
+            if let wait = waitingOnSibling(win) { return wait }
+            return await openChat(command["name"] as? String ?? "", in: win)
         case "isBack":
             // Their words going into the panel: the input box is about to be clicked out from under them.
             let typing = side.isKeyWindow && CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 3
@@ -471,7 +479,8 @@ extension Controller {
             let input = min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown), CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .flagsChanged))
             // `still`: how long their hands must have rested first (a queued hand-over waits 3 seconds, a step left for them longer).
             let still = max(1, min(60, command["still"] as? Double ?? 1))
-            return ["ok": ownerIsAway(from: win, still: still) && !typing, "front": isFront(win) && !coveredByItsOwn(win), "app": win.app, "input": input]
+            let front = isFront(win) && !coveredByItsOwn(win) && waitingOnSibling(win) == nil
+            return ["ok": front && !typing && ownerIsAway(from: win, still: still), "front": front, "app": win.app, "input": input]
         case "followTo": return followTo(win)
         case "borrowFront": return await borrowFront(win, bundle: command["bundle"] as? String ?? "", still: command["still"] as? Double ?? 5)
         case "bringForward":
@@ -610,7 +619,16 @@ extension Controller {
             let name = DingTalk.openChat(pid: win.pid)
             return ["ok": name != nil, "lines": name.map { [$0] } ?? [], "others": []]
         }
-        let found = await Controller.headerTitles(windowID: win.id, width: win.frame.width, previous: 0, listEnd: listEnds[win.id] ?? 0)
+        let edge = listEnds[win.id] ?? 0
+        let found: HeaderCapture.Result?
+        if win.isWeChat && isFront(win) {
+            // The foreground observers can share recognition, never pixels
+            // from before this check. A fresh frame is required for a paste.
+            found = await headerCapture.read(windowID: win.id, width: win.frame.width, listEnd: edge,
+                                             frontPID: win.pid, notBefore: CACurrentMediaTime())
+        } else {
+            found = await Controller.headerTitles(windowID: win.id, width: win.frame.width, previous: 0, listEnd: edge)
+        }
         // The reader's second guesses too: the fill decides which chat is open the same way the panel follows it.
         return ["ok": found != nil, "lines": found?.lines ?? [], "others": found?.others ?? []]
     }
@@ -629,6 +647,30 @@ extension Controller {
               (response as? HTTPURLResponse)?.statusCode == 200,
               let answer = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return false }
         return answer["ok"] as? Bool == true
+    }
+
+    /// Two detached chats can both be fully visible. The app being in front
+    /// doesn't mean the owner has returned to the one awaiting a hand-over.
+    @MainActor
+    private func waitingOnSibling(_ win: Win) -> [String: Any]? {
+        guard win.isWeChat, isFront(win) else { return nil }
+        var focus: CFTypeRef?, id: CGWindowID = 0
+        if trusted, AXUIElementCopyAttributeValue(AXUIElementCreateApplication(win.pid), kAXFocusedWindowAttribute as CFString, &focus) == .success,
+           let focus, CFGetTypeID(focus) == AXUIElementGetTypeID() {
+            _ = _AXUIElementGetWindow(focus as! AXUIElement, &id)
+        }
+        func firstWindow() -> Int? {
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+            let first = list?.first {
+                $0[kCGWindowOwnerPID as String] as? Int == Int(win.pid) && $0[kCGWindowLayer as String] as? Int == 0
+            }
+            return first?[kCGWindowNumber as String] as? Int
+        }
+        guard !WeChatDraft.ownsFocus(window: win.id, focused: id > 0 ? Int(id) : nil, first: firstWindow()) else { return nil }
+        var wait = waitForFront(win)
+        wait["why"] = "not_front"
+        wait["error"] = "当前在另一个微信窗口，等原窗口回到前台。"
+        return wait
     }
 
     /// Real clicks and keys cannot be addressed to a window. Check the original window,
@@ -684,17 +726,25 @@ extension Controller {
         if focused {
             // WeChat can expose just a custom view. Never accept a search box,
             // another known text field, or a focused button as the composer.
-            if let role = focusedRole(win.pid) {
-                guard ["AXTextArea", "AXTextField", "AXWindow", "AXGroup", "AXUnknown", "AXScrollArea"].contains(role) else { return false }
-                if role == "AXTextArea" || role == "AXTextField" {
-                    guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-                          let value, let frame = frame(of: value as! AXUIElement), frame.contains(spot) else { return false }
-                }
-            }
-            if ["AXSecureTextField", "AXSearchField"].contains(focusedSubrole(win.pid).subrole) { return false }
-        } else if let hit = element(at: spot, in: win),
-                  AXUIElementCopyAttributeValue(hit, kAXRoleAttribute as CFString, &value) == .success,
-                  ["AXButton", "AXLink", "AXMenuItem", "AXSearchField"].contains(value as? String ?? "") { return false }
+            let status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+            if status == .success {
+                guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+                let field = value as! AXUIElement
+                var role: CFTypeRef?, subrole: CFTypeRef?, owner: CGWindowID = 0
+                if _AXUIElementGetWindow(field, &owner) == .success, owner != 0, Int(owner) != win.id { return false }
+                AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role)
+                AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
+                let name = role as? String ?? "AXUnknown"
+                let text = name == "AXTextArea" || name == "AXTextField"
+                guard WeChatDraft.editor(role: name, subrole: subrole as? String ?? "", box: text ? frame(of: field) : nil,
+                                         in: win.frame, at: spot, selection: text ? selectionRange(field) : nil) else { return false }
+            } else if status != .attributeUnsupported && status != .noValue { return false }
+        } else if let hit = element(at: spot, in: win) {
+            if AXUIElementCopyAttributeValue(hit, kAXRoleAttribute as CFString, &value) == .success,
+               ["AXButton", "AXLink", "AXMenuItem", "AXSearchField", "AXSecureTextField"].contains(value as? String ?? "") { return false }
+            if AXUIElementCopyAttributeValue(hit, kAXSubroleAttribute as CFString, &value) == .success,
+               ["AXSearchField", "AXSecureTextField"].contains(value as? String ?? "") { return false }
+        }
         let elapsed = CACurrentMediaTime() - began
         let events: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .scrollWheel, .keyDown, .flagsChanged]
         return isFront(win) && NSEvent.pressedMouseButtons == 0 && NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty &&
@@ -704,7 +754,7 @@ extension Controller {
     /// On builds exposing a text editor, its own attachment objects can still
     /// name files scrolled out of view. Never crawl the message list or a dialog.
     @MainActor
-    private func composer(_ win: Win, at spot: CGPoint, files: [String]) -> (area: CGRect, lines: [String])? {
+    private func composer(_ win: Win, at spot: CGPoint, files: [String]) -> (area: CGRect, lines: [String], empty: Bool)? {
         func attribute(_ node: AXUIElement, _ name: String) -> CFTypeRef? {
             var value: CFTypeRef?
             return AXUIElementCopyAttributeValue(node, name as CFString, &value) == .success ? value : nil
@@ -712,9 +762,13 @@ extension Controller {
         let app = AXUIElementCreateApplication(win.pid)
         guard let focus = attribute(app, kAXFocusedUIElementAttribute), CFGetTypeID(focus) == AXUIElementGetTypeID() else { return nil }
         let field = focus as! AXUIElement
+        let selection = selectionRange(field)
         guard let role = attribute(field, kAXRoleAttribute) as? String, ["AXTextArea", "AXTextField"].contains(role),
-              let box = frame(of: field), box.contains(spot), win.frame.contains(box), box.height < win.frame.height * 0.65 else { return nil }
-        let text = (attribute(field, kAXValueAttribute) as? String ?? "").replacingOccurrences(of: "\u{fffc}", with: "")
+              let box = frame(of: field), WeChatDraft.editor(role: role, subrole: attribute(field, kAXSubroleAttribute) as? String ?? "",
+                                                           box: box, in: win.frame, at: spot, selection: selection) else { return nil }
+        let value = attribute(field, kAXValueAttribute) as? String
+        let empty = value == "" && selection?.location == 0 && attribute(field, kAXNumberOfCharactersAttribute) as? Int == 0
+        let text = (value ?? "").replacingOccurrences(of: "\u{fffc}", with: "")
         var rows = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
         if !files.isEmpty {
             for child in (attribute(field, kAXChildrenAttribute) as? [AXUIElement] ?? []).prefix(64) {
@@ -725,7 +779,7 @@ extension Controller {
                 }
             }
         }
-        return (box.offsetBy(dx: -win.frame.minX, dy: -win.frame.minY), rows)
+        return (box.offsetBy(dx: -win.frame.minX, dy: -win.frame.minY), rows, empty)
     }
 
     @MainActor
@@ -753,6 +807,9 @@ extension Controller {
         func editor(blank: Bool = false) async -> [String]? {
             guard ready(true) else { return nil }
             let field = composer(win, at: spot, files: draft.files)
+            // Empty pixels can cost a full stream timeout. An empty value,
+            // empty selection and zero character count already establish it.
+            if blank, draft.files.isEmpty, field?.empty == true { return [] }
             if let lines = field?.lines, !lines.isEmpty,
                (draft.files.isEmpty || Set(draft.filenames).isSubset(of: lines) || (blank && draft.alreadyPresent(in: lines))) {
                 return lines
@@ -787,7 +844,7 @@ extension Controller {
         }
         guard await sameChat() else { return stopped("header", "没能再次确认微信对话，未粘贴。请核对聊天对象。") }
         guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口未就绪或被遮挡，未粘贴。请检查弹窗。") }
-        guard await fillCurrent(commandID) else { return draft.result() }
+        guard await fillCurrent(commandID) else { return stopped("header", "原任务或微信对话已变化，未粘贴。") }
         guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口状态变化，未粘贴。") }
         // If the real composer already owns the keyboard, keep the pointer and cursor in place.
         // A custom view, a search box or a selection is not a proven insertion point.
@@ -806,7 +863,9 @@ extension Controller {
                 snapshot = await editor(blank: true)
                 break  // an ambiguous editor or confirmation dialog is not a slow focus transfer
             }
-            guard side.isKeyWindow else { break }
+            // Focus can briefly be between the panel and the editor. Wait
+            // only while the original target is still safe, never click twice.
+            guard side.isKeyWindow || ready(false) else { break }
         }
         guard let before = snapshot else { return await onlyTheHand() ?? stopped("editor", "未确认微信输入框，未粘贴。请点一下输入框再试。") }
         guard !draft.alreadyPresent(in: before) else {
@@ -819,7 +878,7 @@ extension Controller {
             if files ? draft.files.isEmpty : draft.text.isEmpty { continue }
             guard await sameChat() else { return stopped("header", "微信对话核对不一致，未粘贴。") }
             guard ready(true) else { return await onlyTheHand() ?? stopped("focus", "微信输入框已失去焦点，未粘贴。") }
-            guard await fillCurrent(commandID) else { return draft.result() }
+            guard await fillCurrent(commandID) else { return stopped("header", "原任务或微信对话已变化，未粘贴。") }
             let checked = CACurrentMediaTime()
             guard await paste(files ? "" : draft.text, files: files ? draft.files : [], whileSafe: {
                 ready(true) && CACurrentMediaTime() - checked < 1
@@ -844,13 +903,19 @@ extension Controller {
     /// Never overwrite selected text on the fast path.
     @MainActor
     private func hasInsertionPoint(_ win: Win) -> Bool {
-        var focus: CFTypeRef?, selection: CFTypeRef?, range = CFRange()
+        var focus: CFTypeRef?
         guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(win.pid), kAXFocusedUIElementAttribute as CFString, &focus) == .success,
               let focus, CFGetTypeID(focus) == AXUIElementGetTypeID(),
-              AXUIElementCopyAttributeValue(focus as! AXUIElement, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
-              let selection, CFGetTypeID(selection) == AXValueGetTypeID(),
-              AXValueGetValue(selection as! AXValue, .cfRange, &range) else { return false }
+              let range = selectionRange(focus as! AXUIElement) else { return false }
         return range.length == 0 && range.location >= 0
+    }
+
+    private func selectionRange(_ field: AXUIElement) -> CFRange? {
+        var selection: CFTypeRef?, range = CFRange()
+        guard AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
+              let selection, CFGetTypeID(selection) == AXValueGetTypeID(),
+              AXValueGetValue(selection as! AXValue, .cfRange, &range) else { return nil }
+        return range
     }
 
     /// Into the window's input, the cursor left there; nothing is sent.
@@ -898,6 +963,10 @@ extension Controller {
             guard await ownerSettles(on: win) else {
                 goo.reachGoal = nil
                 return waitForFront(win)
+            }
+            if let wait = waitingOnSibling(win) {
+                goo.reachGoal = nil
+                return wait
             }
             await withRealPointer(restoreCursor: !win.isWeChat) {
                 if win.isWeChat {

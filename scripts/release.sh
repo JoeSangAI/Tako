@@ -21,7 +21,9 @@ case "${1:-}" in
     [ -n "$(notes)" ] || { echo "CHANGELOG.md has no section for $VERSION" >&2; exit 1; }
     "$ROOT/scripts/fetch_python.sh"
     mkdir -p "$ROOT/.local/release-tests"
-    for suite in test_guards test_first_run test_memory_engine test_entrust_revisions test_hub test_turns test_codex_log test_outfit; do
+    connections="$("$ROOT/.build/python/bin/python3" -I -B "$ROOT/Sources/brain/check_connections.py")"
+    echo "$connections"
+    for suite in test_wechat_compat test_desktop_ai test_guards test_first_run test_memory_engine test_entrust_revisions test_hub test_turns test_codex_log test_outfit; do
       log="$ROOT/.local/release-tests/$suite.log"
       if ! "$ROOT/.build/python/bin/python3" -B -W ignore "$ROOT/tests/$suite.py" > "$log" 2>&1 || ! tail -1 "$log" | grep -q '^OK'; then
         echo "$suite failed: nothing goes out. Whole output: $log" >&2
@@ -38,6 +40,8 @@ case "${1:-}" in
     STAGE="$(mktemp -d)"
     trap 'rm -rf "$STAGE"' EXIT
     "$ROOT/scripts/build_app.sh" "$STAGE/Tako.pending" 2>/dev/null
+    resources="$STAGE/Tako.pending/Contents/Resources"
+    "$resources/python/bin/python3" -I -B "$resources/check_connections.py"
     mv "$STAGE/Tako.pending" "$STAGE/Tako.app"
     codesign --verify --strict "$STAGE/Tako.app"
     # Installed copies accept only this identity: anything else would strand everyone on the old version.

@@ -3961,7 +3961,7 @@ class Inside(unittest.IsolatedAsyncioTestCase):
 
 
 class AnOfficeAgentAsTheBrain(Base):
-    """The owner's WorkBuddy, Qoder or 千问办公 instead of Codex: the same Tako, its tools, its cards, its stop, on their login."""
+    """The owner's local WorkBuddy or Qoder instead of Codex: the same Tako, its tools, its cards, its stop, on their login."""
     config = {"office": {"agent": "workbuddy", "cli": "{home}/bin/agent"}}
     env = {"TMPDIR": "{home}/tmp"}  # so the test's own files are not in the folder every command may write to
 

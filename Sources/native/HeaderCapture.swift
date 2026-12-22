@@ -15,9 +15,15 @@ enum WeChatHeaderLayout {
         let edge = search?.right ?? (known < width ? known : 0)
         // Keep the top row only: the bottom of the strip can include part of a
         // message. Punctuation-only controls never become chat evidence.
-        let right = found.filter {
-            $0.x > edge && ($0.top + $0.bottom) / 2 < 0.78 &&
-            $0.text.contains { $0.isLetter || $0.isNumber }
+        let right = found.filter { piece in
+            let center = (piece.top + piece.bottom) / 2
+            guard piece.x > edge, center < 0.78,
+                  piece.text.contains(where: { $0.isLetter || $0.isNumber }) else { return false }
+            // In the main window a toolbar or menu above the search row is
+            // not a title. A detached chat has no search row to compare with.
+            if let search, piece.bottom < search.top || piece.top > search.bottom { return false }
+            if piece.x > width - 112, ["更多", "選單", "菜单", "More", "Menu"].contains(piece.text) { return false }
+            return true
         }
         guard let first = right.min(by: { $0.top < $1.top }) else { return ([], [], edge) }
         let row = right.filter { ($0.top + $0.bottom) / 2 < first.bottom }.sorted { $0.x < $1.x }
@@ -44,7 +50,18 @@ enum WeChatHeaderLayout {
 struct WeChatHeaderRound {
     static let limit: CFTimeInterval = 2.5
     private var previous: Int?, pending = false, retried = false
+    private var beganUnchanged = false
+    private var checkLatePaint: Bool
+    init(selection: Bool = false) { checkLatePaint = selection }
     typealias Decision = (send: Bool, settled: Bool, unreadable: Bool, delay: CFTimeInterval?)
+
+    // The pixel hash still decides whether Vision must run. After it runs,
+    // compare the title itself. A cursor or toolbar animation can change the
+    // strip on every frame even though the same title was read each time.
+    static func titleStamp(_ read: HeaderCapture.Result?) -> Int? {
+        guard let read, !read.lines.isEmpty else { return nil }
+        return read.lines.hashValue
+    }
 
     mutating func observe(band: Int?, sent: Int, waiting: Bool, elapsed: CFTimeInterval, duration: CFTimeInterval) -> Decision {
         if duration >= Self.limit && !retried {
@@ -57,14 +74,25 @@ struct WeChatHeaderRound {
             return (waiting || pending, true, true, nil)
         }
         let changed = band != sent
+        if previous == nil { beganUnchanged = !changed }
+        if changed { checkLatePaint = false }
         let settled = previous == band || elapsed >= Self.limit
         previous = band
         // A provisional title can be ignored by the brain. Its final reading
         // must follow even when the change was noticed during typing or scrolling.
         let send = changed || (settled && (waiting || pending))
         pending = !settled && (pending || send)
-        if !settled { return (send, false, false, 0.2) }
-        let tail = waiting && !changed && elapsed < 0.85 ? 0.85 - elapsed : nil
+        // Count time already spent recognizing the previous frame towards the
+        // interval. Always take a fresh second frame, even after a slow read.
+        if !settled { return (send, false, false, max(0.06, 0.2 - duration)) }
+        // A slow room can still have the old title at the first two confirmations.
+        // Keep the normal confirmation fast. For a possible selection only, allow
+        // one later check of that old title. No idle polling or repeat on typing.
+        var tail = waiting && beganUnchanged && !changed && elapsed < 0.85 ? 0.85 - elapsed : nil
+        if tail == nil && checkLatePaint && beganUnchanged && elapsed < 1.7 {
+            checkLatePaint = false
+            tail = 1.7 - elapsed
+        }
         return (send, true, false, tail)
     }
 }
@@ -75,31 +103,47 @@ actor HeaderCapture {
     typealias Reader = (Int, CGFloat, Int, CGFloat, pid_t) async -> Result?
     typealias FrontCheck = (pid_t) async -> Bool
     private let reader: Reader, front: FrontCheck, maxAge: CFTimeInterval
-    private var window = 0, pid: pid_t = 0, cached: Result?, at: CFTimeInterval = 0
+    private var window = 0, pid: pid_t = 0, observedWidth: CGFloat = 0, cached: Result?, at: CFTimeInterval = 0
     private var inFlight: Task<Result?, Never>?, inFlightAt: CFTimeInterval = 0
 
     init(reader: @escaping Reader, front: @escaping FrontCheck, maxAge: CFTimeInterval = 0.6) {
         self.reader = reader; self.front = front; self.maxAge = maxAge
     }
 
+    private var revision = 0
+    func discard() {
+        revision &+= 1
+        cached = nil
+        inFlight?.cancel()
+        inFlight = nil
+        at = 0
+        inFlightAt = 0
+    }
+
     /// `notBefore`: a click at that moment may have changed the strip, so a read begun before it is no answer.
     func read(windowID: Int, width: CGFloat, listEnd: CGFloat, frontPID: pid_t, notBefore: CFTimeInterval = 0) async -> Result? {
-        guard await front(frontPID) else { return nil }
-        if window == windowID, pid == frontPID, let cached, at >= notBefore, CACurrentMediaTime() - at < maxAge { return cached }
-        if window == windowID, pid == frontPID, let inFlight, inFlightAt >= notBefore { return await inFlight.value }
+        guard await front(frontPID) else { discard(); return nil }
+        let startedIn = revision
+        let sameWindow = window == windowID && pid == frontPID && observedWidth == width
+        if sameWindow, let cached, at >= notBefore, CACurrentMediaTime() - at < maxAge { return cached }
+        if sameWindow, let inFlight, inFlightAt >= notBefore {
+            let found = await inFlight.value
+            return revision == startedIn ? found : nil
+        }
         // No title is not proof. Give OCR a fresh try even if the pixels did not change.
-        let prior = window == windowID && pid == frontPID && cached?.lines.isEmpty == false ? cached : nil
-        let reader = reader
+        let prior = sameWindow && cached?.lines.isEmpty == false ? cached : nil
+        let reader = reader, front = front
         let task = Task {
             let found = await reader(windowID, width, prior?.band ?? 0, prior?.listEnd ?? listEnd, frontPID)
-            guard let found else { return nil as Result? }
+            guard let found, !Task.isCancelled, await front(frontPID) else { return nil as Result? }
             if let prior, found.band == prior.band { return (found.band, prior.lines, prior.others, found.listEnd) }
             return found
         }
         let started = CACurrentMediaTime()
-        if window != windowID || pid != frontPID { cached = nil; at = 0 }
-        window = windowID; pid = frontPID; inFlight = task; inFlightAt = started
+        if !sameWindow { cached = nil; at = 0 }
+        window = windowID; pid = frontPID; observedWidth = width; inFlight = task; inFlightAt = started
         let result = await task.value
+        guard revision == startedIn else { return nil }
         // Kept as of when it began: what the window showed then, not when the reading finished.
         if window == windowID, pid == frontPID, inFlightAt == started { cached = result; at = started; inFlight = nil }
         return result
@@ -127,6 +171,10 @@ struct WeChatDraft {
         !proof.isEmpty && proof == current && proof.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
+    static func ownsFocus(window: Int, focused: Int?, first: @autoclosure () -> Int?) -> Bool {
+        window > 0 && (focused ?? first()) == window
+    }
+
     // Only the non-interactive, display-sized Dock surface observed on macOS.
     // A matching process alone is not evidence: the actual hit must be the original window.
     static func passThroughDock(bundle: String?, layer: Int?, displaySized: Bool, hit: Int, target: Int) -> Bool {
@@ -140,12 +188,46 @@ struct WeChatDraft {
         return CGPoint(x: frame.minX + x, y: frame.maxY - 76)
     }
 
+    /// Some clients expose only a custom view. When a real text field is
+    /// exposed, never paste into a selection, sibling, search or password box.
+    static func editor(role: String, subrole: String, box: CGRect?, in window: CGRect, at spot: CGPoint,
+                       selection: CFRange?) -> Bool {
+        guard !["AXSecureTextField", "AXSearchField"].contains(subrole) else { return false }
+        if ["AXWindow", "AXGroup", "AXUnknown", "AXScrollArea"].contains(role) { return true }
+        guard ["AXTextArea", "AXTextField"].contains(role), let box, box.contains(spot),
+              window.contains(box), box.height < window.height * 0.65 else { return false }
+        if let selection { return selection.location >= 0 && selection.length == 0 }
+        return true
+    }
+
     var filenames: [String] { files.map { URL(fileURLWithPath: $0).lastPathComponent } }
 
+    /// Vision splits a long line at the editor width. AX reports logical
+    /// lines instead. Only a row boundary can stand for a space or newline.
+    /// Keep punctuation, digits and every character inside the row intact.
+    private func matchesText(_ rows: [String], whole: Bool) -> Bool {
+        let wanted = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wanted.isEmpty else { return false }
+        for start in rows.indices {
+            if whole && start != 0 { break }
+            var rest = wanted[...]
+            for index in start..<rows.count {
+                let row = rows[index]
+                guard !row.isEmpty else { break }
+                if index > start, !rest.hasPrefix(row), rest.first == "\n" || rest.first == " " {
+                    rest.removeFirst()
+                }
+                guard rest.hasPrefix(row) else { break }
+                rest.removeFirst(row.count)
+                if rest.isEmpty { return !whole || index == rows.count - 1 }
+            }
+        }
+        return false
+    }
+
     func alreadyPresent(in lines: [String]) -> Bool {
-        if !Set(filenames).isDisjoint(with: lines) { return true }
-        let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !wanted.isEmpty && (lines.contains(wanted) || lines.joined(separator: "\n") == wanted)
+        !Set(filenames).isDisjoint(with: lines) || matchesText(lines, whole: false)
     }
 
     /// Never treat a short prefix, a truncated filename or something already visible as a receipt.
@@ -173,9 +255,7 @@ struct WeChatDraft {
                 }
             }
             // A wrap is harmless, losing punctuation, a number, or the end of the message is not.
-            let wanted = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !wanted.isEmpty, !before.contains(wanted) else { return false }
-            return ["", "\n", " "].contains { fresh.joined(separator: $0) == wanted }
+            return !matchesText(before, whole: false) && matchesText(fresh, whole: true)
         }
         return true
     }

@@ -146,6 +146,10 @@ def handle(message):
     if method == "initialize":
         note("clock", tz=os.environ.get("TZ"))
         send({"id": request_id, "result": {"userAgent": "fake"}})
+    elif method == "account/read":
+        mode = os.environ.get("FAKE_CODEX_ACCOUNT", "chatgpt")
+        account = None if os.path.exists(os.path.join(HOME, "logged_out")) else {"type": mode}
+        send({"id": request_id, "result": {"account": account, "requiresOpenaiAuth": True}})
     elif method == "thread/start":
         if os.path.exists(os.path.join(HOME, "no_thread")):
             return send({"id": request_id, "error": {"code": -32000, "message": "Authentication required"}})
@@ -209,7 +213,10 @@ def handle(message):
 
 def main():
     if sys.argv[1:3] == ["login", "status"]:
-        sys.exit(1 if os.path.exists(os.path.join(HOME, "logged_out")) else 0)
+        if os.path.exists(os.path.join(HOME, "logged_out")):
+            sys.exit(1)
+        print("Logged in using ChatGPT", file=sys.stderr)
+        sys.exit(0)
     if sys.argv[1:2] == ["--version"]:
         # Newer than any real one, so a real Codex on this Mac is never picked over the stand-in.
         print("codex-cli 999.0.0")

@@ -90,7 +90,9 @@ final class Controller: NSObject, NSApplicationDelegate {
     let headerCapture = HeaderCapture(reader: { id, width, previous, listEnd, pid in
         await Controller.headerTitles(windowID: id, width: width, previous: previous, listEnd: listEnd, onlyFrontPid: pid)
     }, front: { pid in
-        await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+        await MainActor.run {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid && CGPreflightScreenCaptureAccess()
+        }
     })
     var stackUntil: CFTimeInterval = 0, wasPressed = false   // windows may be reordering until then: check every frame
     var lastWindowSign: CGFloat = 0, windowShakes: [CFTimeInterval] = []
@@ -292,10 +294,35 @@ final class Controller: NSObject, NSApplicationDelegate {
             self?.noteArrival()
             if let other = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, other != NSRunningApplication.current { self?.lastApp = other }
             if let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == self.pid { self.sampleSkin() }
+            let before = self?.headerClickAt
             self?.noteHeaderActivity(switching: true)   // a chat app coming forward may show another chat (a notification clicked, say)
+            if let self, self.isWeChat, let before, before == self.headerClickAt,
+               let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.processIdentifier == self.pid {
+                // On activation the notification can arrive before frontmostApplication changes.
+                // Catch that one missed event, never superseding a subsequent click.
+                let targetID = self.target?.id
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                    guard let self, self.headerClickAt == before, self.target?.id == targetID, self.isWeChat else { return }
+                    self.noteHeaderActivity(switching: true)
+                }
+            }
             self?.stackUntil = CACurrentMediaTime() + 0.8
             // The new app's windows come forward a moment after the notification.
             for delay in [0.0, 0.1, 0.3] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.scan() } }
+        }
+        // A screen or session can return to the same foreground app. No activation
+        // notification is guaranteed in that case. Refresh once, without polling the chat.
+        for event in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    guard let self else { return }
+                    self.recheckTrust()
+                    self.checkCaptureLoss()
+                    if !self.canCapture { self.checkCapture() }
+                    else if self.isWeChat { self.noteHeaderActivity(switching: true) }
+                }
+            }
         }
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.sampleSkin() }

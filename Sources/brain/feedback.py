@@ -114,7 +114,7 @@ def crash_lines(folder):
 class TurnTiming:
     """Partition elapsed time without double counting parallel calls or decisions within tools."""
     def __init__(self, route):
-        self.route = route if route in ("acp", "provider", "codex") else "other"
+        self.route = route if route in ("acp", "provider", "codex", "qwenwork") else "other"
         self.started = self.last = time.monotonic()
         self.active = {"approval": 0, "window": 0, "tool": 0, "prepare": 1}
         self.elapsed = {}

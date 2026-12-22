@@ -33,7 +33,7 @@ APP="$WORK/Tako.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$WORK/Tako" "$APP/Contents/MacOS/Tako"
 # Everything the Python side is made of: a new module can't be left out by accident.
-cp "$ROOT/icon/TAKO.icns" "$ROOT"/Sources/brain/*.py "$ROOT/Sources/brain/side.html" "$ROOT/Sources/brain/QwenLogin.command" "$ROOT/CHANGELOG.md" "$APP/Contents/Resources/"
+cp "$ROOT/icon/TAKO.icns" "$ROOT"/Sources/brain/*.py "$ROOT/Sources/brain/side.html" "$ROOT/CHANGELOG.md" "$APP/Contents/Resources/"
 cp "$ROOT"/Sources/art/*.png "$APP/Contents/Resources/"   # pieces of outfits cut from drawings (the whale girl's apron, tail, spout)
 # Use an explicit manifest: imports during the test suites may leave local bytecode in vendor.
 VENDOR="$APP/Contents/Resources/vendor"
