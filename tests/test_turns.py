@@ -198,6 +198,25 @@ class Base(unittest.TestCase):
 
 
 class AQuestion(Base):
+    def test_visible_wechat_header_without_reader_and_an_old_fill_button(self):
+        app, window = "com.tencent.xinWeChat", "9"
+        self.tako.stick("微信", app, "微信", window)
+        self.tako.native["resolve"] = lambda _: {"ok": True, "bundle": app, "app": "微信", "id": window, "stuck": True}
+        header = ["产品讨论组 (12)"]
+        self.tako.native["titles"] = lambda _: {"ok": True, "lines": header}
+        read = lambda n: self.tako.call("/current", {"titles": header, "windowID": window, "settled": True, "seq": ["app-run", n]})
+        self.assertEqual(read(1)["chat"], header[0])
+        before = self.tako.state()
+        self.assertFalse(before["wechat_picker"])
+        self.tako.call("/current", {"bundle": app, "looking": True, "selection": True, "seq": ["app-run", 2]})
+        self.assertEqual(read(3)["chat"], header[0])
+        after = self.tako.state()
+        self.assertNotEqual(after["key"], before["key"], "the same title can belong to another group")
+        self.assertFalse(self.tako.call("/fill", {"text": "整理好了。", "gen": before["gen"]})["ok"])
+        self.assertFalse(any(c["command"] == "fill" for c in self.tako.commands))
+        self.assertTrue(self.tako.call("/fill", {"text": "整理好了。", "gen": after["gen"]})["ok"])
+        self.assertEqual([c["chatProof"] for c in self.tako.commands if c["command"] == "fill"], [header])
+
     def test_gets_an_answer(self):
         self.tako.ask("你好")
         seen = self.tako.until(lambda s: self.tako.said(s), "an answer")
@@ -2220,6 +2239,50 @@ class Inside(unittest.IsolatedAsyncioTestCase):
     def chat(self, name):
         return {"username": f"{name}@chatroom", "name": name}
 
+    async def test_preview_reopens_the_document_not_the_window_number(self):
+        import hashlib
+        def image(path, number):
+            source = ROOT / "docs/assets" / path
+            return {"app": "预览", "bundle": "com.apple.Preview", "title": source.name,
+                    "id": str(number), "documentKey": "file-" + hashlib.sha256(source.read_bytes()).hexdigest()[:32]}
+        first = image("icon.png", 79901)
+        await self.tako.stick(first)
+        events = self.tako.events
+        self.tako.add("owner", first["title"])
+        job = self.turns.Job(self.tako.chat, events, self.tako.window)
+        await self.tako.stick({**image("characters.png", 79901), "title": first["title"]})
+        self.assertIsNot(events, self.tako.events)
+        reopened = image("icon.png", 79902)
+        await self.tako.stick(reopened)
+        self.assertIs(events, self.tako.events)
+        self.assertEqual(job.window_id, first["id"])
+        self.assertIs(self.tako._conversation_of(reopened)[1], events)
+        self.assertEqual(self.tako.window["id"], reopened["id"])
+
+    async def test_late_title_from_another_wechat_window_is_not_current(self):
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        await self.tako.follow_header(["阿花"], window_id="79901")
+        self.assertEqual(self.tako.chat["name"], "小林")
+
+    async def test_timing_received_without_window_or_message(self):
+        import feedback
+        stats = self.tako.feedback = feedback.Feedback(self.home, (ROOT / "VERSION").read_text().strip(),
+                                                      __import__("platform").mac_ver()[0], url="http://127.0.0.1:9/none")
+        sent = []
+        with patch.object(stats, "send", lambda packet, timeout: sent.append(packet)):
+            stats.state["last_send"] = 0
+            await self.tako.stick({"app": "预览", "bundle": "com.apple.Preview", "title": "icon.png", "id": "79902"})
+            await self.tako._ask(steps({"call": "look_at_window", "args": {}}, {"say": "icon.png"}), [])
+            for _ in range(100):
+                if sent:
+                    break
+                await asyncio.sleep(.02)
+            self.assertTrue(sent)
+            self.assertEqual(sent[0]["counts"]["perf.normal.elapsed"], 1)
+            self.assertEqual(sent[0]["counts"]["perf.normal.read"], 1)
+            self.assertNotIn("icon.png", json.dumps(sent[0]))
+            self.assertNotIn("com.apple.Preview", json.dumps(sent[0]))
+
     async def test_a_late_window_probe_neither_moves_the_panel_back_nor_stops_following(self):
         for old in ({"front": True, "input": 0.5}, {"error": "closed"}):
             with self.subTest(reply=old):
@@ -2887,9 +2950,9 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         await self.wechat_with_names([])
         reader = __import__("wechat_reader")
         groups = [("g5@chatroom", 3, ["小林", "老王-市场"])]
-        self.addCleanup(setattr, reader, "unnamed_groups", reader.unnamed_groups)
+        self.addCleanup(setattr, reader, "group_headers", reader.group_headers)
         self.addCleanup(setattr, reader, "contact_signature", reader.contact_signature)
-        reader.unnamed_groups, reader.contact_signature = (lambda: groups), (lambda: (1,))
+        reader.group_headers, reader.contact_signature = (lambda: {"unnamed": groups}), (lambda: (1,))
         await self.tako.follow_header(["小林、老王–市场 (3)"])
         self.assertEqual(self.tako.chat["username"], "g5@chatroom")
         # Prefer the header above a longer message line.
@@ -2917,11 +2980,11 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         root = self.home / "wx-switching"
         (root / "work").mkdir(parents=True, exist_ok=True)
         (root / "work/namemap.json").write_text(json.dumps({"names": names}, ensure_ascii=False))
-        for name in ("unnamed_groups", "contact_signature", "sessions"):
+        for name in ("group_headers", "contact_signature", "sessions"):
             self.addCleanup(setattr, reader, name, getattr(reader, name))
         self.addCleanup(setattr, reader, "WXEXPORT", reader.WXEXPORT)
         reader.WXEXPORT, self.tako.index = root, None
-        reader.unnamed_groups, reader.contact_signature = (lambda: list(groups)), (lambda: (1,))
+        reader.group_headers, reader.contact_signature = (lambda: {"unnamed": list(groups)}), (lambda: (1,))
         self.tako.window = {"app": "微信", "bundle": "com.tencent.xinWeChat", "title": "微信", "id": "9"}
         self.open, self.reads = ["小林"], 0
         plain = self.tako.native
@@ -3279,6 +3342,94 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         self.tako._latest = lambda *a: self.fail("nor the message shard")
         await self.tako.follow_header(["阿花"])
         self.assertEqual(self.tako.chat["username"], "ahua", "in the list, and moved last")
+
+    async def test_same_named_rooms_must_match_the_count_and_the_original_room(self):
+        # An observed collision, replayed with the public rooms below. The first OCR
+        # row had a head count and the overflow button was a separate second row.
+        first, second = "g3@chatroom", "g6@chatroom"
+        name = "产品讨论组"
+        await self.switching({"xiaolin": "小林", first: name, second: name})
+        self.tako._sessions = lambda: {first: 9, second: 1}
+        sizes = {first: 3, second: 6}
+        reader = __import__("wechat_reader")
+        reader.group_headers = lambda: {"unnamed": [], "sizes": sizes}
+        header = [name + "（6）", "..."]
+        await self.tako.follow_header(header)
+        self.assertEqual(self.tako.chat["username"], second)
+        room = self.tako.chat
+        self.assertTrue(self.tako.fill_target(name, header, [], room))
+        self.assertFalse(self.tako.fill_target(name, header, []), "a name alone does not choose the recipient")
+        self.assertFalse(self.tako.fill_target(name, header, [], dict(room, username=first)))
+        for incomplete in ([name], [name + "(3)"], [name + "(6)extra"], ["...", *header]):
+            self.assertFalse(self.tako.fill_target(name, incomplete, header, room))
+        self.assertFalse(self.tako.fill_target(name, [name], header, room))
+        for uncertain in ({first: 6, second: 6}, {second: 6}, {first: 3, second: 3}):
+            sizes.clear()
+            sizes.update(uncertain)
+            self.assertFalse(self.tako.fill_target(name, header, [], room))
+            self.assertFalse(self.tako.is_showing(name, header))
+            await self.tako.follow_header(header)
+            self.assertTrue(self.tako.chat.get("unknown"), "no shared thread for different rooms")
+        sizes.update({first: 3, second: 6})
+        with patch.object(reader, "contact_signature", side_effect=OSError):
+            self.assertFalse(self.tako.fill_target(name, header, [], room), "an unverifiable cache cannot authorize a paste")
+
+    async def test_a_header_mismatch_leaves_a_timed_receipt_without_chat_or_text(self):
+        await self.switching({"xiaolin": "小林", "ahua": "阿花"})
+        job = self.turns.Job(self.tako.chat, [], self.tako.window)
+        async def native(command, **args):
+            self.assertIn(command, ("resolve", "titles"))
+            if command == "resolve":
+                return {"ok": True, **self.tako.window}
+            return {"ok": True, "lines": ["阿花"]}
+        self.tako.native = native
+        with patch("hands.note_metric") as metric, patch("hands.asyncio.sleep"):
+            result = await self.tako.fill("整理好了。", window="9", job=job)
+        self.assertFalse(result["ok"])
+        metric.assert_called_once()
+        receipt = metric.call_args.kwargs
+        self.assertEqual(receipt["kind"], "wechat_fill")
+        self.assertEqual(receipt["stage"], "header_mismatch")
+        self.assertGreaterEqual(receipt["elapsed_ms"], 0)
+        self.assertFalse(any(receipt[k] for k in ("attempted", "queued", "verified", "proof", "uncertain")))
+        self.assertEqual({v for v in receipt.values() if isinstance(v, str)}, {"wechat_fill", "header_mismatch"})
+        shown = self.tako._with_unplaced_draft(job, result["error"])
+        self.assertEqual(__import__("guards").last_draft(shown), "整理好了。")
+        self.assertEqual(self.tako._with_unplaced_draft(job, shown), shown)
+        self.assertEqual(self.tako._with_unplaced_draft(job, ""), "")
+        job.stopping = True
+        self.assertEqual(self.tako._with_unplaced_draft(job, result["error"]), result["error"])
+
+    async def test_visible_titles_without_an_export_are_scoped_to_the_selection(self):
+        window = {"app": "微信", "bundle": self.server.WECHAT, "title": "微信", "id": "9"}
+        with patch("chats.HAS_WECHAT", False), patch("tako_server.HAS_WECHAT", False), patch("chats.reader.WXEXPORT", None):
+            self.tako._read = lambda *a: self.fail("no message reader")
+            self.tako._warm = lambda: self.fail("no contact index")
+            await self.tako.stick(window)
+            await self.tako.follow_header(["产品讨论组 (12)"], window_id="9", settled=False)
+            self.assertTrue(self.tako.snapshot()["unknown"])
+            await self.tako.follow_header(["产品讨论组 (12)"], window_id="9")
+            first = self.tako.chat
+            self.assertEqual(first["name"], "产品讨论组 (12)")
+            self.assertFalse(self.tako.snapshot()["wechat_picker"])
+            self.assertTrue(self.tako.fill_target(first["name"], [first["name"]], [], first))
+            self.assertFalse(self.tako.fill_target(first["name"], ["产品讨论组 (13)"], [first["name"]], first))
+            self.tako.add("owner", "先做个初稿")
+            await self.tako.follow_header([first["name"]], window_id="9")
+            self.assertIs(self.tako.chat, first, "a redraw is not a new conversation")
+            self.tako.looking(self.server.WECHAT, selection=True)
+            self.assertFalse(self.tako.fill_target(first["name"], [first["name"]], [], first))
+            await self.tako.follow_header([first["name"]], window_id="9")
+            self.assertNotEqual(self.tako.chat["username"], first["username"], "another room can have exactly the same title")
+            self.assertEqual(self.tako.events, [])
+            self.assertFalse(self.tako.fill_target(first["name"], [first["name"]], [], first))
+            await self.tako.stick({**window, "id": "10"})
+            await self.tako.follow_header(["产品讨论组 (12)"], window_id="9")
+            self.assertTrue(self.tako.snapshot()["unknown"])
+            await self.tako.follow_header(["小林"], window_id="10")
+            self.assertEqual(self.tako.chat["name"], "小林")
+            await self.tako.follow_header([], window_id="10")
+            self.assertTrue(self.tako.snapshot()["unknown"])
 
     async def test_a_group_nobody_named_is_its_own_chat_and_never_a_member(self):
         groups = [("g3@chatroom", 3, ["阿青", "老马"]), ("g6@chatroom", 6, ["阿青", "老马", "小周", "大刘", "阿凯"])]
@@ -3745,6 +3896,34 @@ class Inside(unittest.IsolatedAsyncioTestCase):
         self.assertIn("最后一句", path.read_text())
         self.assertEqual([e["text"] for e in events], ["一条要点", "下课"], "notes stay where the class was asked for")
         self.assertEqual(self.tako.events, [])
+
+    async def test_unavailable_wechat_history_is_checked_once_per_turn_and_keeps_paths_private(self):
+        # Exercise real filesystem and JSON failures in a separate test home, with no chat access.
+        for path, reason in [(self.home / "names.json", "缺少所需文件"), (ROOT / "VERSION", "格式暂时无法读取")]:
+            calls = []
+
+            async def read_local_file(*args):
+                calls.append(path)
+                return json.loads(await asyncio.to_thread(path.read_text))
+
+            with patch.object(self.tako, "_read_wechat", read_local_file), patch.object(self.tako.feedback, "error") as error:
+                job = self.turns.Job(None, [], None)
+                results = await asyncio.gather(*(self.tako._tool("read_wechat", {}, job) for _ in range(2)))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(error.call_count, 1)
+                self.assertEqual(error.call_args.args[0], "tool.read_wechat")
+                self.assertEqual(job.tools_running, 0)
+                self.assertEqual(job.trail, ["read_wechat:failed"] * 2)
+                for result in results:
+                    self.assertFalse(result["success"])
+                    reply = result["contentItems"][0]["text"]
+                    self.assertIn(reason, reply)
+                    self.assertIn("本轮不要重试", reply)
+                    self.assertNotIn(str(path), str(result))
+                await self.tako._tool("read_wechat", {}, self.turns.Job(None, [], None))
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(error.call_count, 2)
+        self.assertEqual(self.commands, [])
 
     async def test_a_long_tool_heard_before_its_announcement_is_not_taken_for_a_call_that_never_came(self):
         """An office agent says it is calling a tool and calls it in the same breath; a fill that takes minutes must not end the agent."""

@@ -234,6 +234,8 @@ def _events(rows, key=None, before=None):
         event = {"role": role, "text": text, "time": clock(at), "at": at}
         if meta.get("steps"):
             event["steps"] = list(meta["steps"])
+        if isinstance(meta.get("products"), list):
+            event["products"] = [p for p in meta["products"] if isinstance(p, str)]
         if meta.get("items"):  # the list of what the owner said in that one thing, as the panel showed it with the answer
             event["items"] = list(meta["items"])
         if isinstance(meta.get("ask"), dict):  # the question Tako put under that answer: whether to keep a promise said there
@@ -305,6 +307,8 @@ def save(conversations, *, strict=False):
             meta = {"k": key, "n": name, "c": kind, "r": event["role"], "at": at}
             if event.get("steps"):
                 meta["steps"] = event["steps"]
+            if event.get("products"):
+                meta["products"] = event["products"]
             if event.get("items"):
                 meta["items"] = event["items"]
             if event.get("ask"):

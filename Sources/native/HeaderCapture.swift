@@ -1,6 +1,74 @@
 import Foundation
 import QuartzCore
 
+/// Follow the controls that are present. A detached conversation has no list.
+/// In some layouts the count is a second observation and the menu is three dots.
+enum WeChatHeaderLayout {
+    typealias Observation = (x: CGFloat, right: CGFloat, top: CGFloat, bottom: CGFloat, text: String, others: [String])
+
+    static func read(_ found: [Observation], width: CGFloat, known: CGFloat) -> (lines: [String], others: [String], listEnd: CGFloat) {
+        let search = found.first { row in
+            guard row.right < width * 0.6 else { return false }
+            let label = row.text.filter { $0.isLetter || $0.isNumber }.lowercased()
+            return ["搜索", "搜尋", "search", "q搜索", "q搜尋", "qsearch"].contains(label)
+        }
+        let edge = search?.right ?? (known < width ? known : 0)
+        // Keep the top row only: the bottom of the strip can include part of a
+        // message. Punctuation-only controls never become chat evidence.
+        let right = found.filter {
+            $0.x > edge && ($0.top + $0.bottom) / 2 < 0.78 &&
+            $0.text.contains { $0.isLetter || $0.isNumber }
+        }
+        guard let first = right.min(by: { $0.top < $1.top }) else { return ([], [], edge) }
+        let row = right.filter { ($0.top + $0.bottom) / 2 < first.bottom }.sorted { $0.x < $1.x }
+        var title = [Observation]()
+        for piece in row {
+            if piece.text.range(of: #"^\s*[(（]\s*\d{1,5}\s*[)）]\s*$"#, options: .regularExpression) != nil {
+                if let prior = title.last, piece.x >= prior.right - 2, piece.x - prior.right < 28 {
+                    title[title.count - 1].text += " " + piece.text
+                }
+                continue
+            }
+            title.append(piece)
+        }
+        // The left edge of the title, when visible, is a safer boundary
+        // than the end of the short placeholder inside a wide search field.
+        let listEnd = search != nil && !title.isEmpty ? max(edge, title[0].x - 4) : edge
+        title.sort { $0.text.count > $1.text.count }
+        return (title.map(\.text), title.flatMap(\.others), listEnd)
+    }
+}
+
+/// One event, a bounded series of reads. An expired OCR result may describe
+/// pixels from before a system model finished loading. Check a fresh frame once.
+struct WeChatHeaderRound {
+    static let limit: CFTimeInterval = 2.5
+    private var previous: Int?, pending = false, retried = false
+    typealias Decision = (send: Bool, settled: Bool, unreadable: Bool, delay: CFTimeInterval?)
+
+    mutating func observe(band: Int?, sent: Int, waiting: Bool, elapsed: CFTimeInterval, duration: CFTimeInterval) -> Decision {
+        if duration >= Self.limit && !retried {
+            retried = true
+            return (false, false, false, 0)
+        }
+        guard let band, duration < Self.limit else {
+            previous = nil
+            if elapsed < Self.limit { return (false, false, false, 0.2) }
+            return (waiting || pending, true, true, nil)
+        }
+        let changed = band != sent
+        let settled = previous == band || elapsed >= Self.limit
+        previous = band
+        // A provisional title can be ignored by the brain. Its final reading
+        // must follow even when the change was noticed during typing or scrolling.
+        let send = changed || (settled && (waiting || pending))
+        pending = !settled && (pending || send)
+        if !settled { return (send, false, false, 0.2) }
+        let tail = waiting && !changed && elapsed < 0.85 ? 0.85 - elapsed : nil
+        return (send, true, false, tail)
+    }
+}
+
 // Shares a single in-memory top-strip capture between local observers.
 actor HeaderCapture {
     typealias Result = (band: Int, lines: [String], others: [String], listEnd: CGFloat)
@@ -19,7 +87,8 @@ actor HeaderCapture {
         guard await front(frontPID) else { return nil }
         if window == windowID, pid == frontPID, let cached, at >= notBefore, CACurrentMediaTime() - at < maxAge { return cached }
         if window == windowID, pid == frontPID, let inFlight, inFlightAt >= notBefore { return await inFlight.value }
-        let prior = window == windowID && pid == frontPID ? cached : nil
+        // No title is not proof. Give OCR a fresh try even if the pixels did not change.
+        let prior = window == windowID && pid == frontPID && cached?.lines.isEmpty == false ? cached : nil
         let reader = reader
         let task = Task {
             let found = await reader(windowID, width, prior?.band ?? 0, prior?.listEnd ?? listEnd, frontPID)
@@ -28,6 +97,7 @@ actor HeaderCapture {
             return found
         }
         let started = CACurrentMediaTime()
+        if window != windowID || pid != frontPID { cached = nil; at = 0 }
         window = windowID; pid = frontPID; inFlight = task; inFlightAt = started
         let result = await task.value
         // Kept as of when it began: what the window showed then, not when the reading finished.

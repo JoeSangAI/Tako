@@ -70,6 +70,15 @@ extension Controller {
         }
         // A task is tied to its window by id, and the owner may have moved on to another desktop or hidden the app.
         if let id = Int(wanted) { return openWindows(anywhere: true).first { $0.id == id } }
+        if wanted.hasPrefix("window:"), let split = wanted.lastIndex(of: ":"), wanted[split...].hasPrefix(":file-") {
+            guard trusted else { return nil }
+            let bundleID = String(wanted[..<split].dropFirst("window:".count))
+            let token = String(wanted[split...].dropFirst())
+            let matches = openWindows(anywhere: true).filter {
+                $0.bundle == bundleID && DocumentIdentity.token(pid: $0.pid, id: $0.id, bundle: $0.bundle) == token
+            }
+            return matches.count == 1 ? matches[0] : nil
+        }
         let key = wanted.lowercased()
         func find(_ all: [Win]) -> Win? {
             let hits = all.filter { $0.app.lowercased().contains(key) || $0.bundle.lowercased().contains(key) || $0.title.lowercased().contains(key) }
@@ -728,17 +737,18 @@ extension Controller {
     }
 
     /// Some apps ignore a click that arrives with no hover before it and no time between down and up.
-    func click(at point: CGPoint) {
-        mouse(.mouseMoved, at: point)
+    func click(at point: CGPoint, composer: Bool = false) {
+        mouse(.mouseMoved, at: point, composer: composer)
         usleep(50000)
-        mouse(.leftMouseDown, at: point)
+        mouse(.leftMouseDown, at: point, composer: composer)
         usleep(45000)
-        mouse(.leftMouseUp, at: point)
+        mouse(.leftMouseUp, at: point, composer: composer)
     }
 
-    func mouse(_ kind: CGEventType, at point: CGPoint, button: CGMouseButton = .left, clicks: Int = 1) {
+    func mouse(_ kind: CGEventType, at point: CGPoint, button: CGMouseButton = .left, clicks: Int = 1, composer: Bool = false) {
         let event = CGEvent(mouseEventSource: CGEventSource(stateID: .combinedSessionState), mouseType: kind, mouseCursorPosition: point, mouseButton: button)
         event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        if composer { event?.setIntegerValueField(.eventSourceUserData, value: ownPress) }
         event?.post(tap: .cghidEventTap)
     }
 

@@ -158,9 +158,9 @@ def group_members():
     return {room: [str(names.get(u) or u) for u in people if u != me] for room, people in members.items()}
 
 
-def unnamed_groups():
-    """Groups nobody named, which WeChat titles with their other members' names: (username, members counted, those other members' names).
-    The name list holds only the group's own id for them, so this is the one way to know which group such a title is."""
+def group_headers():
+    """What distinguishes rooms in a header. Keep counts for named rooms too,
+    from the same contact snapshot and without reading a message."""
     _, me = account()
     names = json.loads((WXEXPORT / "work/namemap.json").read_text())["names"]
     con, _ = open_shard(shard=CONTACT)
@@ -170,8 +170,11 @@ def unnamed_groups():
             members.setdefault(room, []).append(member)
     finally:
         con.close()
-    return [(room, len(people), [names.get(u) or u for u in people if u != me]) for room, people in members.items()
-            if not isinstance(names.get(room), str) or names[room].strip() in ("", room)]
+    return {
+        "unnamed": [(room, len(people), [names.get(u) or u for u in people if u != me]) for room, people in members.items()
+                    if not isinstance(names.get(room), str) or names[room].strip() in ("", room)],
+        "sizes": {room: len(people) for room, people in members.items() if me in people},
+    }
 
 
 def _table(username):

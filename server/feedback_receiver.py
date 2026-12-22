@@ -107,6 +107,22 @@ def summary(path, days=30):
             total.update(packet[key])
         seconds.update(packet["seconds"])
     print(f"最近 {days} 天，{len(rows)} 条上报")
+    for group, label in (("slow", "至少 60 秒"), ("normal", "不足 60 秒")):
+        prefix = f"perf.{group}."
+        counts = totals["counts"]
+        n = counts[prefix + "elapsed"]
+        if not n:
+            continue
+        print(f"\n## {label}，{n} 轮")
+        for key, name in (("elapsed", "总耗时"), ("prepare", "准备"), ("window", "读窗口"),
+                          ("tool", "其他工具"), ("approval", "等确认"), ("runtime", "其余运行（含网络、模型及内置命令）")):
+            print(f"每轮平均 {name} {seconds[prefix + key] / n:.1f} 秒")
+        for key, name in (("first_text", "首段文字"), ("read", "单次读窗口")):
+            if samples := counts[prefix + key]:
+                print(f"{name} {samples} 次，平均 {seconds[prefix + key] / samples:.1f} 秒")
+        for key, name in (("answered", "已答"), ("pending", "待处理"), ("empty", "无回答"),
+                          ("failed", "出错"), ("stopped", "已停止")):
+            print(f"{name} {counts[prefix + key]} 轮")
     for title, table in (("版本", versions), ("任务（应用｜任务｜结果）", totals["tags"]), ("错误", totals["errors"]), ("用量", totals["counts"])):
         print(f"\n## {title}")
         for name, count in table.most_common(40):

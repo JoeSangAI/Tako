@@ -527,6 +527,101 @@ class OfficeLogin(unittest.TestCase):
         self.assertTrue(self.setup.use_office("qoder"))
         self.assertEqual(self.setup.state()["step"], "ready")
 
+
+    def test_two_clients_status_json_is_not_a_search_for_an_english_label(self):
+        # Only the status and version from the real CLI responses are kept. Both text and
+        # JSON status --output json can exit successfully even when there is no account.
+        for version in ("1.1.62", "1.1.71"):
+            for signed, expected in ((True, "ready"), (False, "signed_out")):
+                body = json.dumps({"logged_in": signed, "version": version})
+                self.assertEqual(office._status_result(body, "", 0), expected)
+                self.assertEqual(office._status_result("", body, 0), expected)
+        self.assertEqual(office._status_result("", "", 0), "unknown")
+        self.assertEqual(office._status_result("", "", 1), "failed")
+        self.assertEqual(office._status_result("", "Account: Not logged in", 0), "signed_out")
+        self.assertEqual(office.failure_info("login: fetch failed: ECONNRESET"), "httpConnectionFailed")
+
+    def test_qwen_selection_checks_the_same_client_it_would_run(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        found = {**office.AGENTS["qwenwork"], "id": "qwenwork"}
+        counter = []
+        self.companion.feedback = SimpleNamespace(count=counter.append)
+        with patch.object(office, "installed", return_value=["qoder", "qwenwork"]), \
+             patch.object(office, "QWENWORK_CLI", self.bin / "qoderclicn"), \
+             patch.object(office, "_qoder_cli", return_value=None):
+            self.assertEqual(office.command(found, tools=False)[0][0], str(office.QWENWORK_CLI))
+            with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["status"], 6)):
+                self.assertFalse(self.setup.use_office("qwenwork"))
+            self.assertIn("响应较慢", self.setup.failed)
+            self.assertIsNone(office.current())
+            self.assertFalse(self.setup.use_office("qwenwork"))
+            self.assertIn("连接组件", self.setup.failed)
+            (self.bin / "qoder_logged_in").touch()
+            self.assertTrue(self.setup.use_office("qwenwork"))
+            self.assertEqual(self.setup.state()["step"], "ready")
+            self.assertEqual(office.current()["id"], "qwenwork")
+        self.assertEqual([c for c in counter if c.startswith("setup.office.")],
+                         ["setup.office.qwenwork." + code for code in ("timeout", "signed_out", "ready")])
+
+    def test_qwenwork_and_qoder_logins_can_differ_and_an_alternate_needs_a_click(self):
+        from unittest.mock import patch
+        desktop, shared = self.home / ".qwenworkcn", self.home / ".qoder-cn"
+        desktop.mkdir()
+        client = self.bin / "qoderclicn"
+        # Status fields kept from a fresh profile and a signed-in profile on the same Mac.
+        ready = {shared}
+        calls = []
+
+        def status(argv, *, env, **kwargs):
+            self.assertEqual(argv, [str(client), "status", "--output", "json"])
+            self.assertEqual(env["QODERCN_CONFIG_DIR"], env["QODER_CONFIG_DIR"])
+            root = pathlib.Path(env["QODER_CONFIG_DIR"])
+            calls.append(root)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"logged_in": root in ready, "version": "1.1.71"}, indent=2), "")
+
+        with patch.multiple(office, QWENWORK_HOME=desktop, QODER_HOME=shared, QWENWORK_CLI=client, installed=lambda: ["qwenwork"]), \
+             patch.object(subprocess, "run", side_effect=status), patch.object(office, "open_qwen_login") as login:
+            self.assertFalse(self.setup.use_office("qwenwork", shared=True))  # no offer yet
+            self.assertEqual(calls, [desktop, shared])
+            self.assertEqual(self.setup.qwen_action, "shared")
+            self.assertIsNone(office.current())
+            self.setup.connect_qwen()
+            login.assert_not_called()
+            self.assertTrue(self.setup.use_office("qwenwork", shared=True))
+            self.assertEqual(office.current()["profile"], "shared")
+            ready.add(desktop)
+            self.assertEqual(office.command(office.current(), tools=False)[2], shared)
+            self.assertTrue(self.setup.use_office("qwenwork"))
+            self.assertEqual(office.current()["profile"], "desktop")
+            argv, env, root = office.command(office.current(), tools=False)
+            self.assertEqual((argv[0], root, env["QODER_CONFIG_DIR"], env["QODERCN_CONFIG_DIR"]), (str(client), desktop, str(desktop), str(desktop)))
+            ready.remove(desktop)
+            self.assertEqual(office.office_status(office.current())[0], "signed_out")
+            self.assertEqual(calls[-1], desktop)
+            self.assertFalse(self.setup.use_office("qwenwork"))
+            self.assertEqual(office.current()["profile"], "desktop")
+            ready.clear()
+            self.assertFalse(self.setup.use_office("qwenwork"))
+            self.assertEqual(self.setup.qwen_action, "login")
+            login.assert_not_called()
+            self.setup.connect_qwen()
+            self.setup.connect_qwen()
+            login.assert_called_once_with()
+            self.assertEqual(office.current()["profile"], "desktop")
+
+    def test_qwen_check_failure_never_opens_login_or_switches_profiles(self):
+        from unittest.mock import patch
+        with patch.multiple(office, QWENWORK_HOME=self.home, QWENWORK_CLI=self.bin / "qoderclicn", installed=lambda: ["qwenwork"]), \
+             patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["status"], 6)) as run, \
+             patch.object(office, "open_qwen_login") as login:
+            self.assertFalse(self.setup.use_office("qwenwork"))
+            self.assertEqual(run.call_count, 1)
+            self.assertFalse(self.setup.qwen_action)
+            self.setup.connect_qwen()
+            login.assert_not_called()
+            self.assertIsNone(office.current())
+
     def test_not_on_this_mac_is_not_offered(self):
         self.assertFalse(self.setup.use_office("qwenwork"))
         self.assertIsNone(office.current())

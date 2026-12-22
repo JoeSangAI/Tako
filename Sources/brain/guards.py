@@ -56,10 +56,14 @@ def clipboard_workaround(command):
 def handover_health(rows, since):
     """Only counts. An attempted write must never be both uncertain and queued for replay."""
     totals = dict(attempts=0, unverified=0, violations=0, followup_actions=0)
+    streak = 0
     for row in rows:
         if not isinstance(row, dict) or type(row.get("t")) not in (float, int) or row["t"] < since:
             continue
         if row.get("kind") == "wechat_fill":
+            streak = streak + 1 if row.get("stage") == "hand_moving" and row.get("queued") else 0
+            if streak == 3:
+                totals["repeated_waits"] = totals.get("repeated_waits", 0) + 1
             if not any(row.get(k) for k in ("attempted", "queued", "verified", "uncertain")):
                 totals["stopped_before_paste"] = totals.get("stopped_before_paste", 0) + 1
             totals["attempts"] += int(bool(row.get("attempted")))

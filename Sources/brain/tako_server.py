@@ -109,14 +109,16 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         self.last_header = ""   # the conversation the chat app's own header last settled on (`_confirm`)
         self.picked = ""        # the chat the owner last picked in the panel (`pick`): the only one a header read without a click leaves in place
         self.looking_since = 0  # a chat app said its chat may be changing, and what it reads hasn't come yet: nothing goes under the chat before
+        self.visible_selection = True  # title-only sessions cannot join a different selection, even with an identical title
         self.header_seq = ("", 0)  # the newest read the app sent: older ones arriving late are let go
         self.read_early = {}    # a chat app's read that came before the brain heard it was stuck there
         self.wanted_titles = None
         self.header_titles, self.refollowed = None, None
         self.following = False
         self.index, self.index_stamp = None, None
+        self.index_health = {}  # fixed local outcomes, only when an index changes state
         self.members, self.members_stamp = None, None  # every group's members, read when a small group may concern something held (`near_in_group`)
-        self.groups, self.groups_stamp = None, None  # groups nobody named, by their members: what WeChat titles them with (`_unnamed_groups`)
+        self.groups, self.groups_stamp = None, None  # room sizes and the members WeChat uses to title unnamed groups
         self.sessions, self.sessions_stamp = None, None  # WeChat's own chat list and when each moved (`_sessions`)
         self.draft_marks = {}  # chat -> (the chat list as it was on disk, that chat's newest message time): whether a draft the hub wrote is still current (`_moved_since`)
         self.refreshing = set()  # which of those two is being read again in the background
@@ -244,6 +246,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
                 "greeting": (self.chat or {}).get("greeting", ""),
                 "bundle": (self.window or {}).get("bundle", ""),
                 "wechat_lost": WECHAT_LOST and window.get("bundle") == WECHAT,
+                "wechat_picker": HAS_WECHAT,
                 "held_here": here,
                 "partial": partial, "steps": job.steps if job else [], "busy": busy,
                 "act": job.act if job else "",
@@ -279,7 +282,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
             if key.startswith("window:"):
                 # A chat app's own window may be gone since (it restarted, the id is new): the app itself is where the owner goes back.
                 bundle, _, window = key[len("window:"):].rpartition(":")
-                row["window"], row["chat"] = bundle if bundle in (WECHAT, DINGTALK) else window, ""
+                row["window"], row["chat"] = bundle if bundle in (WECHAT, DINGTALK) else key if window.startswith("file-") else window, ""
             elif key.startswith("dingtalk:"):
                 row["window"], row["chat"] = DINGTALK, ""  # back to DingTalk, where the owner opens the chat: only a WeChat chat is opened for them
             elif key and key != "desktop":

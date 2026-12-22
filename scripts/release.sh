@@ -34,31 +34,36 @@ case "${1:-}" in
     "$ROOT/.build/python/bin/python3" -B "$ROOT/scripts/check_workbuddy.py" || { echo "WorkBuddy no longer answers the way Tako asks: nothing goes out (a login that is missing: scripts/check_workbuddy.py --sign-in)." >&2; exit 1; }
     rm -rf "$DIST"
     mkdir -p "$DIST"
-    "$ROOT/scripts/build_app.sh" "$DIST/Tako.app" 2>/dev/null
-    codesign --verify --strict "$DIST/Tako.app"
+    # Distribution contains archives only. Never leave a searchable copy of an app in a checkout.
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf "$STAGE"' EXIT
+    "$ROOT/scripts/build_app.sh" "$STAGE/Tako.pending" 2>/dev/null
+    mv "$STAGE/Tako.pending" "$STAGE/Tako.app"
+    codesign --verify --strict "$STAGE/Tako.app"
     # Installed copies accept only this identity: anything else would strand everyone on the old version.
-    case "$(codesign -dv "$DIST/Tako.app" 2>&1)" in
+    case "$(codesign -dv "$STAGE/Tako.app" 2>&1)" in
       *TeamIdentifier=3BVM9N9HS4*) ;;
       *) echo "not signed by the release identity: renew the Apple Development certificate first" >&2; exit 1 ;;
     esac
-    (cd "$DIST" && ditto -c -k --keepParent Tako.app Tako.zip)
+    (cd "$STAGE" && ditto -c -k --keepParent Tako.app "$DIST/Tako.zip")
     SHA="$(shasum -a 256 "$DIST/Tako.zip" | cut -d' ' -f1)"
     # What an installed Tako with this same Python fetches: about 1 MB instead of the whole thing.
-    SMALL="$(mktemp -d)"
-    ditto "$DIST/Tako.app" "$SMALL/Tako.app"
+    SMALL="$STAGE/patch"
+    mkdir "$SMALL"
+    ditto "$STAGE/Tako.app" "$SMALL/Tako.app"
     rm -rf "$SMALL/Tako.app/Contents/Resources/python"
     (cd "$SMALL" && ditto -c -k --keepParent Tako.app "$DIST/Tako-update.zip")
     rm -rf "$SMALL"
     SMALL_SHA="$(shasum -a 256 "$DIST/Tako-update.zip" | cut -d' ' -f1)"
     notes > "$DIST/notes.md"
-    VERSION="$VERSION" SHA="$SHA" SMALL_SHA="$SMALL_SHA" REPO="$REPO" DIST="$DIST" "$ROOT/.build/python/bin/python3" - <<'PY'
+    VERSION="$VERSION" SHA="$SHA" SMALL_SHA="$SMALL_SHA" REPO="$REPO" DIST="$DIST" STAGE="$STAGE" "$ROOT/.build/python/bin/python3" - <<'PY'
 import json, os
 dist = os.environ["DIST"]
 base = f"https://github.com/{os.environ['REPO']}/releases/download/v{os.environ['VERSION']}"
 json.dump({"version": os.environ["VERSION"], "sha256": os.environ["SHA"], "notes": open(f"{dist}/notes.md").read().strip(),
            "zip": f"{base}/Tako.zip",
            "patch": {"zip": f"{base}/Tako-update.zip", "sha256": os.environ["SMALL_SHA"],
-                     "python": open(f"{dist}/Tako.app/Contents/Resources/python.id").read().strip()}},
+                     "python": open(os.path.join(os.environ["STAGE"], "Tako.app/Contents/Resources/python.id")).read().strip()}},
           open(f"{dist}/latest.json", "w"), ensure_ascii=False, indent=1)
 PY
     "$ROOT/.build/python/bin/python3" -IB "$ROOT/scripts/check_release_paths.py" "$DIST"

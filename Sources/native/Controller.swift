@@ -77,16 +77,16 @@ final class Controller: NSObject, NSApplicationDelegate {
     var last: CFTimeInterval = 0
     var spill: CGFloat = 0
     var stopSource: DispatchSourceSignal?, collapseSource: DispatchSourceSignal?, reportSource: DispatchSourceSignal?
-    var headerBusy = false, canCapture = false, captureAsked = false
+    var headerBusy = false, headerDeferred = false, canCapture = false, captureAsked = false
     var screenTurn = false   // Screen Recording is the one next step (`askSwitch`): only then may the system be asked for it
-    var headerRoundBand = 0, sentBand = 0      // the strip as last read in this round, and as last told to the brain
+    var headerRound = WeChatHeaderRound(), sentBand = 0
     var headerClickAt: CFTimeInterval = 0, headerDue: CFTimeInterval = 0, headerLate = 0, headerLooking = false
     var headerSeq = 0, openChat = ""           // reads told to the brain, numbered; the chat it settled on (WeChatHeader.swift)
     var dingTalkLooks = DingTalkLooks(), dingTalkReads = 0   // when DingTalk's open chat is asked for, and how many times it was (DingTalk.swift)
     let headerRun = UUID().uuidString
     var listEnds: [Int: CGFloat] = [:]        // per WeChat window, where its chat list ends, as of the last time its search box showed. A chat opened in a window of its own has no list,
                                               // and the main window's edge cut its whole title off as list
-    var headerUntil: CFTimeInterval = 0, headerStable = 0
+    var headerUntil: CFTimeInterval = 0
     let headerCapture = HeaderCapture(reader: { id, width, previous, listEnd, pid in
         await Controller.headerTitles(windowID: id, width: width, previous: previous, listEnd: listEnd, onlyFrontPid: pid)
     }, front: { pid in

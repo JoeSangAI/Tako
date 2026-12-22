@@ -46,10 +46,10 @@ class Agents:
                 back = self.saved.setdefault("desktop", {"chat": chat, "events": []})
                 events = back["events"]
         else:
-            found = await self.native("resolve", timeout=8, window=window or None)
+            found = await self.native("resolve", timeout=8, window=window or None, identity=True)
             if not found.get("ok"):
                 return {"ok": False, "error": found.get("error") or "没找到那个窗口"}
-            where = {k: str(found.get(k) or "") for k in ("app", "bundle", "title", "id")}
+            where = {k: str(found.get(k) or "") for k in ("app", "bundle", "title", "id", "documentKey")}
             chat, events = self._conversation_of(where)
         job = Job(chat, events, where)
         job.asked_at = asked_at
@@ -73,9 +73,12 @@ class Agents:
 
     def _conversation_of(self, window):
         """The conversation that window already has: the panel shows the job there, and it shares memory with what the owner said there."""
-        if self.chat and str((self.window or {}).get("id") or "") == window["id"]:
+        key = self.window_key(window)
+        if (self.chat and str((self.window or {}).get("id") or "") == window["id"]
+                and self.window_key(self.window) == key):
             return self.chat, self.events
-        key = f"window:{window['bundle']}:{window['id']}"
+        if self.chat and self.chat["username"] == key:
+            return self.chat, self.events
         chat = {"username": key, "name": window["title"] or window["app"] or "那个窗口", "kind": "window"}
         return chat, self.saved.setdefault(key, {"events": [], "chat": chat})["events"]
 

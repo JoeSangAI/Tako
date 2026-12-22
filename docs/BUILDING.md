@@ -8,7 +8,9 @@ git clone https://github.com/JoeSangAI/Tako.git
 cd Tako && ./run.sh
 ```
 
-`run.sh` 编译后装到 `/Applications/Tako.app` 并重启它。需要 Xcode Command Line Tools。
+`run.sh` 优先使用已有的 `/Applications/Tako.app` 或 `~/Applications/Tako.app`，重新编译后重启。需要 Xcode Command Line Tools。
+
+只想做本地验收时，用 `scripts/build_app.sh .build/Tako.pending`。测试后保留这个后缀。只有正式安装和临时压缩目录中的应用使用 `.app`，避免搜索结果出现多份。
 
 ## 签名决定权限能不能留住
 

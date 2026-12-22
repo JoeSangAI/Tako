@@ -26,7 +26,15 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
     private var fetching = false
     private var ready: String?          // the version already fetched, checked and waiting to be swapped in
     private var pressed = false         // the owner has asked and is watching
-    private let folder = takoHome.appendingPathComponent("update")
+    private let folder = takoHome.appendingPathComponent("update.noindex")
+    // Finder can launch any .app in a backup folder. Only the installed copy may own an update.
+    private var canUpdateHere: Bool {
+        let url = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        let parts = url.deletingLastPathComponent().pathComponents
+        return url.pathExtension.lowercased() == "app" &&
+            !url.path.hasPrefix(takoHome.resolvingSymlinksInPath().path + "/") &&
+            !parts.contains(where: { $0 == "quarantine" || $0.hasSuffix(".noindex") })
+    }
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
     var menuTitle: String { latest.map { "更新到 \($0.version)…" } ?? "检查更新…" }
@@ -45,6 +53,7 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
 
     // ---- when ----
     func start() {
+        guard canUpdateHere else { return }
         announceIfJustUpdated()
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.check(quietly: true) }
         Timer.scheduledTimer(withTimeInterval: Updater.checkEvery, repeats: true) { [weak self] _ in self?.check(quietly: true) }
@@ -54,6 +63,11 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
 
     /// The menu item. With something waiting it shows it; otherwise it asks now and reports either way.
     func showOrCheck() {
+        guard canUpdateHere else {
+            show(["state": "unreachable", "version": Updater.current, "error": "请从“应用程序”打开 Tako 后更新。"])
+            openPanel()
+            return
+        }
         snoozed = false
         if latest != nil { offer(); openPanel() } else { check(quietly: false) }
     }
@@ -272,7 +286,10 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
         guard digest == package.sha256.lowercased() else { return "下载的文件不完整，再试一次。" }
         let unpacked = folder.appendingPathComponent("unpacked")
         guard run("/usr/bin/ditto", ["-x", "-k", zip.path, unpacked.path]) else { return "解压失败，再试一次。" }
-        let app = unpacked.appendingPathComponent("Tako.app")
+        // A downloaded update can wait for days. Park it under a non-application name immediately.
+        let app = folder.appendingPathComponent("Tako.pending")
+        do { try FileManager.default.moveItem(at: unpacked.appendingPathComponent("Tako.app"), to: app) }
+        catch { return "没有找到完整的更新包，再试一次。" }
         if package.python != nil {
             // Cloned, so it costs neither time nor disk. The signature check below covers every file of it.
             let mine = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/python")
@@ -306,18 +323,25 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
 
     /// A small script outlives the app, swaps the bundles, and opens the new one. If the swap fails the old app comes back.
     private func swap(version: String) {
-        let unpacked = folder.appendingPathComponent("unpacked/Tako.app").path
-        let installed = Bundle.main.bundleURL.path
-        let previous = takoHome.appendingPathComponent("previous-version.app").path
+        guard canUpdateHere else { return failed("请从“应用程序”打开 Tako 后更新。") }
+        let candidate = folder.appendingPathComponent("Tako.pending")
+        guard sameSignature(candidate) else { ready = nil; return failed("这份更新已改变，请重新下载。") }
+        let unpacked = candidate.path
+        let installed = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+        let previous = takoHome.appendingPathComponent("Tako.previous").path
         let script = """
         #!/bin/sh
         pid="$1"; old="$2"; new="$3"; keep="$4"
         for _ in $(seq 1 150); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
-        kill -9 "$pid" 2>/dev/null
-        rm -rf "$keep"
+        kill -0 "$pid" 2>/dev/null && exit 0
+        [ -d "$old" ] && [ -d "$new" ] && [ ! -L "$keep" ] || exit 1
+        [ "$old" -ef "$keep" ] && exit 1
+        prior="$(dirname "$0")/earlier.previous"
+        if [ -e "$keep" ]; then mv "$keep" "$prior" || exit 1; fi
         if mv "$old" "$keep"; then
-          if ! mv "$new" "$old"; then mv "$keep" "$old"; fi
+          if ! mv "$new" "$old"; then mv "$keep" "$old" || exit 1; fi
         fi
+        if [ ! -e "$keep" ] && [ -d "$prior" ]; then mv "$prior" "$keep" || exit 1; fi
         open "$old"
         rm -rf "$(dirname "$0")"
         """

@@ -33,7 +33,7 @@ struct Found {
 }
 
 /// Marks the presses Tako hands on to the app itself, so they pass straight through its own listening.
-private let ownPress: Int64 = 0x7A6B6F
+let ownPress: Int64 = 0x7A6B6F
 
 private let pointingCallback: CGEventTapCallBack = { _, type, event, refcon in
     guard let refcon else { return Unmanaged.passUnretained(event) }
@@ -87,7 +87,10 @@ extension Controller {
         if type == .flagsChanged || type == .leftMouseDown { wakeLoop("tap") }   // ⌃ pointing shows its ink on the next frame
         // A press on the chat app's own window may open another chat; typing or scrolling there may too (a search), but only a press says so at once.
         if [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(type) {
-            noteHeaderActivity(switching: type == .leftMouseDown && pointerOnTarget, by: type == .scrollWheel ? .scroll : type == .keyDown ? .quiet : .switching)
+            let navigation = isWeChat && type == .keyDown &&
+                [36, 48, 76, 125, 126].contains(event.getIntegerValueField(.keyboardEventKeycode))
+            noteHeaderActivity(switching: (type == .leftMouseDown && pointerOnTarget) || navigation,
+                               by: type == .scrollWheel ? .scroll : type == .keyDown ? .quiet : .switching)
         }
         if [.leftMouseDown, .leftMouseDragged, .rightMouseDown, .rightMouseDragged, .otherMouseDown, .otherMouseDragged, .scrollWheel].contains(type) { speaking.pointerActivity() }
         if [.leftMouseDown, .rightMouseDown].contains(type) { speaking.pressed(at: at) }   // a press elsewhere puts an answer away

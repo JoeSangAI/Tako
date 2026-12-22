@@ -111,6 +111,36 @@ def crash_lines(folder):
     return found
 
 
+class TurnTiming:
+    """Partition elapsed time without double counting parallel calls or decisions within tools."""
+    def __init__(self, route):
+        self.route = route if route in ("acp", "provider", "codex") else "other"
+        self.started = self.last = time.monotonic()
+        self.active = {"approval": 0, "window": 0, "tool": 0, "prepare": 1}
+        self.elapsed = {}
+        self.reads = []
+        self.first = None
+
+    def change(self, phase=None, delta=0):
+        now = time.monotonic()
+        key = next((k for k, n in self.active.items() if n), "runtime")
+        self.elapsed[key] = self.elapsed.get(key, 0) + now - self.last
+        self.last = now
+        if phase:
+            self.active[phase] += delta
+        return now
+
+    def fields(self):
+        total = self.change() - self.started
+        # Runtime includes model service, network, built-in commands and event delivery.
+        yield "elapsed", total
+        if self.first is not None:
+            yield "first_text", self.first
+        yield from self.elapsed.items()
+        for seconds in self.reads:
+            yield "read", seconds
+
+
 class Feedback:
     """Its state lives in one file: the switch and what has been counted."""
 
@@ -161,6 +191,23 @@ class Feedback:
             self.state["seconds"][name] = round(self.state["seconds"].get(name, 0) + seconds, 1)
         self.save()
 
+    def performance(self, timing, outcome):
+        if not self.active or timing is None:
+            return
+        values = list(timing.fields())
+        group = "slow" if values[0][1] >= 60 else "normal"
+        outcome = outcome if outcome in ("stopped", "failed", "empty", "pending", "answered") else "other"
+        # The receiver has a fixed vocabulary budget. Leave space for legacy counters.
+        counts, seconds = self.state["counts"], self.state["seconds"]
+        for field, value in [*values, (outcome, None), (timing.route, None)]:
+            name = f"perf.{group}.{field}"
+            if name not in counts and len(counts) >= 175:
+                continue
+            counts[name] = counts.get(name, 0) + 1
+            if value is not None:
+                seconds[name] = round(seconds.get(name, 0) + min(86400, max(0, value)), 2)
+        self.save()
+
     def error(self, where, exc):
         if not self.active:
             return
@@ -191,7 +238,7 @@ class Feedback:
         """Only what went out is forgotten: anything counted while it was on its way stays for next time."""
         for key in ("counts", "seconds", "errors", "tags"):
             for name, value in packet[key].items():
-                left = round(self.state[key].get(name, 0) - value, 1)
+                left = round(self.state[key].get(name, 0) - value, 2)
                 if left > 0:
                     self.state[key][name] = left
                 else:

@@ -1,10 +1,22 @@
 #!/bin/bash
-# Builds Tako.app from this checkout. Usage: scripts/build_app.sh /path/to/Tako.app
+# For a non-installed build use scripts/build_app.sh /path/to/Tako.pending.
 # Signed with the same identity every time, so macOS keeps its permissions across versions.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$1"
+case "$OUT" in
+  /Applications/Tako.app|"$HOME/Applications/Tako.app"|*/Tako.pending|Tako.pending) ;;
+  *) echo "请使用 Tako.pending 做本地验收。正式安装请运行 ./run.sh。" >&2; exit 1 ;;
+esac
+check_destination() {
+  [ ! -L "$OUT" ] || return 1
+  if [ -e "$OUT" ]; then
+    [ "$(plutil -extract CFBundleIdentifier raw -o - "$OUT/Contents/Info.plist" 2>/dev/null)" = com.joesang.tako ] || return 1
+    [ -f "$OUT/Contents/MacOS/Tako" ] || return 1
+  fi
+}
+check_destination || { echo "已有同名文件或链接，未修改。" >&2; exit 1; }
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 MINIMUM="14.0"
 
@@ -21,7 +33,7 @@ APP="$WORK/Tako.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$WORK/Tako" "$APP/Contents/MacOS/Tako"
 # Everything the Python side is made of: a new module can't be left out by accident.
-cp "$ROOT/icon/TAKO.icns" "$ROOT"/Sources/brain/*.py "$ROOT/Sources/brain/side.html" "$ROOT/CHANGELOG.md" "$APP/Contents/Resources/"
+cp "$ROOT/icon/TAKO.icns" "$ROOT"/Sources/brain/*.py "$ROOT/Sources/brain/side.html" "$ROOT/Sources/brain/QwenLogin.command" "$ROOT/CHANGELOG.md" "$APP/Contents/Resources/"
 cp "$ROOT"/Sources/art/*.png "$APP/Contents/Resources/"   # pieces of outfits cut from drawings (the whale girl's apron, tail, spout)
 # Use an explicit manifest: imports during the test suites may leave local bytecode in vendor.
 VENDOR="$APP/Contents/Resources/vendor"
@@ -80,6 +92,18 @@ cp "$SIGNED.id" "$APP/Contents/Resources/python.id"
 codesign --force --sign "$SIGN" --identifier com.joesang.tako "$APP"
 codesign --verify --strict "$APP"
 
-rm -rf "$OUT"
+# Verify on the destination volume before moving the existing bundle out of service.
 mkdir -p "$(dirname "$OUT")"
-ditto "$APP" "$OUT"
+STAGE="$(mktemp -d "$(dirname "$OUT")/.Tako-build.XXXXXXXX")"
+trap 'rm -rf "$WORK"; if [ ! -e "$STAGE/Tako.previous" ]; then rm -rf "$STAGE"; fi' EXIT
+ditto "$APP" "$STAGE/Tako.pending"
+codesign --verify --strict "$STAGE/Tako.pending"
+check_destination || { echo "目标已变化，未替换。" >&2; exit 1; }
+if [ -e "$OUT" ]; then mv "$OUT" "$STAGE/Tako.previous"; fi
+if ! mv "$STAGE/Tako.pending" "$OUT"; then
+  if [ -e "$STAGE/Tako.previous" ]; then
+    mv "$STAGE/Tako.previous" "$OUT" || echo "请从 $STAGE/Tako.previous 恢复原版。" >&2
+  fi
+  exit 1
+fi
+trap 'rm -rf "$WORK" "$STAGE"' EXIT

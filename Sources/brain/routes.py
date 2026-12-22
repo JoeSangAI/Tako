@@ -203,7 +203,7 @@ def serve(companion, token, port, agent_token=None):
                 companion.native_done(str(body["id"]), body.get("result") or {})
                 return self.reply({"ok": True})
             if url.path == "/stuck" and body.get("bundle"):
-                companion.submit(companion.stick({k: str(body.get(k, "")) for k in ("app", "bundle", "title", "id")}))
+                companion.submit(companion.stick({k: str(body.get(k, "")) for k in ("app", "bundle", "title", "id", "documentKey")}))
                 return self.reply({"ok": True})
             if url.path == "/folder" and body.get("path"):
                 return self.reply(companion.move_folder(str(body["path"]), bool(body.get("move"))))
@@ -250,8 +250,11 @@ def serve(companion, token, port, agent_token=None):
             if url.path == "/setup/close":
                 companion.setup.close()
                 return self.reply(companion.setup.state())
+            if url.path == "/setup/qwen-login":
+                companion.setup.connect_qwen()
+                return self.reply(companion.setup.state())
             if url.path == "/setup/office":
-                companion.setup.use_office(str(body.get("agent") or ""))
+                companion.setup.use_office(str(body.get("agent") or ""), shared=body.get("shared") is True)
                 return self.reply(companion.setup.state())
             if url.path == "/current":
                 # Which chat a chat app shows: `looking` when it may be changing, then what was read. The reply comes once it is matched, with the answer,
@@ -262,12 +265,13 @@ def serve(companion, token, port, agent_token=None):
                         if body.get("left"):
                             companion.stop_looking(seq)  # The app went from the front before reading: nothing says the chat changed.
                         else:
-                            companion.looking(bundle, seq)
+                            companion.looking(bundle, seq, selection=body.get("selection") is not False)
                     work = companion.submit(mark())
                 elif body.get("bundle") == DINGTALK and isinstance(body.get("chat"), str):
                     work = companion.submit(companion.follow_dingtalk(body["chat"][:80], seq))
-                elif isinstance(body.get("titles"), list) and HAS_WECHAT:
-                    work = companion.submit(companion.follow_header([str(t) for t in body["titles"]][:12], seq, body.get("settled", True) is not False))
+                elif isinstance(body.get("titles"), list):
+                    work = companion.submit(companion.follow_header([str(t) for t in body["titles"]][:12], seq,
+                                            body.get("settled", True) is not False, str(body.get("windowID") or "")))
                 else:
                     return self.reply({"ok": True})
                 with contextlib.suppress(Exception):

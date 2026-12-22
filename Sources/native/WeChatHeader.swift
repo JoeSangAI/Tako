@@ -22,7 +22,15 @@ extension Controller {
         entrusted.noteChatActivity(by: switching ? .switching : kind)
         guard isWeChat || isDingTalk, (goo.mode == .attached || goo.mode == .open), front?.processIdentifier == pid, !desktopPanel else { return }
         let now = CACurrentMediaTime()
-        if switching { tellChat(["looking": true, "bundle": bundle]) }
+        if switching {
+            // A click in the conversation itself can keep a visible-only
+            // session. A list selection can open a room with the same title.
+            var selection = true
+            if isWeChat, kind == .switching, let target, let edge = listEnds[target.id], edge > 0, pointerOnTarget {
+                selection = NSEvent.mouseLocation.x - target.frame.minX < edge
+            }
+            tellChat(["looking": true, "bundle": bundle, "selection": selection])
+        }
         if isDingTalk {
             // DingTalk tells through Accessibility, in milliseconds: look right after the click and once more when its pane has redrawn.
             // Typing looks once when it pauses, a scroll never, and an earlier press's looks are not made (`DingTalkLooks`).
@@ -34,8 +42,14 @@ extension Controller {
         }
         // Typing or scrolling only starts a round when none is under way; a click starts a new one, and reads from before it don't count.
         guard switching || now >= headerUntil else { return }
-        headerClickAt = now; headerStable = 0; headerUntil = now + 2.5; headerRoundBand = 0
-        if switching { headerLooking = true }
+        headerClickAt = now; headerUntil = now + WeChatHeaderRound.limit; headerRound = WeChatHeaderRound()
+        if switching {
+            // A scheduled read from the previous round can otherwise fire
+            // milliseconds after this click, while the previous title is visible.
+            headerLooking = true
+            headerDue = 0
+            headerDeferred = false
+        }
         scheduleHeaderRead(after: 0.12)
     }
 
@@ -106,49 +120,65 @@ extension Controller {
             if headerLooking, !title { headerLooking = false; tellChat(["titles": NSNull(), "left": true]) }
             return
         }
-        guard canCapture else { return }
-        if headerBusy { scheduleHeaderRead(after: 0.1); return }
+        guard canCapture else {
+            if headerLooking {
+                headerLooking = false
+                tellChat(["titles": [String](), "settled": true, "windowID": String(current.id)])
+            }
+            return
+        }
+        if headerBusy { headerDeferred = true; return }
         headerBusy = true
-        let id = current.id, width = current.frame.width, listEnd = listEnds[current.id] ?? 0, previous = headerRoundBand, frontPID = pid
+        let id = current.id, width = current.frame.width, listEnd = listEnds[current.id] ?? 0, frontPID = pid
         let capture = headerCapture, began = CACurrentMediaTime(), clickAt = headerClickAt, late = headerLate
         Task.detached { [weak self] in
-            let titles = await capture.read(windowID: id, width: width, listEnd: listEnd, frontPID: frontPID, notBefore: clickAt)
+            // Two confirmations must come from two frames, not two uses of the 600ms cache.
+            let titles = await capture.read(windowID: id, width: width, listEnd: listEnd, frontPID: frontPID, notBefore: max(began, clickAt))
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.headerBusy = false
+                // While Vision was busy, a later click's one-shot read may
+                // already have come due. It gets a fresh frame of its own.
+                if self.headerDeferred {
+                    self.headerDeferred = false
+                    self.scheduleHeaderRead(after: 0)
+                }
+                guard clickAt == self.headerClickAt else { return }
                 let now = CACurrentMediaTime()
                 // The goo moved to another window while this one was read: its title is not that window's.
-                guard self.target?.id == id, !self.desktopPanel, NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else {
+                guard self.target?.id == id, self.isWeChat, self.pid == frontPID, !self.desktopPanel,
+                      self.goo.mode == .attached || self.goo.mode == .open,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else {
                     if self.headerLooking, self.target?.id == id { self.headerLooking = false; self.tellChat(["titles": NSNull(), "left": true]) }
                     return
                 }
-                guard let titles, clickAt == self.headerClickAt else {
-                    // Failed, or started before the latest click: read again while the round lasts; at its end, the brain hears nothing could be read.
-                    if now < self.headerUntil { self.scheduleHeaderRead(after: 0.2) }
-                    else if self.headerLooking { self.headerLooking = false; self.tellChat(["titles": [String](), "settled": true]) }
-                    return
+                if let titles, titles.listEnd > 0 { self.listEnds[id] = titles.listEnd }
+                let band = titles.flatMap { $0.lines.isEmpty ? nil : $0.band }
+                let decision = self.headerRound.observe(band: band, sent: self.sentBand, waiting: self.headerLooking,
+                                                        elapsed: now - clickAt, duration: now - began)
+                if decision.send {
+                    let rows = decision.unreadable ? [] : titles.map { $0.lines + $0.others } ?? []
+                    self.sentBand = decision.unreadable ? 0 : band ?? 0
+                    if decision.settled { self.headerLooking = false }
+                    self.tellChat(["titles": rows, "settled": decision.settled, "windowID": String(id)],
+                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0)")
                 }
-                self.headerStable = titles.band == previous ? self.headerStable + 1 : 0
-                self.headerRoundBand = titles.band
-                if titles.listEnd > 0 { self.listEnds[id] = titles.listEnd }
-                let settled = self.headerStable >= 1 || now >= self.headerUntil
-                let changed = titles.band != self.sentBand
-                if (changed && !titles.lines.isEmpty) || (settled && (self.headerLooking || changed)) {
-                    self.sentBand = titles.band
-                    if settled { self.headerLooking = false }
-                    self.tellChat(["titles": titles.lines + titles.others, "settled": settled],
-                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(settled ? 1 : 0)")
-                }
-                if !settled { self.scheduleHeaderRead(after: 0.2) }
+                if let delay = decision.delay { self.scheduleHeaderRead(after: delay) }
             }
         }
     }
 
     static func headerTitles(windowID: Int, width: CGFloat, previous: Int, listEnd known: CGFloat, onlyFrontPid: pid_t? = nil) async -> (band: Int, lines: [String], others: [String], listEnd: CGFloat)? {
         do {
+            guard CGPreflightScreenCaptureAccess() else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let window = content.windows.first(where: { Int($0.windowID) == windowID }) else { return nil }
+            guard let window = content.windows.first(where: { Int($0.windowID) == windowID }),
+                  window.owningApplication?.bundleIdentifier == weChatBundle,
+                  onlyFrontPid == nil || window.owningApplication?.processID == onlyFrontPid else { return nil }
+            // The app may have resized between the event and the capture.
+            let width = window.frame.width > 0 ? window.frame.width : width
+            guard width > 0, window.frame.height >= 62 else { return nil }
             let config = SCStreamConfiguration()
             config.sourceRect = CGRect(x: 0, y: 0, width: width, height: 62)
             config.width = Int(width * 2)
@@ -160,38 +190,35 @@ extension Controller {
             // WeChat's window can screenshot as one flat colour; the stream still shows it.
             guard let image = await Hands.seen(window, in: content, source: config.sourceRect, scale: 2, plain: plain) else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
-            guard let bytes = image.dataProvider?.data as Data? else { return nil }
-            // Data's own hash only looks at its first bytes, which never change here: hash all of it.
-            let band = bytes.withUnsafeBytes { raw -> Int in
-                var value: UInt64 = 14695981039346656037
-                for byte in raw { value = (value ^ UInt64(byte)) &* 1099511628211 }
-                return Int(truncatingIfNeeded: value)
-            }
-            if band == previous { return (band, [], [], known) }   // same pixels: no OCR, the caller retains its current title
-
-            let request = VNRecognizeTextRequest()
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(cgImage: image).perform([request])
-            let found = (request.results ?? []).compactMap { o -> (x: CGFloat, right: CGFloat, top: CGFloat, bottom: CGFloat, text: String, others: [String])? in
-                let guesses = o.topCandidates(3).map(\.string)
-                return guesses.first.map { (o.boundingBox.minX * width, o.boundingBox.maxX * width, 1 - o.boundingBox.maxY, 1 - o.boundingBox.minY, $0, Array(guesses.dropFirst())) }
-            }
-            // Everything left of the end of the search box is the chat list, not the title. While the owner types a search the box
-            // shows their words instead of 搜索, and those would be read as the title: the list keeps its width, so the last edge seen holds.
-            let searchEnd = found.first(where: { $0.text.contains("搜索") })?.right ?? 0
-            let edge = searchEnd > 0 ? searchEnd : known
-            let right = found.filter { $0.x > edge && !$0.text.contains("搜索") }
-            // The strip also catches the top of the first message, half its height cut off, which reads as a long string of nonsense: longer than
-            // the title, so it came first and an unnamed group was matched by it. The title is the top row; messages are always below it.
-            let row = right.min { $0.top < $1.top }
-            let title = right.filter { row != nil && ($0.top + $0.bottom) / 2 < row!.bottom }.sorted { $0.text.count > $1.text.count }
-            // A misread character is often right in the reader's second guess, kept apart: only following the chat may lean on it.
-            return (band, title.map(\.text), title.flatMap(\.others), searchEnd)
+            return try await readHeaderImage(image, width: width, previous: previous, known: known)
         } catch {
             return nil
         }
+    }
+
+    // System text recognition can spend seconds preparing models after an
+    // upgrade. Keep that synchronous work off the panel's main actor.
+    nonisolated static func readHeaderImage(_ image: CGImage, width: CGFloat, previous: Int, known: CGFloat) async throws -> HeaderCapture.Result? {
+        guard let bytes = image.dataProvider?.data as Data? else { return nil }
+        // Data's own hash only looks at its first bytes, which never change here: hash all of it.
+        let band = bytes.withUnsafeBytes { raw -> Int in
+            var value: UInt64 = 14695981039346656037
+            for byte in raw { value = (value ^ UInt64(byte)) &* 1099511628211 }
+            return Int(truncatingIfNeeded: value)
+        }
+        if band == previous { return (band, [], [], known) }   // same pixels: no OCR, the caller retains its current title
+
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        let found = (request.results ?? []).compactMap { o -> WeChatHeaderLayout.Observation? in
+            let guesses = o.topCandidates(3).map(\.string)
+            return guesses.first.map { (o.boundingBox.minX * width, o.boundingBox.maxX * width, 1 - o.boundingBox.maxY, 1 - o.boundingBox.minY, $0, Array(guesses.dropFirst())) }
+        }
+        let title = WeChatHeaderLayout.read(found, width: width, known: known)
+        return (band, title.lines, title.others, title.listEnd)
     }
 
     func setWatching(_ on: Bool) {

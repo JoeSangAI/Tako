@@ -6,6 +6,8 @@ import zipfile
 
 
 def check(folder):
+    if any(p.suffix.lower() == ".app" for p in Path(folder).rglob("*")):
+        raise ValueError("loose app bundle in release folder; build inside the temporary stage")
     # A cached interpreter can come from another checkout or account.
     markers = [os.fsencode(root) + b"/" for root in (Path.home(), Path(__file__).resolve().parents[1])]
     markers.append(b"/.build/python/")

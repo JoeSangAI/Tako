@@ -243,7 +243,7 @@ Codex 主任务在新线程创建时优先采用 `brain.json` 中的 `model` 和
 - **命令和改文件是 Tako 的。** 智能体自己的命令不进沙箱，所以关掉，换成 `codex_tools.py`：同一种沙箱、同样的审批、同样的备份和卡片。
 - **一个提示词一个进程。** ACP 的系统提示是进程级的：所有主人的线程（每段对话的常驻会话和触手）共用一个进程（提示词相同），每段对话就是这个进程里的一个会话，开场白、笔记这些一次性线程按各自的提示词各一个，用完让它删掉会话（Qoder），WorkBuddy 不存会话，在 Tako 自己的文件夹里跑。
 - **插话并进下一轮。** ACP 不能把话送进正在跑的一轮（`turn/steer`），所以中途说的话并成紧跟在后面的一件，一轮做完。压缩由智能体自己做。
-- **登录。** 读它们放在磁盘上的登录（WorkBuddy 的到期时间、Qoder 的 `status`），不花钱；用的模型就是那个应用里设的，Tako 不另设。Qoder、千问办公：一轮被它以登录为由拒掉，面板就说那一件事，打开一次那个应用，再点“再试一次”。
+- **登录。** WorkBuddy 看登录的到期时间，Qoder 和千问办公先读 `status --output json`，兼容旧版文本状态。千问办公优先检查自带客户端的独立配置。只有它明确报告未登录才检查共享配置，切换到已有 Qoder 登录时由用户确认。旧版已绑定的账号保留原配置。验证、运行和清理会话都使用同一目录。需要单独登录时，用户可以点按钮在终端运行应用自带的 `qoderclicn login`。Tako 不接收登录凭据，自动检测不会触发登录或模型请求。
 - **WorkBuddy 的登录不跟它的版本走。** 桌面版怎么存令牌（5.12 起是只有它自己能解开的 `$wbEncrypted`）每个版本都可能变，别的进程解不开也刷新不了。所以 Tako 从不解析令牌，只做三件事：（1）借它桌面版的登录前，只看令牌是不是文本、有没有过期（值从不读），不是文本就当作借不了；（2）借不了、或一轮被拒（`office.refused`，不管文件看着怎样），面板这一步只有一个按钮“登录一次”：由它自带的智能体用官方登录（ACP `authenticate`）在浏览器里登录，登录存在 Tako 自己的目录（`WORKBUDDY_OWN`，启动时把 `HOME` 指过去），它自己读写；（3）`scripts/check_workbuddy.py` 每次发版前用 Tako 的启动方式在真实装着的 WorkBuddy 上问一句真话，坏了就不发。
 
 `Companion` 由 `Chats`、`Turns`、`Hands`、`Lectures`、`Agents` 五部分组成，共用一份状态，字段都在 `tako_server.py` 的 `__init__` 里写明了用途。每个任务自己的状态在 `Job` 里。
@@ -390,8 +390,16 @@ python3 tests/test_turns.py
 设了 `TAKO_HOME`，所有状态都写到那个目录，回传也关掉。原生 app 和大脑都认它，正式版绝不能设。
 
 ```bash
-open -n dist/Tako.app --env TAKO_HOME=/tmp/tako-test --args --selftest
+(
+  set -eu
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  ditto -x -k dist/Tako.zip "$work/unpacked"
+  open -n -W "$work/unpacked/Tako.app" --env TAKO_HOME="$work/profile" --args --selftest
+)
 ```
+
+安装目录只留一份可启动的应用。发布目录只留压缩包、更新信息和说明。暂存与回退使用 .pending 和 .previous 后缀，避免副本进入系统搜索。
 
 面板打开时可能挪动真实窗口，自测不会打开面板，也不检查更新。`scripts/showcase_strips.py` 仅供开发验收，需安装 Pillow。
 

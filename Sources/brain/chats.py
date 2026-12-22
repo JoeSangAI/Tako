@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+import uuid
 import records
 from pathlib import Path
 
@@ -53,8 +54,8 @@ def named_chat_app(app):
 
 
 def chat_app(bundle):
-    """The chat apps whose conversation follows the chat open in them: WeChat (with its export) and DingTalk (Accessibility)."""
-    return "wechat" if bundle == WECHAT and HAS_WECHAT else "dingtalk" if bundle == DINGTALK else None
+    """Reading the visible title does not require a message reader."""
+    return "wechat" if bundle == WECHAT else "dingtalk" if bundle == DINGTALK else None
 
 
 def dingtalk_chat(name):
@@ -179,6 +180,8 @@ class Chats:
             window, chat = WECHAT, name
         elif key.startswith("window:"):
             window = key.rsplit(":", 1)[1]
+            if window.startswith("file-"):
+                window = key
             await self.going_to(key, window)
         elif key.startswith("dingtalk:"):
             window = DINGTALK  # Its chat is opened by the owner; the panel follows it there.
@@ -341,35 +344,63 @@ class Chats:
     def _kept(self, what, read, stamp_of):
         """WeChat's chat list or its groups nobody named, as last read. The first time it is read here and now; after that a change is read in the background
         and this answers at once with what it has. None when it can't be read."""
+        def status(outcome):
+            previous = self.index_health.get(what)
+            self.index_health[what] = (outcome, time.monotonic())
+            if not previous or previous[0] != outcome:
+                note_metric(kind="wechat_index", stage=what, outcome=outcome)
+
+        def load():
+            try:
+                found = read()
+            except Exception as exc:
+                status("denied" if isinstance(exc, PermissionError) else "unavailable")
+                raise
+            status("ready")
+            return found
+
         value, stamp = getattr(self, what), getattr(self, f"{what}_stamp")
         try:
             now = stamp_of()
-        except Exception:
+        except Exception as exc:
+            status("denied" if isinstance(exc, PermissionError) else "unavailable")
             return value
+        outcome, checked = self.index_health.get(what, ("ready", 0))
+        # The owner can restore access without changing a file. Retry only
+        # on a later lookup, with no timer or permission request.
+        retry = outcome != "ready" and time.monotonic() - checked > 15
         if value is None or stamp is None:
             with FIRST_READ:  # Being read already (`_warm`): wait for it rather than read it twice.
                 if getattr(self, what) is None or getattr(self, f"{what}_stamp") is None:
                     try:
-                        setattr(self, what, read())
+                        setattr(self, what, load())
                     except Exception:
                         setattr(self, what, type(value or {})())  # Not again on every title: once more when it changes.
                     setattr(self, f"{what}_stamp", now)
-        elif now != stamp and what not in self.refreshing:
+        elif (now != stamp or retry) and what not in self.refreshing:
             self.refreshing.add(what)
 
             def again():
                 try:
-                    setattr(self, what, read())
+                    setattr(self, what, load())
                     setattr(self, f"{what}_stamp", now)
                 except Exception:
                     pass
                 finally:
                     self.refreshing.discard(what)
                 # A title known only by itself may be a chat the list holds only now: look once more.
-                titles = self.header_titles
-                if titles and titles is not self.refollowed and (self.chat or {}).get("unreadable") and self.loop:
-                    self.refollowed = titles
-                    self.loop.call_soon_threadsafe(lambda: self._later(self.follow_header(titles)))
+                titles, seq = self.header_titles, self.header_seq
+                window_id = str((self.window or {}).get("id") or "")
+
+                def recheck():
+                    if (self.header_titles is titles and titles is not self.refollowed and self.header_seq == seq
+                            and (self.window or {}).get("bundle") == WECHAT and not self.looking_since
+                            and ((self.chat or {}).get("unreadable") or (self.chat or {}).get("unknown"))):
+                        self.refollowed = titles
+                        self._later(self.follow_header(titles, window_id=window_id))
+
+                if titles and self.loop and self.index_health.get(what, ("",))[0] == "ready":
+                    self.loop.call_soon_threadsafe(recheck)
             threading.Thread(target=again, daemon=True).start()
         return getattr(self, what)
 
@@ -377,7 +408,7 @@ class Chats:
         with contextlib.suppress(Exception):
             self._index_names()
             self._sessions()
-            self._unnamed_groups()
+            self._group_headers()
 
     def _sessions(self):
         return self._kept("sessions", reader.sessions, lambda: self._db_signature(reader.SESSION))
@@ -395,8 +426,29 @@ class Chats:
         there = {normalized(name) for name in people}
         return [i["id"] for i in held if any(normalized(name) in there for name in [i["place"]["chat"], *str(i["place"].get("names") or "").split("\n")] if name)]
 
-    def _unnamed_groups(self):
-        return self._kept("groups", reader.unnamed_groups, reader.contact_signature) or []
+    def _group_headers(self):
+        return self._kept("groups", reader.group_headers, reader.contact_signature) or {}
+
+    def _room_by_count(self, titles, rooms):
+        """Two actual rooms with the same title. Only the first reading counts,
+        and only when every candidate has a current, known membership."""
+        if not titles or not all(c["username"].endswith("@chatroom") for c in rooms):
+            return None
+        key = normalized(titles[0])
+        count = re.search(r"[(（]\s*(\d{1,5})\s*[)）]\s*$", titles[0])
+        if not key or not count or any(normalized(c["name"]) != key for c in rooms):
+            return None
+        headers = self._group_headers()
+        sizes = headers.get("sizes") or {}
+        try:
+            if not self.groups_stamp or self.groups_stamp != reader.contact_signature() or headers is not self.groups:
+                return None
+        except Exception:
+            return None
+        if not all(c["username"] in sizes for c in rooms):
+            return None
+        matches = [c for c in rooms if sizes[c["username"]] == int(count[1])]
+        return matches[0] if len(matches) == 1 else None
 
     def _candidates(self, titles):
         """Chats whose name matches what was read off the window header. Every exact match before any near one: a second guess read right beats a first guess read nearly.
@@ -419,7 +471,7 @@ class Chats:
         # A group nobody named is titled with its other members' names, cut short when long, and its head count.
         # Every line is tried, like the names above: the longest one may be a misread line from under the title.
         lines = [line for line in titles if len(normalized(line)) >= 4]
-        groups = self._unnamed_groups() if lines else []
+        groups = self._group_headers().get("unnamed", []) if lines else []
         for title in lines:
             if rooms := group_by_members([title], groups):
                 name = COUNT_SUFFIX.sub("", title).strip()
@@ -465,24 +517,35 @@ class Chats:
         key, chats = self._candidates(titles)
         if not chats:
             return None, None
+        if len(chats) > 1 and any(c["username"].endswith("@chatroom") for c in chats):
+            # A known collision cannot become a shared title-only conversation.
+            return key, self._room_by_count(titles, chats)
         return key, self._pick(chats)
 
     def open_chat(self, titles):
         """What the header means, known or only by its title; None when nothing on it reads as a title."""
         if HAS_WECHAT and reader.WXEXPORT:
             with contextlib.suppress(Exception):
-                _, chat = self.which_chat(titles)
-                if chat:
+                key, chat = self.which_chat(titles)
+                if key:
                     return chat
-        return self._by_title(titles)[1]
+                return self._by_title(titles)[1]
+        # A visible title alone is not a stable account or contact id. Only
+        # the primary reading counts, including punctuation and group size.
+        title = titles[0].strip() if titles else ""
+        if not normalized(title):
+            return None
+        return {"username": "title:visible:" + uuid.uuid4().hex, "name": title, "visible": True, "unreadable": True}
 
     def is_showing(self, want, titles):
         """Whether WeChat's header shows the chat called `want`, decided the way the panel follows it: a title the names know is that chat and no other. Only a title they don't know falls back to the name rule."""
         if HAS_WECHAT and reader.WXEXPORT:
             with contextlib.suppress(Exception):
-                _, chat = self.which_chat(titles)
+                key, chat = self.which_chat(titles)
                 if chat:
                     return normalized(chat["name"]) == normalized(want)
+                if key:
+                    return False
         return any(same_chat(want, line) for line in titles)
 
     def fill_target(self, name, primary, alternatives, current=None):
@@ -493,6 +556,10 @@ class Chats:
             return False
         if not name or not normalized(name):
             return False
+        if (current or {}).get("visible"):
+            return bool(not self.looking_since and not self.visible_selection and self.chat is current
+                        and current.get("visible_window") == str((self.window or {}).get("id"))
+                        and len(primary) == 1 and primary[0].strip() == name == current["name"])
         requested = (current or {}).get("username", "")
         stable = requested and not requested.startswith(("title:", "window:"))
         if HAS_WECHAT and reader.WXEXPORT:
@@ -506,10 +573,12 @@ class Chats:
                 if choices:
                     ids = {c.get("username") for c in choices}
                     if len(ids) > 1:
-                        # The recent list can lag or omit a room. A plausible
-                        # read is never permission to write to a same-named group.
+                        # The recent list can lag or omit a room. A count can
+                        # only corroborate a known job's exact room, never pick a
+                        # recipient for a name-only request.
                         if any(str(uid).endswith("@chatroom") for uid in ids):
-                            return False
+                            room = self._room_by_count(primary, choices) if stable else None
+                            return bool(room and requested == room["username"] and normalized(name) == normalized(primary[0]))
                         listed = self._sessions() or {}
                         ids = ids.intersection(listed)
                     if len(ids) != 1 or not next(iter(ids)):
@@ -532,11 +601,13 @@ class Chats:
             return any(normalized(name) == normalized(t) for t in primary)
         return any(same_chat(name, t, allow_typo=False) for t in primary)
 
-    def looking(self, bundle, seq=None):
+    def looking(self, bundle, seq=None, *, selection=True):
         """A click on the chat app's window, or the app coming forward: the chat may be changing. The answer is unconfirmed until the app says what it read;
         if it never does, the chat is one it could not tell, never the one before."""
         if not self._newest(seq) or not chat_app(bundle) or (self.window or {}).get("bundle") != bundle:
             return
+        if bundle == WECHAT and selection:
+            self.visible_selection = True
         self.looking_since = stamp = time.monotonic()
         if self.loop:
             self.loop.call_later(LOOKING_SECONDS, lambda: self.looking_since == stamp and self._later(self._confirm(None, "looking")))
@@ -557,13 +628,22 @@ class Chats:
             chat = self._unknown_here()
             if chat is None:
                 return
+        if chat.get("visible"):
+            window_id = str((self.window or {}).get("id"))
+            here = self.chat or {}
+            if (not self.visible_selection and here.get("visible") and here.get("visible_window") == window_id
+                    and here["name"] == chat["name"]):
+                chat = here
+            else:
+                chat["visible_window"] = window_id
+            self.visible_selection = False
         # The same title read again without a click (a scroll redraws the strip) leaves a conversation the owner picked in the panel where it is.
         # Only that one: whatever else the panel came to show since (a job's own conversation, the window's) goes back to the chat WeChat shows.
         if how == "header" and not was_looking and chat["username"] == self.last_header and (self.chat or {}).get("username") == self.picked:
             return
         self.last_header = chat["username"]
         if (self.chat or {}).get("username") != chat["username"]:
-            await self.attach(self._chat_of(chat["username"]) or chat)
+            await self.attach(self._chat_of(chat["username"]) or chat, greet_here=not chat.get("visible"))
 
     def _unknown_here(self):
         window = self.window or {}
@@ -571,16 +651,22 @@ class Chats:
         if not app:
             return None
         key = f"window:{window['bundle']}:{window.get('id')}"
+        if app == "wechat":
+            here = self.chat or {}
+            if not self.visible_selection and here.get("unknown") and here["username"].startswith(key + ":"):
+                return here
+            key += ":" + uuid.uuid4().hex
+            self.visible_selection = False
         chat = self._chat_of(key) or {"username": key, "name": window.get("app") or CHAT_APPS[app], "kind": "window"}
         chat["unknown"] = True
         return chat
 
-    async def follow_header(self, titles, seq=None, settled=True):
+    async def follow_header(self, titles, seq=None, settled=True, window_id=""):
         """What WeChat's header read. The newest read always wins; one still being matched is let go. A read taken while the chat was still drawing (`settled` False)
         is taken only if the names know it: a half-drawn title reads as nonsense, and that waits for the next read."""
         if not self._newest(seq):
             return
-        self.wanted_titles = (titles, settled, self.header_seq)
+        self.wanted_titles = (titles, settled, self.header_seq, window_id)
         if self.following:
             while self.following:  # The app is told the answer once this read is matched.
                 await asyncio.sleep(0.02)
@@ -588,14 +674,14 @@ class Chats:
         self.following = True
         try:
             while self.wanted_titles is not None:
-                (titles, settled, reading), self.wanted_titles = self.wanted_titles, None
+                (titles, settled, reading, source), self.wanted_titles = self.wanted_titles, None
                 chat = await asyncio.to_thread(self.open_chat, titles) if titles else None
                 if self.wanted_titles is not None or self.header_seq != reading:
                     continue
-                self.header_titles = titles
-                if (self.window or {}).get("bundle") != WECHAT:
-                    self.read_early[WECHAT] = (time.time(), titles)  # Read before the brain heard it was stuck there: taken when it is.
+                if (self.window or {}).get("bundle") != WECHAT or (source and source != str(self.window.get("id"))):
+                    self.read_early[WECHAT] = (time.time(), titles, source, settled)
                     continue
+                self.header_titles = titles
                 if not settled and (chat is None or chat.get("unreadable")):
                     continue
                 await self._confirm(chat)
@@ -617,10 +703,25 @@ class Chats:
         known = bool(chat) and not self.looking_since and not chat.get("unknown") and chat.get("kind") not in ("window", "desktop")
         return {"ok": True, "chat": chat.get("name", "") if known else "", "looking": bool(self.looking_since)}
 
+    @staticmethod
+    def window_key(window):
+        token = str(window.get("documentKey") or "")
+        if chat_app(window.get("bundle")) or not re.fullmatch(r"file-[0-9a-f]{32}", token):
+            token = window.get("id")
+        return f"window:{window.get('bundle')}:{token}"
+
     async def stick(self, window):
         """Stuck onto a window. A chat app picks its conversation from the chat open in it; any other window is its own session."""
+        previous = self.window or {}
         self.window = window
         if app := chat_app(window.get("bundle")):
+            if app == "wechat" and not HAS_WECHAT and (previous.get("bundle") != WECHAT or previous.get("id") != window.get("id")):
+                self.visible_selection = True
+                await self._confirm(None)
+            if app == "wechat" and previous.get("bundle") == WECHAT and previous.get("id") != window.get("id"):
+                self.header_titles = None
+                self.last_header = ""
+                self.looking(WECHAT)
             if self.chat and self.chat.get("kind") == "window" and not (self.chat.get("unknown") and self.chat["username"].startswith(f"window:{window.get('bundle')}:")):
                 self._park()
                 self.chat, self.events = None, []
@@ -628,13 +729,16 @@ class Chats:
                 self.generation += 1
             if self.chat is None:
                 self.looking(window.get("bundle"))  # Which chat is open isn't known yet: not the chat before, and said so if it takes long.
-            if app == "wechat" and self.loop:
+            if app == "wechat" and HAS_WECHAT and self.loop:
                 self._later(asyncio.to_thread(self._warm))  # Ready before the first title, not read while it waits.
             heard = self.read_early.pop(window.get("bundle"), None)
             if heard and time.time() - heard[0] < GOING_SECONDS:
-                await (self.follow_header(heard[1]) if app == "wechat" else self.follow_dingtalk(heard[1]))
+                if app != "wechat":
+                    await self.follow_dingtalk(heard[1])
+                elif len(heard) == 2 or not heard[2] or heard[2] == str(window.get("id")):
+                    await self.follow_header(heard[1], settled=heard[3] if len(heard) > 3 else True)
             return
-        key = f"window:{window.get('bundle')}:{window.get('id')}"
+        key = self.window_key(window)
         if (shown := self._shown_on(key, str(window.get("id") or ""))) is not None:
             if (self.chat or {}).get("username") != shown["username"]:
                 await self.attach(shown)
@@ -655,7 +759,8 @@ class Chats:
         """Another conversation a window shows instead of its own, or None. The one the owner just tapped a line to go to comes first: that line is what they want to see.
         Otherwise a window a job worked shows that job's conversation, so the owner finds it where it was done, unless the window's own conversation has changed since the job last worked there."""
         going = self.going
-        if going and going["window"] == window_id:
+        if going and (going["window"] == window_id or
+                      (going["window"] == key and going["key"] == key)):
             self.going = None
             if time.time() - going["at"] < GOING_SECONDS and (chat := self._chat_of(going["key"])):
                 return chat
@@ -689,6 +794,10 @@ class Chats:
         if not chat_app((self.window or {}).get("bundle")):
             return False
         chat = self._chat_of(shown) if shown else None
+        if (self.window or {}).get("bundle") == WECHAT and not HAS_WECHAT:
+            # Never reload an old account's saved conversation by a visible name.
+            if self.looking_since or not (chat or {}).get("visible") or chat is not self.chat:
+                chat = None
         if chat and not chat.get("unknown") and chat.get("kind") not in ("window", "desktop"):
             if (self.chat or {}).get("username") != shown:
                 await self.attach(chat)

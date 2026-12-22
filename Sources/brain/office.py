@@ -52,10 +52,22 @@ WORKBUDDY_TOOLS = ("Agent Read Write Edit Bash Glob Grep PowerShell EnterPlanMod
                    "ImageGen VideoGen WeChatReply WeComReply ListMcpResources ReadMcpResource MessageColleague SpeakInChannel NotebookEdit "
                    "ViewImage LibraryUpload DelegateTool Monitor AudioTranscribe").split()
 
-QODER_APP = Path("/Applications/Qoder CN.app")
-QWENWORK_APP = Path("/Applications/QwenWorkCN.app")
+def _application(name):
+    """The same application may have been installed just for this Mac user."""
+    public = Path("/Applications") / name
+    local = HOME / "Applications" / name
+    for app in (public, local):
+        client = app / "Contents/Resources/bin/qoderclicn"
+        if client.is_file() and os.access(client, os.X_OK):
+            return app
+    return public if public.is_dir() else local
+
+
+QODER_APP = _application("Qoder CN.app")
+QWENWORK_APP = _application("QwenWorkCN.app")
 QWENWORK_CLI = QWENWORK_APP / "Contents/Resources/bin/qoderclicn"
-QODER_HOME = HOME / ".qoder-cn"  # Qoder CN and 千问办公 share this login.
+QODER_HOME = HOME / ".qoder-cn"
+QWENWORK_HOME = HOME / ".qwenworkcn"  # New desktop builds can have their own profile.
 
 # The only tool of their own Tako keeps: a web search answers questions and changes nothing. Their image and video makers, browsers,
 # messaging and shells stay off, as Codex's do (`prompts.BRAIN_CONFIG`).
@@ -89,13 +101,23 @@ def sessions_folder():
 
 
 def _newest(paths):
-    found = [p for p in paths if os.access(p, os.X_OK)]
+    found = [p for p in paths if p.is_file() and os.access(p, os.X_OK)]
     return max(found, key=lambda p: [int(n) for n in re.findall(r"\d+", p.name)] or [0], default=None)
 
 
 def _qoder_cli():
-    """Qoder CN's own copy first; the one inside 千问办公 is the same agent on the same login."""
-    return _newest((QODER_HOME / "bin/qoderclicn").glob("qoderclicn-*")) or (QWENWORK_CLI if os.access(QWENWORK_CLI, os.X_OK) else None)
+    """A stand-alone installation can be an executable or a directory of versioned builds."""
+    cli = QODER_HOME / "bin/qoderclicn"
+    return (_newest([cli]) or _newest(cli.glob("qoderclicn-*")) or
+            _newest([QODER_APP / "Contents/Resources/bin/qoderclicn"]) or _newest([QWENWORK_CLI]))
+
+
+def _agent_cli(found):
+    # The status check and the ACP process must use the same client. A stale Qoder install
+    # must never shadow the copy shipped with the 千问办公 the user picked.
+    if found["id"] == "qwenwork":
+        return _newest([QWENWORK_CLI]) or _qoder_cli()
+    return _qoder_cli()
 
 
 def _claude_cli():
@@ -126,11 +148,10 @@ def installed():
     found = []
     if os.access(WORKBUDDY_CLI, os.R_OK) and os.access(WORKBUDDY_APP / "Contents/MacOS/Electron", os.X_OK):
         found.append("workbuddy")
-    if _qoder_cli():
-        if QODER_APP.exists() or (QODER_HOME / "bin/qoderclicn").exists():
-            found.append("qoder")
-        if QWENWORK_APP.exists():
-            found.append("qwenwork")
+    if _qoder_cli() and (QODER_APP.is_dir() or (QODER_HOME / "bin/qoderclicn").exists()):
+        found.append("qoder")
+    if QWENWORK_APP.is_dir():
+        found.append("qwenwork")
     return found
 
 
@@ -148,11 +169,17 @@ def current():
         model = {key: everyday_claude(value) for key, value in model.items()}
     if found["agent"] == "claude" and found.get("effort") in ("low", "medium", "high", "xhigh", "max"):
         model["effort"] = found["effort"]
+    # The user's previous choice stays put, including the shared Qoder login used by older Tako.
+    if found["agent"] == "qwenwork":
+        model["profile"] = "desktop" if found.get("profile") == "desktop" else "shared"
     return {**known, "id": found["agent"], **model, **({"cli": found["cli"]} if found.get("cli") else {})}
 
 
-def save(agent):
-    brain.save({"kind": "acp", "agent": agent})
+def save(agent, profile=None):
+    choice = {"kind": "acp", "agent": agent}
+    if agent == "qwenwork" and profile == "desktop":
+        choice["profile"] = "desktop"
+    brain.save(choice)
 
 
 def forget():
@@ -201,7 +228,15 @@ def _record_home(found):
         return CLAUDE_HOME
     if found["id"] == "workbuddy":
         return RUNTIME / "workbuddy-agent"
+    if found["id"] == "qwenwork" and found.get("profile") == "desktop":
+        return QWENWORK_HOME
     return QODER_HOME
+
+
+def _client_env(found):
+    # Both product generations recognize these paths. Keep status, ACP and its records together.
+    root = str(_record_home(found))
+    return {"QODER_CONFIG_DIR": root, "QODERCN_CONFIG_DIR": root}
 
 
 def command(found, *, tools, own=None):
@@ -231,8 +266,8 @@ def command(found, *, tools, own=None):
             WORKBUDDY_OWN.mkdir(parents=True, exist_ok=True)
             env["HOME"] = str(WORKBUDDY_OWN)  # where the agent looks for its login, and the only thing this changes for it
         return argv, env | ({"CODEBUDDY_FORCE_LITE_WB_BUNDLE": "1"} if desktop_only else {}), home
-    cli = str(_qoder_cli() or QWENWORK_CLI)
-    return [cli, "--acp", "--setting-sources", "project", "--tools", *(keep or ("",))], {}, home
+    cli = str(_agent_cli(found) or QWENWORK_CLI)
+    return [cli, "--acp", "--setting-sources", "project", "--tools", *(keep or ("",))], _client_env(found), home
 
 
 def session_meta(found, system, tools):
@@ -286,16 +321,111 @@ def problem(found):
         if refused_at and (own or login.stat().st_mtime <= refused_at):
             return WORKBUDDY_SIGN_IN
         return ""
-    cli = _qoder_cli()
+    if found.get("id") in ("qwenwork", "qoder"):
+        return office_status(found)[1]
+    return "这台 Mac 上找不到可用的连接组件。"
+
+
+def _status_result(stdout, stderr, returncode):
+    """Read only authentication evidence. Account fields and raw command output never enter feedback."""
+    clean = lambda value: re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", value).strip().lstrip("\ufeff")
+    out, err = clean(stdout), clean(stderr)
+    # --output json is supported on both the desktop 1.1.71 and standalone 1.1.62 builds.
+    # Updates / launch warnings may precede the object. Never treat a nonempty string as a boolean.
+    for raw in (out, err):
+        # A one-line warning can surround a multi-line JSON reply. Ignore nested objects.
+        for start in re.finditer(r"(?m)^[ \t]*\{", raw):
+            try:
+                body, _ = json.JSONDecoder().raw_decode(raw, start.end() - 1)
+            except ValueError:
+                continue
+            if not isinstance(body, dict):
+                break
+            signed = body.get("logged_in", body.get("loggedIn"))
+            if signed is False:
+                return "signed_out"
+            if signed is True:
+                return "ready" if returncode == 0 else "failed"
+            break
+    said = out + "\n" + err
+    if re.search(r"(?im)^\s*(?:(?:account|status|login status|账号|账户|状态|登录状态)\s*[:：]\s*)?(?:not logged in|logged out|not signed in|未登录|未登陆|登录已过期)\s*[.。!！]?\s*$", said):
+        return "signed_out"
+    if re.search(r"(?i)\b(?:econn\w+|enetunreach|enotfound|etimedout|timeout|timed out|network error)\b|网络错误|连接超时", said):
+        return "network"
+    if re.search(r"(?i)unknown (?:flag|option|argument)|unrecognized (?:flag|option|argument)|flag provided but not defined|未知选项", said):
+        return "unsupported"
+    if returncode != 0:
+        return "failed"
+    # Older clients only print a text status. Require a complete field with a real value.
+    for line in said.splitlines():
+        match = re.fullmatch(r"\s*(?:user\s*name|用户名|登录用户|logged in as)\s*[:：]\s*(\S.*?)\s*", line, re.I)
+        if match and match[1].casefold() not in {"-", "none", "n/a", "null", "unknown", "未登录", "not logged in"}:
+            return "ready"
+    return "unknown"
+
+
+def office_status(found):
+    """A non-billable login check. An unrecognized client is never silently adopted or declared signed out."""
+    if found.get("id") not in ("qoder", "qwenwork") or found.get("cli"):
+        message = problem(found)
+        return ("unavailable" if message else "ready"), message
+    name = found["name"]
+    cli = _agent_cli(found)
     if not cli:
-        return f"这台 Mac 上没找到 {found['name']}。装好并登录后再选它。"
+        return "missing", f"这台 Mac 上没找到 {name} 的连接组件。请先更新 {name}。"
+    for flags in (("--output", "json"), ()):
+        try:
+            result = subprocess.run([str(cli), "status", *flags], stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, errors="replace", timeout=6, env=_environment(_client_env(found)))
+        except subprocess.TimeoutExpired:
+            reason = "timeout"
+            break
+        except (OSError, subprocess.SubprocessError):
+            reason = "launch"
+            break
+        reason = _status_result(result.stdout, result.stderr, result.returncode)
+        if reason not in {"unsupported", "unknown", "failed"}:
+            break
+    if reason == "ready":
+        return reason, ""
+    if reason == "signed_out":
+        if found["id"] == "qwenwork":
+            if found.get("profile") == "desktop":
+                return reason, "千问办公的连接组件还没登录。请确认桌面版已登录，或在模型设置里重新选择千问办公。"
+            return reason, "千问办公的连接组件需要单独登录 Qoder。登录后再点一次「用千问办公」。"
+        return reason, f"{name} 还没登录。打开 {found['app']} 登录一次，再点一次。"
+    if reason == "timeout":
+        return reason, f"{name} 响应较慢，暂时没能确认登录。等它启动完再点一次。"
+    if reason == "network":
+        return reason, f"暂时连不上 {name}，请检查网络后再试。"
+    if reason == "launch":
+        return reason, f"{name} 的连接组件没能启动。请更新应用后再试。"
+    return reason, f"暂时读不懂这个版本的 {name} 返回的状态。请更新应用后再试。"
+
+
+def for_setup(agent, *, shared=False):
+    """Try the desktop's own login first. A network or launch failure never changes accounts."""
+    found = {**AGENTS[agent], "id": agent}
+    if agent == "qwenwork":
+        if not shared and QWENWORK_HOME.is_dir():
+            found["profile"] = "desktop"
+            reason, message = office_status(found)
+            if reason != "signed_out":
+                return found, reason, message
+        found["profile"] = "shared"
+    return found, *office_status(found)
+
+
+def open_qwen_login():
+    """Only from a separate button. Terminal and the vendor handle the entire exchange."""
+    helper = HERE / "QwenLogin.command"
+    if not _newest([QWENWORK_CLI]) or not os.access(helper, os.X_OK):
+        return False
     try:
-        said = subprocess.run([str(cli), "status"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20).stdout
+        return subprocess.run(["/usr/bin/open", "-b", "com.apple.Terminal", str(helper)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8).returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return ""  # A slow answer is no evidence of a missing login; the first turn will say.
-    if "Not logged in" in said or "Username" not in said:
-        return f"{found['name']} 还没登录。打开 {found['app']} 登录一次，再点一次。"
-    return ""
+        return False
 
 
 def stale_login(found):
@@ -385,7 +515,7 @@ def clear_records(found):
 
 SOCKET = RUNTIME / "office-tools.sock"
 RUNNING = RUNTIME / "office-agents.json"  # the agents this brain started: they don't go when it does (WorkBuddy's ignores its stdin closing)
-UNAUTHORIZED = ("authentication", "unauthorized", "401", "not logged in", "login", "登录")
+UNAUTHORIZED = ("authentication required", "authentication failed", "unauthorized", "401", "not logged in", "login required", "please login", "please log in", "未登录", "请登录", "登录过期", "登录已过期", "重新登录", "登录失效")
 QUOTA = ("quota", "credit", "insufficient", "balance", "rate limit", "too many requests", "429", "积分", "额度", "余额", "限流")
 
 
@@ -417,12 +547,12 @@ def end_agents():
 def failure_info(message):
     """Codex's word for what went wrong, from what the agent said: the panel's sentence for it is in `turns.plain_failure`."""
     said = str(message or "").lower()
-    if any(word in said for word in UNAUTHORIZED):
-        return "unauthorized"
     if any(word in said for word in QUOTA):
         return "usageLimitExceeded"
     if any(word in said for word in ("econn", "network", "timed out", "timeout", "socket", "fetch failed", "502", "503", "504")):
         return "httpConnectionFailed"
+    if any(word in said for word in UNAUTHORIZED):
+        return "unauthorized"
     return "other"
 
 
@@ -722,8 +852,11 @@ class AcpRuntime:
     async def start(self):
         if not self.closed:
             raise RuntimeErrorCode("already_started")
-        if await asyncio.to_thread(problem, self.found):
-            raise RuntimeErrorCode("unauthorized")
+        status, message = await asyncio.to_thread(office_status, self.found)
+        if message:
+            if status == "network":
+                raise RuntimeErrorCode("httpConnectionFailed")
+            raise RuntimeErrorCode("unauthorized" if status in ("signed_out", "unavailable") else "agent_wont_start")
         await asyncio.to_thread(end_agents)
         await asyncio.to_thread(clear_records, self.found)
         if self.server:

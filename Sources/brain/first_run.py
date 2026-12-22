@@ -54,6 +54,7 @@ class Setup:
         self.models = []          # What a relay offered when the owner hadn't picked a model yet.
         self.office_refused = False  # The office agent turned a turn away for its login: only opening the app gets past that.
         self.office_seen = (0.0, None, "")  # when its login was last read from disk, for which agent, and what stands in the way
+        self.qwen_action = ""  # Offered only after an explicit pick. Never during automatic discovery.
         self.failed_for = ""  # which way of logging in `failed` is about: an office agent's id, or "chatgpt"
         self.choosing = False  # The owner opened 模型设置 from the menu: the first card again, over a model that already works.
         self.seen = set()  # The steps shown since Tako started, each counted once (`_count`).
@@ -70,9 +71,13 @@ class Setup:
     def office_problem(self, agent, fresh=False):
         """Read from what the app keeps on disk, at most every half minute: the panel asks every two seconds while a step is open."""
         when, which, problem = self.office_seen
-        if fresh or which != agent["id"] or time.time() - when > 30:
-            problem = office.problem(agent)
-            self.office_seen = (time.time(), agent["id"], problem)
+        current = (agent["id"], agent.get("profile"))
+        if fresh or which != current or time.time() - when > 30:
+            reason, problem = office.office_status(agent)
+            # Count explicit attempts only. Polls of an open panel are not additional failures.
+            if fresh and agent["id"] in ("qwenwork", "qoder", "workbuddy"):
+                self._count(f"office.{agent['id']}.{reason}")
+            self.office_seen = (time.time(), current, problem)
         return problem
 
     def _count(self, name):
@@ -87,6 +92,8 @@ class Setup:
         if not seen["busy"] and step not in self.seen:
             self.seen.add(step)
             self._count(f"saw.{step}")
+        if seen.get("error_for") == "qwenwork" and seen.get("error") and self.qwen_action:
+            seen["qwen_action"] = self.qwen_action
         return seen
 
     def _state(self):
@@ -132,11 +139,14 @@ class Setup:
         """An office agent on this Mac already logged in becomes the brain, as if picked: its login read from disk, at no cost."""
         try:
             for agent in office.installed():
-                found = {**office.AGENTS[agent], "id": agent}
-                if not office.problem(found):
-                    office.save(agent)
+                found, _, problem = office.for_setup(agent)
+                if found.get("profile") == "shared" and office.QWENWORK_HOME.is_dir():
+                    continue  # An alternative account belongs on the card, never an automatic switch.
+                if not problem:
+                    self.office_seen = (time.time(), (agent, found.get("profile")), "")
+                    office.save(agent, found.get("profile"))
                     self._count("ok.adopted")
-                    self.found = found["name"]
+                    self.found = found["name"] + ("（Qoder 登录）" if found.get("profile") == "shared" else "")
                     self.companion.submit(self.companion.start_over())
                     return
         finally:
@@ -190,21 +200,52 @@ class Setup:
             office.refused(office.current())
             self.office_seen = (0.0, None, "")  # not the half-minute-old answer: the panel is about to ask
 
-    def use_office(self, agent):
+    def connect_qwen(self):
+        """Only a click on the separate sign-in action can open the vendor's interactive login."""
+        if self.working or self.qwen_action != "login" or self.failed_for != "qwenwork" or not self.failed:
+            return
+        self.qwen_action = ""
+        found, reason, problem = office.for_setup("qwenwork")
+        if reason == "ready":
+            self.failed = "检测到登录了，再点一次「用千问办公」。"
+        elif reason != "signed_out":
+            self.failed = problem
+        elif office.open_qwen_login():
+            self.failed = "请在终端里完成 Qoder 登录，再点一次「用千问办公」。"
+            self._count("office.qwenwork.login_opened")
+        else:
+            self.failed = "没能打开登录窗口。请更新千问办公，或选择其他账号。"
+            self._count("office.qwenwork.login_unavailable")
+
+    def use_office(self, agent, *, shared=False):
         """An office agent on this Mac as the brain, only from the panel's button. Its login is read first, at no cost, and kept only if it is good."""
         self.adopt = False
-        if agent not in office.installed():
-            self.failed = "这台 Mac 上没找到它。"
+        confirm = shared and agent == self.failed_for == "qwenwork" and self.qwen_action == "shared" and bool(self.failed)
+        self.qwen_action = ""
+        if self.working:
             return False
-        found = {**office.AGENTS[agent], "id": agent}
-        problem = self.office_problem(found, fresh=True)
+        if agent not in office.installed():
+            self.failed, self.failed_for = "这台 Mac 上没找到它。", agent
+            return False
+        found, reason, problem = office.for_setup(agent, shared=confirm)
+        alternate = not problem and found.get("profile") == "shared" and office.QWENWORK_HOME.is_dir() and not confirm
+        if agent in ("qwenwork", "qoder", "workbuddy"):
+            self._count(f"office.{agent}.{'shared_available' if alternate else reason}")
+        if agent == "qwenwork" and reason == "signed_out" and os.access(office.QWENWORK_CLI, os.X_OK):
+            self.qwen_action = "login"
+        if alternate:
+            # Do not silently charge a different account when the desktop has its own profile.
+            self.failed, self.failed_for = "没检测到千问办公的登录。也可以用这台 Mac 上已登录的 Qoder。", agent
+            self.qwen_action = "shared"
+            return False
         if problem and office.sign_in_action(found) and not self.working:
             return self._sign_in(agent, picked=True)
         if problem:
             self.failed, self.failed_for = problem, agent
             self._count("failed.office")
             return False
-        office.save(agent)
+        self.office_seen = (time.time(), (agent, found.get("profile")), "")
+        office.save(agent, found.get("profile"))
         self._count("ok.office")
         provider.forget()
         self.failed, self.office_refused, self.key_refused, self.choosing = "", False, False, False

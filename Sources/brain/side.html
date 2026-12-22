@@ -169,10 +169,12 @@
   .table-wrap > button { position: absolute; right: 0; top: -2px; opacity: 0; border: 0; border-radius: 6px; background: var(--paper); box-shadow: inset 0 0 0 1px var(--line); color: inherit; font: inherit; font-size: 11px; padding: 0 7px; cursor: pointer; transition: opacity .12s; }
   .table-wrap:hover > button { opacity: 1; }
   .md img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; margin: 0 0 8px; cursor: zoom-in; }
-  .file { display: flex; align-items: center; gap: 8px; background: var(--card); border-radius: 10px; padding: 7px 8px 7px 10px; margin: 0 0 8px; user-select: none; }
+  .file { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; background: var(--card); border-radius: 10px; padding: 7px 8px 7px 10px; margin: 0 0 8px; user-select: none; }
   .file .kind { flex: none; font: 600 10px/1 ui-monospace, Menlo, monospace; color: var(--btn-ink); background: var(--btn); border-radius: 4px; padding: 3px 4px; text-transform: uppercase; }
-  .file .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
-  .file button { flex: none; padding: 1px 8px; }
+  .file .name { flex: 1 1 110px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+  .file .actions { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto; justify-content: flex-end; }
+  .file button { flex: none; padding: 2px 8px; white-space: nowrap; }
+  .file button:hover { box-shadow: inset 0 0 0 1px var(--muted); }
   .steps { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
   .steps summary { cursor: pointer; list-style: none; }
   .steps summary::-webkit-details-marker { display: none; }
@@ -255,6 +257,11 @@
   #notice .choice .name { font-weight: 600; }
   #notice .choice .sub { color: var(--muted); margin-top: 1px; }
   #notice .choice .why { margin-top: 1px; }
+  #notice .office-login { margin-top: 7px; padding-bottom: 8px; border-radius: 8px; background: var(--paper); box-shadow: inset 0 0 0 1px var(--line); }
+  #notice .office-login .choice { margin: 0; padding-bottom: 0; box-shadow: none; background: transparent; }
+  #notice .office-login .choice:hover .name { text-decoration: underline; }
+  #notice .office-login .card-actions { justify-content: flex-start; padding: 0 10px; }
+  #notice .office-login .card-actions button { white-space: normal; }
 
   #err { display: none; font-size: 12px; padding: 0 14px 6px; }
   #err { color: var(--accent); }
@@ -444,8 +451,17 @@ md.inline.State.prototype.scanDelims = function (start, canSplit) {
 };
 // markdown-it refuses paths it can't parse as URLs only for dangerous schemes; local paths stay as they are.
 const isImage = (path) => /\.(png|jpe?g|gif|webp|heic|heif|avif|bmp|tiff?)$/i.test(path);
-const isLocal = (href) => /^(\/|~\/|file:\/\/)/.test(href);
-const localPath = (href) => decodeURI(href.replace(/^file:\/\//, ''));
+const isMacPath = (href) => /^(?:\/(?!\/)|~\/|file:\/\/(?:localhost)?\/(?!\/))/i.test(href);
+const macPath = (href) => {
+  const raw = href.replace(/^file:\/\/(?:localhost)?/i, '');
+  try { return decodeURIComponent(raw); } catch { return raw; }
+};
+const isLocal = isMacPath;
+const localPath = macPath;
+const fileKey = (path) => path.normalize('NFC');
+// markdown-it blocks file: by default. Only accept local files handled here, never remote shares.
+const allowedLink = md.validateLink;
+md.validateLink = (url) => /^file:/i.test(url) ? isLocal(url) : allowedLink(url);
 const fileUrl = (path) => `/file?path=${encodeURIComponent(path)}&t=${encodeURIComponent(token)}`;
 const toast = (button, text) => { const was = button.textContent; button.textContent = text; setTimeout(() => { button.textContent = was; }, 1400); };
 function copyText(text, button) {
@@ -515,9 +531,14 @@ function fileCard(path, label) {
   title.textContent = label && label !== path ? label : name;
   title.title = path;
   row.append(kind, title);
-  row.append(button('打开', () => native?.postMessage({ openFile: path })));
-  row.append(button('定位', () => native?.postMessage({ revealFile: path })));
-  if (canFill()) row.append(fillButton('', [path]));
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  actions.append(button('打开', () => native?.postMessage({ openFile: path })));
+  const reveal = button('在 Finder 中显示', () => native?.postMessage({ revealFile: path }));
+  reveal.title = path;
+  actions.append(reveal);
+  if (canFill()) actions.append(fillButton('', [path]));
+  row.append(actions);
   return row;
 }
 function tableBlock(table) {
@@ -530,8 +551,19 @@ function tableBlock(table) {
   const tsv = () => [...table.rows].map((r) => [...r.cells].map((c) => c.textContent.trim()).join('\t')).join('\n');
   wrap.append(scroll, button('复制', (e) => copyText(tsv(), e.target)));
 }
-function renderMarkdown(text) {
+function renderMarkdown(text, products = [], shown = new Set()) {
   const out = document.createElement('div');
+  // Inline links and previews keep their place. Each local file gets one visible set of actions.
+  const files = new Map();
+  for (const path of products) {
+    if (typeof path === 'string' && path) files.set(fileKey(path), path);
+  }
+  const remember = (url) => {
+    const path = localPath(url);
+    const key = fileKey(path);
+    if (!files.has(key)) files.set(key, path);
+    return files.get(key);
+  };
   out.className = 'md';
   out.innerHTML = md.render(text);
   out.querySelectorAll('pre > code').forEach((code) => {
@@ -543,7 +575,7 @@ function renderMarkdown(text) {
   out.querySelectorAll('img').forEach((img) => {
     const src = img.getAttribute('src') || '';
     if (isLocal(src)) {
-      const path = localPath(src);
+      const path = remember(src);
       img.src = fileUrl(path);
       img.onclick = () => native?.postMessage({ openFile: path });
     } else {
@@ -558,10 +590,14 @@ function renderMarkdown(text) {
     const href = a.getAttribute('href') || '';
     if (isLocal(href)) {
       // A link alone in its paragraph is a file being handed over; inside a sentence it stays a link.
-      const path = localPath(href);
+      const path = remember(href);
       const parent = a.parentElement;
-      const alone = parent.tagName === 'P' && parent.textContent.trim() === a.textContent.trim();
-      if (alone) { parent.replaceWith(fileCard(path, a.textContent)); return; }
+      const alone = parent.tagName === 'P' && parent.childElementCount === 1 && !a.querySelector('img') && parent.textContent.trim() === a.textContent.trim();
+      if (alone && !shown.has(fileKey(path))) {
+        shown.add(fileKey(path));
+        parent.replaceWith(fileCard(path, a.textContent));
+        return;
+      }
       a.onclick = (e) => { e.preventDefault(); native?.postMessage({ openFile: path }); };
       return;
     }
@@ -572,6 +608,9 @@ function renderMarkdown(text) {
     else if (host) a.classList.add('source');
     a.onclick = (e) => { e.preventDefault(); if (native) native.postMessage({ openURL: href }); else window.open(href); };
   });
+  for (const [key, path] of files) {
+    if (!shown.has(key)) { out.append(fileCard(path)); shown.add(key); }
+  }
   return out;
 }
 // The list of one thing: each thing the owner said in it and where it stands, from the model's own receipts (`Turns._take_receipts`).
@@ -652,11 +691,15 @@ function historyRow(row) {
   box.onclick = (e) => {
     if (more.contains(e.target)) return;
     if (!more.childElementCount) {
+      const shown = new Set(row.files.filter((file) => !file.there).map((file) => fileKey(file.path)));
       row.replies.forEach((reply) => {
-        try { more.append(renderMarkdown(reply.text)); } catch { const plain = document.createElement('div'); plain.textContent = reply.text; more.append(plain); }
+        try { more.append(renderMarkdown(reply.text, [], shown)); } catch { const plain = document.createElement('div'); plain.textContent = reply.text; more.append(plain); }
       });
       row.files.forEach((file) => {
-        if (file.there) more.append(fileCard(file.path, file.name));
+        if (file.there) {
+          const key = fileKey(file.path);
+          if (!shown.has(key)) { more.append(fileCard(file.path, file.name)); shown.add(key); }
+        }
         else { const gone = document.createElement('div'); gone.className = 'gone'; gone.textContent = `${file.name}（已不在）`; more.append(gone); }
       });
       if (row.touched.length) { const touched = document.createElement('div'); touched.className = 'gone'; touched.textContent = `改动了：${row.touched.join('、')}（原样备份过）`; more.append(touched); }
@@ -731,7 +774,7 @@ function bubble(event) {
   if (event.steps?.length) row.append(stepsBlock(event.steps));
   if (event.items?.length) row.append(itemsBlock(event.items));
   // One answer that can't be drawn must not stop the panel from showing everything after it.
-  try { row.append(renderMarkdown(event.text)); } catch { const plain = document.createElement('div'); plain.className = 'md'; plain.style.whiteSpace = 'pre-wrap'; plain.textContent = event.text; row.append(plain); }
+  try { row.append(renderMarkdown(event.text, event.products)); } catch { const plain = document.createElement('div'); plain.className = 'md'; plain.style.whiteSpace = 'pre-wrap'; plain.textContent = event.text; row.append(plain); }
   if (event.ask?.line) row.append(askLine(event.ask));
   return row;
 }
@@ -970,7 +1013,7 @@ function show(s) {
   onDesktop = s.kind === 'desktop';
   // Only WeChat's chats can be picked from its list; DingTalk follows the chat open in it. A WeChat chat it could not tell (its window gave no picture
   // to read the title from) can be picked too: that is the one way left to say which chat this is.
-  const pickable = s.kind === 'wechat' || (!!s.unknown && s.bundle === 'com.tencent.xinWeChat');
+  const pickable = s.wechat_picker !== false && (s.kind === 'wechat' || (!!s.unknown && s.bundle === 'com.tencent.xinWeChat'));
   document.body.classList.toggle('wechat', pickable);
   let opening = s.chat ? s.greeting || '想让我做什么？直接说。' : '把我拖到一个窗口上，我就帮你看那个窗口。';
   if (emptyLine.textContent !== opening) { emptyLine.textContent = opening; empty.style.animation = 'none'; void empty.offsetWidth; empty.style.animation = ''; }
@@ -981,7 +1024,7 @@ function show(s) {
   document.body.dataset.app = s.app || '';
   document.body.classList.toggle('looking', !!s.looking);
   const appName = s.app || '聊天';
-  setText($('who'), s.looking ? '正在看…' : s.wechat_lost ? '设置里的微信记录文件夹读不到了，这里先不分聊天' : s.unknown ? (pickable ? '没认出微信里开着哪段对话，点这里选' : `没认出${appName}里开着哪段对话，照常说就行`) : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
+  setText($('who'), s.looking ? '正在看…' : s.wechat_lost ? '微信记录暂时读不到，先按窗口标题识别' : s.unknown ? (pickable ? '没认出微信里开着哪段对话，点这里选' : `没认出${appName}里开着哪段对话，照常说就行`) : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
   shownKey = s.looking ? '' : s.key || '';
   const ear = s.listening !== null && s.listening !== undefined;
   $('tick').classList.toggle('ear', ear);
@@ -1198,11 +1241,16 @@ const SETUP_WORDS = {
 };
 // The first card asks one thing: an account or a key. An account is an office agent found on this Mac, or ChatGPT last.
 function useName(name, tail = '') { const gap = /^[A-Za-z]/.test(name) ? ' ' : ''; return `用${gap}${name}${tail ? gap + tail : ''}`; }
-async function useOffice(agent) {
+async function useOffice(agent, action = '') {
   if (officeChecking) return;
   officeChecking = agent; showNotice();
-  try { setup = await api('/setup/office', { agent }); } catch {}
-  officeChecking = ''; showNotice();
+  let next;
+  try {
+    next = action === 'login' ? await api('/setup/qwen-login', {}) : await api('/setup/office', { agent, shared: action === 'shared' });
+  } catch {
+    next = { ...setup, qwen_action: '', error_for: agent, error: '这次没连上，稍后点这里再试。' };
+  }
+  officeChecking = ''; setSetup(next);
 }
 function choice(name, line, go, failed) {
   const row = document.createElement('button');
@@ -1235,12 +1283,19 @@ function showLoginChoices(box) {
   box.append(noticeLine('title', setup.choosing ? '模型设置' : SETUP_WORDS.login[0]));
   if (setup.choosing) box.append(noticeLine('body', setup.current ? `现在用的是 ${setup.current}。选一个换上，不选就照旧。` : '选一个接上。'));
   // Every way in is one tap from here: what this Mac is already logged in to comes first.
-  const rows = [...offices.map((o) => ({ id: o.id, name: useName(o.name), line: '这台 Mac 上已经装了，用你在它那里的登录和积分', go: () => useOffice(o.id) })),
+  const rows = [...offices.map((o) => ({ id: o.id, name: useName(o.name), line: o.id === 'qwenwork' ? '优先用千问办公的连接，部分版本使用 Qoder 登录和积分' : '这台 Mac 上已经装了，用你在它那里的登录和积分', go: () => useOffice(o.id) })),
     { id: 'chatgpt', name: '用 ChatGPT 登录', line: 'ChatGPT 会员，在浏览器里确认', go: () => api('/setup/next', {}).then(setSetup) },
     { id: 'key', name: '用自己的密钥', line: '选服务商，粘贴密钥并验证', go: () => { keyForm = true; showNotice(); } }];
   for (const r of rows) {
     const failed = !!setup.error && setup.error_for === r.id && officeChecking !== r.id;
-    box.append(choice(r.name, officeChecking === r.id ? '核对登录中…' : failed ? setup.error : r.line, r.go, failed));
+    const extra = failed && r.id === 'qwenwork' && setup.qwen_action;
+    const option = choice(r.name, officeChecking === r.id ? '核对登录中…' : failed ? setup.error : r.line, r.go, failed && !extra);
+    if (extra === 'login' || extra === 'shared') {
+      const group = document.createElement('div'), actions = document.createElement('div');
+      group.className = 'office-login'; actions.className = 'card-actions';
+      actions.append(button(extra === 'login' ? '在终端登录 Qoder' : '使用 Qoder 登录和积分', () => useOffice(r.id, extra), true));
+      group.append(option, actions); box.append(group);
+    } else box.append(option);
   }
   if (!setup.choosing) box.append(button('看个示例', () => { sampleMode = 0; showNotice(); }));
   if (setup.error && !rows.some((r) => r.id === setup.error_for)) box.append(noticeLine('why', setup.error));
@@ -1503,7 +1558,7 @@ async function checkStatistics() {
 }
 async function checkSetup() {
   const previous = setup;
-  try { const fresh = await api('/setup'); if (!keyChecking && previous === setup) setSetup(fresh); } catch {}
+  try { const fresh = await api('/setup'); if (!keyChecking && !officeChecking && previous === setup) setSetup(fresh); } catch {}
   setTimeout(checkSetup, setup && setup.step === 'ready' ? 60000 : 2000);
 }
 

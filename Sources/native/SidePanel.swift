@@ -218,6 +218,21 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
         if !onWindow { post(path: "/desktop", body: [:]) }
     }
 
+    // Finder selects the exact file from the answer. Never open a second file of the same name.
+    func presentProduct(_ raw: String, reveal: Bool) {
+        let path = raw.hasPrefix("~/") ? (raw as NSString).expandingTildeInPath : raw
+        var directory: ObjCBool = false
+        guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.utf8.contains(0),
+              FileManager.default.fileExists(atPath: path, isDirectory: &directory) else {
+            web.evaluateJavaScript("showError('文件不在原来的位置了。', true)")
+            return
+        }
+        let url = URL(fileURLWithPath: path, isDirectory: directory.boolValue)
+        if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        else if directory.boolValue { NSWorkspace.shared.open(url) }
+        else { openFile(path) }
+    }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any] else { return }
         if let rect = body["region"] as? [Double], rect.count == 4 {
@@ -247,10 +262,8 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
         if body["done"] != nil { goo.celebrate(); teaching.completed() }
         if body["oops"] != nil { goo.fumble() }
         if let value = body["cardWidth"] as? Double { cardWidth = CGFloat(value); enchant.sync(); if desktopPanel { placeSide() } }
-        if let path = body["openFile"] as? String {
-            var folder: ObjCBool = false
-            // Tako's own folder opens in Finder; a file goes through the same check as any other.
-            if FileManager.default.fileExists(atPath: path, isDirectory: &folder), folder.boolValue { NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true)) } else { openFile(path) }
+        if let path = body["revealFile"] as? String ?? body["openFile"] as? String {
+            presentProduct(path, reveal: body["revealFile"] != nil)
         }
         if let spec = body["goTo"] as? String { goTo(spec, chat: body["chat"] as? String ?? "") }
         if body["pickFiles"] != nil { pickFiles() }
@@ -258,7 +271,6 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
         if let now = body["chooseFolder"] as? String { chooseFolder(from: now) }
         if let action = body["update"] as? String { updater.act(action) }
         if let value = body["statistics"] as? Bool { statistics = value }
-        if let path = body["revealFile"] as? String { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
         if let link = body["openURL"] as? String, let target = URL(string: link), ["http", "https"].contains(target.scheme ?? "") { NSWorkspace.shared.open(target) }
         // Only these two pages: nothing the page says can open anything else in System Settings.
         if let pane = body["settings"] as? String, !selfTest {

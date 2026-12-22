@@ -21,7 +21,19 @@ if [ "${1:-}" = --check ]; then
   exit 0
 fi
 pgrep -x Tako >/dev/null && stop "Tako 正在运行。请右键小章鱼检查更新，或等任务完成后退出再安装。"
-[ -w "$DEST" ] || { DEST="$HOME/Applications"; mkdir -p "$DEST"; }
+# Prefer the existing install, even when permissions have changed since the first install.
+if [ -z "${TAKO_INSTALL_DIR:-}" ]; then
+  if [ -e "$HOME/Applications/Tako.app" ]; then
+    if [ -e /Applications/Tako.app ] && [ ! "$HOME/Applications/Tako.app" -ef /Applications/Tako.app ]; then
+      stop "系统和个人应用程序目录各有一份 Tako，请先确认保留哪一份。"
+    fi
+    if [ ! -e /Applications/Tako.app ]; then DEST="$HOME/Applications"; fi
+  elif [ ! -e /Applications/Tako.app ] && [ ! -w /Applications ]; then
+    DEST="$HOME/Applications"
+    mkdir -p "$DEST"
+  fi
+fi
+[ -w "$DEST" ] || stop "无法写入 ${DEST}，请检查原安装位置的权限。"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -36,7 +48,7 @@ for feed in "${FEEDS[@]}"; do
   plutil -extract sha256 raw -o - "$WORK/latest.json" >/dev/null 2>&1 || continue
   if [ "$feed" != "${FEEDS[0]}" ]; then
     say "暂时无法读取 GitHub 正式版。镜像提供 $candidate。"
-    [ "$(printf '%s\n' 0.3.21 "$candidate" | sort -V | head -n 1)" = 0.3.21 ] || stop "镜像还没同步 0.3.21，请稍后重试。"
+    [ "$(printf '%s\n' 0.3.22 "$candidate" | sort -V | head -n 1)" = 0.3.22 ] || stop "镜像还没同步 0.3.22，请稍后重试。"
   fi
   found=1; break
 done
@@ -44,13 +56,13 @@ done
 field() { plutil -extract "$1" raw -o - "$WORK/latest.json"; }
 VERSION="$(field version)"; ZIP="$(field zip)"; SHA="$(field sha256)"
 
-say "正在下载 Tako $VERSION…"
+say "正在下载 Tako ${VERSION}…"
 curl -fL --retry 3 --progress-bar "$ZIP" -o "$WORK/Tako.zip" || stop "下载没有完成，检查网络后再试一次。"
 echo "$SHA  $WORK/Tako.zip" | shasum -a 256 -c - >/dev/null 2>&1 || stop "下载的文件不完整，再试一次。"
 
 ditto -x -k "$WORK/Tako.zip" "$WORK/unpacked"
 xattr -dr com.apple.quarantine "$WORK/unpacked/Tako.app" 2>/dev/null || true
-codesign --verify --strict "$WORK/unpacked/Tako.app" 2>/dev/null || stop "这份安装包的签名不对，没有安装。"
+codesign --verify --strict '-R=identifier "com.joesang.tako"' "$WORK/unpacked/Tako.app" 2>/dev/null || stop "这份安装包的签名不对，没有安装。"
 signed="$(codesign -dv "$WORK/unpacked/Tako.app" 2>&1 || true)"
 [[ $'\n'"$signed"$'\n' == *$'\n'"TeamIdentifier=$TEAM"$'\n'* ]] || stop "这份安装包不是 Tako 作者签的，没有安装。"
 
@@ -59,17 +71,18 @@ APP="$DEST/Tako.app"
 [ ! -L "$APP" ] || stop "目标是快捷链接，请先确认安装位置。"
 if [ -e "$APP" ]; then
   [ -f "$APP/Contents/MacOS/Tako" ] || stop "目标位置有同名文件，未作改动。"
-  mv "$APP" "$WORK/previous.app" || stop "无法保留原版，请检查安装目录权限。"
+  [ "$(plutil -extract CFBundleIdentifier raw -o - "$APP/Contents/Info.plist" 2>/dev/null)" = com.joesang.tako ] || stop "同名应用标识不符，未作改动。"
+  mv "$APP" "$WORK/Tako.previous" || stop "无法保留原版，请检查安装目录权限。"
 fi
 if ! mv "$WORK/unpacked/Tako.app" "$APP"; then
-  if [ -d "$WORK/previous.app" ]; then
-    mv "$WORK/previous.app" "$APP" || { trap - EXIT; stop "请从 $WORK/previous.app 恢复旧版。"; }
+  if [ -d "$WORK/Tako.previous" ]; then
+    mv "$WORK/Tako.previous" "$APP" || { trap - EXIT; stop "请从 $WORK/Tako.previous 恢复旧版。"; }
   fi
   stop "安装没有完成，原版本已保留。"
 fi
 
 if [ -n "${TAKO_NO_OPEN:-}" ]; then
-  say "Tako $VERSION 装好了，在“$DEST”里，打开它就能开始。"
+  say "Tako $VERSION 装好了，在“${DEST}”里，打开它就能开始。"
 else
   open "$DEST/Tako.app"
   say "Tako $VERSION 装好了，已经打开。"

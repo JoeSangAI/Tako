@@ -365,10 +365,12 @@ extension Controller {
     func reportStuck(title: String) {
         guard !desktopPanel else { return }
         side.level = .normal
-        let key = "\(target?.id ?? 0)|\(title)"
+        let id = target?.id ?? 0
+        let document = trusted && !isWeChat && !isDingTalk ? DocumentIdentity.token(pid: pid, id: id, bundle: bundle) ?? "" : ""
+        let key = "\(id)|\(title)|\(document)"
         guard key != lastReported else { return }
         lastReported = key
-        post(path: "/stuck", body: ["app": appName, "bundle": bundle, "title": title, "id": "\(target?.id ?? 0)"])
+        post(path: "/stuck", body: ["app": appName, "bundle": bundle, "title": title, "id": "\(id)", "documentKey": document])
     }
 
     // MARK: commands from the server
@@ -427,7 +429,8 @@ extension Controller {
         case "about": return await about(win)
         case "resolve":
             let frame = ["x": win.frame.minX, "y": win.frame.minY, "w": win.frame.width, "h": win.frame.height]
-            return ["ok": true, "id": win.id, "app": win.app, "bundle": win.bundle, "title": win.title, "frame": frame, "stuck": win.id == target?.id]
+            let document = trusted && command["identity"] as? Bool == true ? DocumentIdentity.token(pid: win.pid, id: win.id, bundle: win.bundle) ?? "" : ""
+            return ["ok": true, "id": win.id, "app": win.app, "bundle": win.bundle, "title": win.title, "frame": frame, "stuck": win.id == target?.id, "documentKey": document]
         case "textSelectionOnly":
             var raw: CFTypeRef?, role: CFTypeRef?
             guard win.bundle == "com.apple.TextEdit", win.id == target?.id, window == String(win.id),
@@ -786,12 +789,17 @@ extension Controller {
         guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口未就绪或被遮挡，未粘贴。请检查弹窗。") }
         guard await fillCurrent(commandID) else { return draft.result() }
         guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口状态变化，未粘贴。") }
-        let home = cursor()
-        click(at: spot)
-        if hypot(cursor().x - spot.x, cursor().y - spot.y) <= 6 { CGWarpMouseCursorPosition(home) }
+        // If the real composer already owns the keyboard, keep the pointer and cursor in place.
+        // A custom view, a search box or a selection is not a proven insertion point.
+        let focusedEditor = ready(true) && composer(win, at: spot, files: []) != nil && hasInsertionPoint(win)
+        if !focusedEditor {
+            let home = cursor()
+            click(at: spot, composer: true)
+            if hypot(cursor().x - spot.x, cursor().y - spot.y) <= 6 { CGWarpMouseCursorPosition(home) }
+        }
         // One click only. Allow focus to leave the panel without a second click or paste.
         var snapshot: [String]?
-        for delay: UInt64 in [150_000_000, 140_000_000, 280_000_000, 380_000_000] {
+        for delay: UInt64 in [focusedEditor ? 0 : 150_000_000, 140_000_000, 280_000_000, 380_000_000] {
             do { try await Task.sleep(nanoseconds: delay) } catch { return draft.result() }
             guard isFront(win), !cardsShown, !Task.isCancelled else { break }
             if ready(true) {
@@ -833,8 +841,19 @@ extension Controller {
         return draft.result(verified: true)
     }
 
-    /// Into the window's input, the cursor left there; nothing is sent. Words go in behind the owner's back where the app allows it.
-    /// WeChat's input and handing over files take the real pointer and clipboard, so they wait for the owner to be back.
+    /// Never overwrite selected text on the fast path.
+    @MainActor
+    private func hasInsertionPoint(_ win: Win) -> Bool {
+        var focus: CFTypeRef?, selection: CFTypeRef?, range = CFRange()
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(win.pid), kAXFocusedUIElementAttribute as CFString, &focus) == .success,
+              let focus, CFGetTypeID(focus) == AXUIElementGetTypeID(),
+              AXUIElementCopyAttributeValue(focus as! AXUIElement, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
+              let selection, CFGetTypeID(selection) == AXValueGetTypeID(),
+              AXValueGetValue(selection as! AXValue, .cfRange, &range) else { return false }
+        return range.length == 0 && range.location >= 0
+    }
+
+    /// Into the window's input, the cursor left there; nothing is sent.
     @MainActor
     func fill(_ win: Win, text: String, files: [String], proof: [String], commandID: String) async -> [String: Any] {
         guard trusted else { return ["ok": false, "error": "没有辅助功能权限，填不进去"] }

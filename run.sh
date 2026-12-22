@@ -4,6 +4,18 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP="/Applications/Tako.app"
+if [ -e "$HOME/Applications/Tako.app" ]; then
+  if [ ! -e "$APP" ]; then
+    APP="$HOME/Applications/Tako.app"
+  elif [ ! "$APP" -ef "$HOME/Applications/Tako.app" ]; then
+    echo "系统和个人应用程序目录各有一份 Tako，请先确认保留哪一份。" >&2
+    exit 1
+  fi
+fi
+if [ -L "$APP" ] || { [ -e "$APP" ] && [ "$(plutil -extract CFBundleIdentifier raw -o - "$APP/Contents/Info.plist" 2>/dev/null)" != com.joesang.tako ]; }; then
+  echo "目标是链接或其他同名应用，未重启。" >&2
+  exit 1
+fi
 BINARY="$APP/Contents/MacOS/Tako"
 
 # A restart kills whatever job the owner has going. Wait for it to end, or say TAKO_FORCE=1.
@@ -22,7 +34,7 @@ except Exception: pass
 busy = [i for i in ids if i>began-5 and time.time()-i<1800]
 print(f"{len(busy)} 件" if busy else "")' 2>/dev/null || true)"
   if [ -n "$BUSY" ]; then
-    echo "Tako 正在做事（$BUSY），重启会打断它。等它做完再跑，或者 TAKO_FORCE=1 ./run.sh。" >&2
+    echo "Tako 正在做事（${BUSY}），重启会打断它。等它做完再跑，或者 TAKO_FORCE=1 ./run.sh。" >&2
     exit 1
   fi
 fi

@@ -19,7 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/JoeSangAI/Tako/main/install.sh | ba
 ```
 
 1. **接上一个模型。** 这台 Mac 上的 Codex 已经登录过，或者 WorkBuddy、Qoder、千问办公已经登录着，Tako 直接用上，只告诉你用的是哪一家，什么都不用点。都没有时面板才会自己打开，点一下其中一行就行：
-   - **这台 Mac 上已经装了的 WorkBuddy、Qoder、千问办公**排在最前面：什么都不用装，用你在那里的登录和积分，规矩和别处一样。
+   - **这台 Mac 上已经装了的 WorkBuddy、Qoder、千问办公**排在最前面。Tako 用你选择的账号和积分。
+   - **千问办公**的桌面版和连接组件可能需要分别登录。先确认桌面版已登录，再点「用千问办公」。如果提示单独登录，点「在终端登录 Qoder」，按官方提示完成后再点「用千问办公」。当面板提供「使用 Qoder 登录和积分」时，确认愿意用该账号再点。连接超时或网络异常时，稍后重试即可。
    - **ChatGPT：** Tako 会先自己装上 OpenAI 开源、免费的 [Codex](https://github.com/openai/codex)，再在浏览器里确认登录。
    - **API key：** 选 DeepSeek、通义千问、Kimi、智谱，或“其他 / 中转站”（要支持 OpenAI 的 Responses 接口），粘贴 key 后点「验证并保存」。更换服务商会清空输入框，用量按所选服务商计费。
    - 以后想登录或换一家，右键小章鱼 →“模型设置…”。

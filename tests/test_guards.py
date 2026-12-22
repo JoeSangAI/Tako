@@ -44,6 +44,36 @@ CHATS, TURNS, HANDS, LECTURE, PROMPTS, MAIN, ROUTES = map(source, ("chats", "tur
 EVERYTHING = "".join(source(path.stem) for path in sorted(BRAIN.glob("*.py")))
 
 
+class DesktopInstallContract(unittest.TestCase):
+    def test_only_installed_app_is_a_durable_launch_target(self):
+        update = native("Update")
+        self.assertNotIn("previous-version.app", update)
+        installer = (ROOT / "install.sh").read_text()
+        self.assertNotIn("previous.app", installer)
+        for script in (installer, (ROOT / "run.sh").read_text()):
+            self.assertIn("$HOME/Applications/Tako.app", script)
+            self.assertIn("CFBundleIdentifier", script)
+            self.assertIn(" -ef ", script)
+        build = (ROOT / "scripts" / "build_app.sh").read_text()
+        self.assertNotIn('rm -rf "$OUT"', build)
+        self.assertIn('check_destination', build)
+        self.assertIn('Tako.pending', build)
+        self.assertIn("$WORK/Tako.previous", installer)
+        self.assertIn("Tako.pending", update)
+        self.assertIn("Tako.previous", update)
+        self.assertIn("sameSignature(candidate)", update)
+        self.assertIn('guard canUpdateHere', update)
+        self.assertIn('[ "$old" -ef "$keep" ]', update)
+        self.assertNotIn('rm -rf "$keep"', update)
+
+    def test_release_leaves_archives_not_apps(self):
+        release = (ROOT / "scripts" / "release.sh").read_text()
+        self.assertIn('"$STAGE/Tako.app"', release)
+        self.assertIn('"$STAGE/Tako.pending"', release)
+        self.assertNotIn('$DIST/Tako.app', release)
+        self.assertIn("check_release_paths.py", release)
+
+
 class Greetings(unittest.TestCase):
     def fresh(self):
         return greet.Greetings(tempfile.mkdtemp())
@@ -382,6 +412,27 @@ class FeedbackLeavesOnlyFixedShapes(unittest.TestCase):
         self.sent = []
         self.tako = fb.Feedback(self.folder.name, "0.2.5", "15.7", url="http://127.0.0.1:9/none", crash_folder=self.folder.name, now=lambda: self.clock[0])
         self.tako.send = self.sent.append
+
+    def test_turn_phases_are_disjoint_and_never_name_the_route(self):
+        timing = fb.TurnTiming(str(ROOT))
+        timing.started -= 377.9
+        timing.last = timing.started
+        timing.change("prepare", -1)
+        timing.change("tool", 1)
+        timing.change("approval", 1)
+        timing.change("approval", -1)
+        timing.change("tool", -1)
+        self.tako.performance(timing, "answered")
+        packet = self.tako.stats_packet()
+        self.assertTrue(receiver.valid(packet))
+        self.assertNotIn(str(ROOT), json.dumps(packet))
+        self.assertEqual(packet["counts"]["perf.slow.answered"], 1)
+        seconds = packet["seconds"]
+        self.assertAlmostEqual(seconds["perf.slow.elapsed"],
+                               sum(seconds["perf.slow." + key] for key in ("prepare", "runtime", "tool", "approval")), delta=.04)
+        self.tako.choose(False)
+        self.tako.performance(timing, "answered")
+        self.assertFalse(self.tako.stats_packet()["counts"])
 
     def test_what_has_a_shape_never_leaves(self):
         text = fb.scrub("Alex 让我把 /Users/" "alex/客户方案.pptx 发到 a.b@example.com，电话 138 0013 8000，见 https://x.cn/a?id=1，~/Desktop/报价 也丢了，wxid_abc123", ("Alex",))
@@ -2236,6 +2287,36 @@ actor Counter {
         let refused = await background.read(windowID: 1, width: 400, listEnd: 0, frontPID: 2)
         assert(refused == nil)
         let count = await counter.calls; assert(count == 4)
+        // Geometry from a top-strip capture after the OS upgrade. Never store the title or image.
+        let search: WeChatHeaderLayout.Observation = (156, 195, 20/62, 34/62, "Q 搜索", [])
+        let chat: WeChatHeaderLayout.Observation = (316, 427, 19/62, 34/62, "产品讨论组 (12)", [])
+        let more: WeChatHeaderLayout.Observation = (716, 732, 23/62, 28/62, "...", [])
+        let header = WeChatHeaderLayout.read([search, chat, more], width: 758, known: 0)
+        assert(header.lines == [chat.text] && header.listEnd >= search.right && header.listEnd < chat.x)
+        let isolated = WeChatHeaderLayout.read([chat, more], width: 758, known: 0)
+        assert(isolated.lines == [chat.text] && isolated.listEnd == 0)
+        assert(WeChatHeaderLayout.read([search, more], width: 758, known: 0).lines.isEmpty)
+        var english = search; english.text = "Search"
+        var named = chat; named.text = "搜索项目"
+        assert(WeChatHeaderLayout.read([english, named, more], width: 758, known: 0).lines == [named.text])
+        var split = chat; split.text = "产品讨论组"; split.right = 391
+        var suffix = chat; suffix.text = "(12)"; suffix.x = 395
+        assert(WeChatHeaderLayout.read([search, split, suffix, more], width: 758, known: 0).lines == [chat.text])
+        // A cold Vision run took 36.314 s. Confirm the pixels with a fresh frame
+        // and never publish that old read merely because its deadline passed.
+        var slow = WeChatHeaderRound()
+        let old = slow.observe(band: 42, sent: 0, waiting: true, elapsed: 36.44, duration: 36.314)
+        assert(!old.send && old.delay == 0)
+        let fresh = slow.observe(band: 43, sent: 0, waiting: true, elapsed: 36.571, duration: 0.131)
+        assert(fresh.send && fresh.settled && fresh.delay == nil)
+        var quiet = WeChatHeaderRound()
+        let first = quiet.observe(band: 43, sent: 42, waiting: false, elapsed: 0.126, duration: 0.061)
+        let final = quiet.observe(band: 43, sent: 43, waiting: false, elapsed: 0.396, duration: 0.059)
+        assert(first.send && !first.settled && final.send && final.settled)
+        var expired = WeChatHeaderRound()
+        _ = expired.observe(band: 42, sent: 0, waiting: true, elapsed: 36.44, duration: 36.314)
+        let blocked = expired.observe(band: 42, sent: 0, waiting: true, elapsed: 72.7, duration: 36.314)
+        assert(blocked.send && blocked.unreadable && blocked.delay == nil)
         // The chat compared with a promise: the same name, or a short name the title goes on from after a break; never a group titled with that name and another.
         assert(sameChatName("小林", "小林"))
         assert(sameChatName("战略组", "战略组 (12)"))
@@ -3323,6 +3404,22 @@ print(run([0, 0.3, 2.0, 2.3, 4.0, 4.3])) // open, close, open: slowly enough, ne
         self.assertNotIn("clock - grabTime", goo)
 
 class ArrivalCadence(unittest.IsolatedAsyncioTestCase):
+    async def test_repeated_interruption_releases_the_queue_before_any_paste(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from hands import Hands, WECHAT
+        mark = {"events": [], "app": "微信", "what": "这段话", "placed": asyncio.Event()}
+        host = SimpleNamespace(held={"k": mark}, placing=asyncio.Lock(), _placed=AsyncMock(),
+                               native=AsyncMock(return_value={"front": True, "ok": True}),
+                               _place=AsyncMock(return_value={"needsFront": True, "bundle": WECHAT,
+                                                            "why": "hand_moving", "attempted": False}))
+        await asyncio.wait_for(Hands._place_when_back(host, "k", mark, "帮我回一下", [], WECHAT, None, None), 4)
+        self.assertEqual(host._place.await_count, 2)
+        self.assertFalse(host._placed.await_args.args[1]["ok"])
+        self.assertIn("帮我回一下", host._placed.await_args.args[1]["error"])
+        self.assertNotIn("k", host.held)
+
     async def test_job_follows_owner_before_short_task_finishes(self):
         import asyncio
         from types import SimpleNamespace
@@ -3656,10 +3753,6 @@ print(place.stuck(), place == .window, place.stuck())
         self.assertIn("host.reopenOnStick", native("Goo").split("    func stick(to edge", 1)[1].split("    func peelOff", 1)[0])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FocusAndPasteFixes(unittest.TestCase):
     """Batch 7: windows that wouldn't switch, files that wouldn't go into a chat, pastes that landed
     twice, and Tako taking the front from under his hands."""
@@ -3815,3 +3908,7 @@ class FocusAndPasteFixes(unittest.TestCase):
         view = types.SimpleNamespace(active=[], held={}, events=here, finished=owner.finished)
         rows = Turns._others(view)
         self.assertEqual(rows, [{"name": "改稿", "window": "1", "chat": None, "key": "a", "state": "held", "trouble": "Keynote 的窗口没了，图没放进去。"}])
+
+
+if __name__ == "__main__":
+    unittest.main()
