@@ -66,6 +66,19 @@ class DesktopInstallContract(unittest.TestCase):
         self.assertIn('[ "$old" -ef "$keep" ]', update)
         self.assertNotIn('rm -rf "$keep"', update)
 
+    def test_first_start_after_an_old_updater_checks_only_signed_inactive_copies(self):
+        start = native("Update").split("    func start()", 1)[1].split("    func panelLoaded()", 1)[0]
+        self.assertIn('environment["TAKO_HOME"] == nil', start)
+        self.assertIn('LegacyUpdate.park(in: takoHome, through: version, signed: Updater.sameSignature)', start)
+        migration = native("LegacyUpdate")
+        self.assertIn('("previous-version.app", "Tako.previous")', migration)
+        self.assertIn('("update/unpacked/Tako.app", "Tako.pending")', migration)
+        for check in ("source.resolvingSymlinksInPath().path == source.path", "signed(source)",
+                      "identity.isEqual", "NSRunningApplication.runningApplications", "RENAME_EXCL"):
+            self.assertIn(check, migration)
+        self.assertNotIn("removeItem", migration)
+        self.assertNotIn("contentsOfDirectory", migration)
+
     def test_release_leaves_archives_not_apps(self):
         release = (ROOT / "scripts" / "release.sh").read_text()
         self.assertIn('"$STAGE/Tako.app"', release)

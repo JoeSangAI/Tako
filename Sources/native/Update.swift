@@ -54,6 +54,16 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
     // ---- when ----
     func start() {
         guard canUpdateHere else { return }
+        if ProcessInfo.processInfo.environment["TAKO_HOME"] == nil {
+            let installed = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+            let personal = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Tako.app")
+            if ["/Applications/Tako.app", personal.resolvingSymlinksInPath().path].contains(installed) {
+                let version = Updater.current
+                DispatchQueue.global(qos: .utility).async {
+                    LegacyUpdate.park(in: takoHome, through: version, signed: Updater.sameSignature)
+                }
+            }
+        }
         announceIfJustUpdated()
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.check(quietly: true) }
         Timer.scheduledTimer(withTimeInterval: Updater.checkEvery, repeats: true) { [weak self] _ in self?.check(quietly: true) }
@@ -296,7 +306,7 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
             guard run("/bin/cp", ["-Rc", mine.path, app.appendingPathComponent("Contents/Resources/python").path]) else { return "解压失败，再试一次。" }
         }
         _ = run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", app.path])
-        guard sameSignature(app) else { return "这个版本的签名和正在运行的不一致，没有安装。自己编译的 Tako 请用 git pull 更新。" }
+        guard Updater.sameSignature(app) else { return "这个版本的签名和正在运行的不一致，没有安装。自己编译的 Tako 请用 git pull 更新。" }
         return nil
     }
 
@@ -310,7 +320,7 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// The new app must satisfy the requirement the running app was signed under.
-    private func sameSignature(_ app: URL) -> Bool {
+    private static func sameSignature(_ app: URL) -> Bool {
         var running: SecCode?, requirement: SecRequirement?, candidate: SecStaticCode?
         guard SecCodeCopySelf([], &running) == errSecSuccess, let running else { return false }
         var mine: SecStaticCode?
@@ -325,7 +335,7 @@ final class Updater: NSObject, UNUserNotificationCenterDelegate {
     private func swap(version: String) {
         guard canUpdateHere else { return failed("请从“应用程序”打开 Tako 后更新。") }
         let candidate = folder.appendingPathComponent("Tako.pending")
-        guard sameSignature(candidate) else { ready = nil; return failed("这份更新已改变，请重新下载。") }
+        guard Updater.sameSignature(candidate) else { ready = nil; return failed("这份更新已改变，请重新下载。") }
         let unpacked = candidate.path
         let installed = Bundle.main.bundleURL.resolvingSymlinksInPath().path
         let previous = takoHome.appendingPathComponent("Tako.previous").path
