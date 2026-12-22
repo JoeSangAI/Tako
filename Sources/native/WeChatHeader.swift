@@ -2,6 +2,7 @@
 import AppKit
 import ScreenCaptureKit
 import Vision
+import CoreML
 import QuartzCore
 
 extension Controller {
@@ -209,17 +210,20 @@ extension Controller {
         }
         if band == previous { return (band, [], [], known) }   // same pixels: no OCR, the caller retains its current title
 
-        let request = VNRecognizeTextRequest()
-        request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = false
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        let found = (request.results ?? []).compactMap { o -> WeChatHeaderLayout.Observation? in
-            let guesses = o.topCandidates(3).map(\.string)
-            return guesses.first.map { (o.boundingBox.minX * width, o.boundingBox.maxX * width, 1 - o.boundingBox.maxY, 1 - o.boundingBox.minY, $0, Array(guesses.dropFirst())) }
+        return await HeaderRecognition.shared.read { useCPU in
+            let request = VNRecognizeTextRequest()
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = false
+            if useCPU { request.preferLocalCPU() }
+            do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { return nil }
+            let found = (request.results ?? []).compactMap { o -> WeChatHeaderLayout.Observation? in
+                let guesses = o.topCandidates(3).map(\.string)
+                return guesses.first.map { (o.boundingBox.minX * width, o.boundingBox.maxX * width, 1 - o.boundingBox.maxY, 1 - o.boundingBox.minY, $0, Array(guesses.dropFirst())) }
+            }
+            let title = WeChatHeaderLayout.read(found, width: width, known: known)
+            return (band, title.lines, title.others, title.listEnd)
         }
-        let title = WeChatHeaderLayout.read(found, width: width, known: known)
-        return (band, title.lines, title.others, title.listEnd)
     }
 
     func setWatching(_ on: Bool) {
@@ -231,5 +235,19 @@ extension Controller {
         }
         if on { sentBand = 0; openChat = ""; noteHeaderActivity(switching: true) }
         post(path: "/watching", body: ["on": on])
+    }
+}
+
+// Use the same languages, accuracy and local Vision model on both paths.
+// On systems with no selectable CPU leave the request on its supported device.
+extension VNRecognizeTextRequest {
+    func preferLocalCPU() {
+        if let stages = try? supportedComputeStageDevices,
+           let cpu = stages[.main]?.first(where: { device in
+               if case .cpu = device { return true }
+               return false
+           }) {
+            setComputeDevice(cpu, for: .main)
+        }
     }
 }

@@ -194,11 +194,12 @@ enum Hands {
     }
 
     /// Text and where it is, with the box in window coordinates (y down).
-    static func recognize(_ image: CGImage, size: CGSize) -> [(text: String, box: CGRect)] {
+    static func recognize(_ image: CGImage, size: CGSize, preferCPU: Bool = false) -> [(text: String, box: CGRect)] {
         let request = VNRecognizeTextRequest()
         request.recognitionLanguages = ["zh-Hans", "en-US"]
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
+        if preferCPU { request.preferLocalCPU() }
         try? VNImageRequestHandler(cgImage: image).perform([request])
         return (request.results ?? []).compactMap { o in
             guard let top = o.topCandidates(1).first else { return nil }
@@ -817,7 +818,8 @@ extension Controller {
             let area = field?.area ?? fallback
             guard let image = await Hands.capture(windowID: win.id, size: frame.size, scale: 2, source: area),
                   blank || !Hands.flat(image) else { return nil }
-            let lines = await Task.detached { Hands.recognize(image, size: area.size).map(\.text) }.value
+            let useCPU = await HeaderRecognition.shared.loading
+            let lines = await Task.detached { Hands.recognize(image, size: area.size, preferCPU: useCPU).map(\.text) }.value
             guard !lines.contains(where: { ["确认发送", "取消", "发送给", "选择联系人", "Cancel", "Send", "发送"].contains($0) }) else { return nil }
             return lines
         }

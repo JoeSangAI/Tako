@@ -324,6 +324,61 @@ import QuartzCore
         let afterReset = await gated.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
         precondition(initial?.band == 1 && revoked == nil && revokedDuringRead == nil)
         precondition(fresh?.band == 3 && afterReset?.band == 4)
+        // Hold the first system read open, like a cold Vision model after an OS update.
+        // Only that first call can wait. The fallback and later reads must use their own frame.
+        actor FirstFrame {
+            var waiting: CheckedContinuation<Void, Never>?
+            var cpuCalls = 0
+            func delay() async { await withCheckedContinuation { waiting = $0 } }
+            func counted() { cpuCalls += 1 }
+            func finish() { waiting?.resume(); waiting = nil }
+            func started() -> Bool { waiting != nil }
+        }
+        let slow = FirstFrame()
+        let recognizer = HeaderRecognition(grace: 30_000_000)
+        let delayed = await recognizer.read { cpu in
+            if cpu { await slow.counted() } else { await slow.delay() }
+            return (cpu ? 4 : 3, ["文件传输助手"], [], 0)
+        }
+        precondition(delayed?.band == 4)
+        while !(await slow.started()) { await Task.yield() }
+        let switched = await recognizer.read { cpu in
+            precondition(cpu)
+            await slow.counted()
+            return (5, ["微信团队"], [], 0)
+        }
+        precondition(switched?.band == 5 && switched?.lines == ["微信团队"])
+        await slow.finish()
+        while await recognizer.loading { await Task.yield() }
+        let later = await recognizer.read { cpu in
+            precondition(!cpu)
+            return (6, ["微信团队"], [], 0)
+        }
+        let cpuCalls = await slow.cpuCalls
+        precondition(later?.band == 6 && cpuCalls == 2)
+        let fast = HeaderRecognition()
+        let prompt = await fast.read { cpu in
+            precondition(!cpu)
+            return (7, title, [], 0)
+        }
+        precondition(prompt?.band == 7)
+        let broken = HeaderRecognition()
+        let retry = await broken.read { cpu in cpu ? (8, title, [], 0) : nil }
+        precondition(retry?.band == 8)
+        let revokedRead = HeaderRecognition(grace: 500_000_000)
+        let suspended = FirstFrame()
+        let cancelled = Task {
+            await revokedRead.read { cpu in
+                if cpu { await suspended.counted() } else { await suspended.delay() }
+                return (9, title, [], 0)
+            }
+        }
+        while !(await suspended.started()) { await Task.yield() }
+        cancelled.cancel()
+        await suspended.finish()
+        let ignored = await cancelled.value
+        let extra = await suspended.cpuCalls
+        precondition(ignored == nil && extra == 0)
     }
 }
 '''
@@ -334,7 +389,7 @@ import QuartzCore
             cache = os.environ.get("SWIFT_MODULECACHE_PATH") or str(root / "cache")
             subprocess.run(["swiftc", "-parse-as-library", "-module-cache-path", cache,
                             "Sources/native/HeaderCapture.swift", str(script), "-o", str(binary)], cwd=scenes.ROOT, check=True)
-            subprocess.run([str(binary)], cwd=scenes.ROOT, check=True)
+            subprocess.run([str(binary)], cwd=scenes.ROOT, check=True, timeout=20)
 
 
 if __name__ == "__main__":

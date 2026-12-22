@@ -45,6 +45,52 @@ enum WeChatHeaderLayout {
     }
 }
 
+/// After a system update Vision can spend a long time compiling its default model.
+/// Race only the first requested strip. While it is loading, read the *current*
+/// frame locally on the CPU. An expired completion can only mark the engine
+/// ready. There is no result cache here and a timeout never triggers a paste.
+actor HeaderRecognition {
+    static let shared = HeaderRecognition()
+    private enum State { case cold, loading, ready }
+    private var state = State.cold
+    private var first: CheckedContinuation<HeaderCapture.Result?, Never>?
+    private let grace: UInt64
+    init(grace: UInt64 = 750_000_000) { self.grace = grace }
+
+    var loading: Bool { state == .loading }
+
+    func read(_ recognize: @escaping @Sendable (Bool) async -> HeaderCapture.Result?) async -> HeaderCapture.Result? {
+        guard !Task.isCancelled else { return nil }
+        if state != .cold { return await recognize(loading) }
+        state = .loading
+        let automatic: HeaderCapture.Result? = await withCheckedContinuation { reply in
+            first = reply
+            Task.detached {
+                let result = await recognize(false)
+                await self.complete(result)
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: grace)
+                resume(nil)
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        if let automatic { return automatic }
+        return await recognize(true)
+    }
+
+    private func complete(_ result: HeaderCapture.Result?) {
+        state = .ready
+        resume(result)
+    }
+
+    private func resume(_ result: HeaderCapture.Result?) {
+        let reply = first
+        first = nil
+        reply?.resume(returning: result)
+    }
+}
+
 /// One event, a bounded series of reads. An expired OCR result may describe
 /// pixels from before a system model finished loading. Check a fresh frame once.
 struct WeChatHeaderRound {
