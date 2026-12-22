@@ -379,6 +379,43 @@ import QuartzCore
         let ignored = await cancelled.value
         let extra = await suspended.cpuCalls
         precondition(ignored == nil && extra == 0)
+        // Both devices can be blocked by the same system compilation. Neither
+        // old result can escape. A new event replaces the waiting callback.
+        let normalGate = FirstFrame(), cpuGate = FirstFrame(), callbacks = FirstFrame()
+        let bounded = HeaderRecognition(grace: 20_000_000, fallback: 20_000_000)
+        let expired = await bounded.read { cpu in
+            if cpu { await cpuGate.delay() } else { await normalGate.delay() }
+            return (10, ["文件传输助手"], [], 0)
+        }
+        precondition(expired == nil)
+        while !(await normalGate.started()) { await Task.yield() }
+        while !(await cpuGate.started()) { await Task.yield() }
+        let skipped = await bounded.read { _ in preconditionFailure("duplicate loading task") }
+        precondition(skipped == nil)
+        await bounded.retryWhenAvailable { preconditionFailure("superseded callback") }
+        await bounded.retryWhenAvailable { await callbacks.counted() }
+        await normalGate.finish()
+        while (await callbacks.cpuCalls) == 0 { await Task.yield() }
+        let next = await bounded.read { cpu in
+            precondition(!cpu)
+            return (11, ["微信团队"], [], 0)
+        }
+        precondition(next?.band == 11 && next?.lines == ["微信团队"])
+        await cpuGate.finish()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let times = await callbacks.cpuCalls
+        precondition(times == 1)
+        let once = HeaderRecognition()
+        await once.prepare { cpu in
+            precondition(!cpu)
+            return (12, ["Tako 微信"], [], 0)
+        }
+        await once.prepare { _ in preconditionFailure("repeated preparation") }
+        let firstReal = await once.read { cpu in
+            precondition(!cpu)
+            return (13, ["文件传输助手"], [], 0)
+        }
+        precondition(firstReal?.band == 13)
     }
 }
 '''

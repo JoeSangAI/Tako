@@ -43,6 +43,7 @@ extension Controller {
         }
         // Typing or scrolling only starts a round when none is under way; a click starts a new one, and reads from before it don't count.
         guard switching || now >= headerUntil else { return }
+        headerRecoveryIssued = false
         headerClickAt = now; headerUntil = now + WeChatHeaderRound.limit; headerRound = WeChatHeaderRound(selection: selection)
         if switching {
             // A scheduled read from the previous round can otherwise fire
@@ -166,8 +167,62 @@ extension Controller {
                                   timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0)")
                 }
                 if let delay = decision.delay { self.scheduleHeaderRead(after: delay) }
+                if decision.unreadable {
+                    self.retryHeaderWhenReady(window: id, frontPID: frontPID, clickAt: clickAt)
+                }
             }
         }
+    }
+
+    /// When both local readers were preparing, try one fresh frame on readiness.
+    /// Never wait on the main actor or reuse the title from a reader that timed out.
+    func retryHeaderWhenReady(window: Int, frontPID: pid_t, clickAt: CFTimeInterval) {
+        guard !headerRecoveryIssued else { return }
+        headerRecoveryIssued = true
+        Task { [weak self] in
+            await HeaderRecognition.shared.retryWhenAvailable { [weak self] in
+                await MainActor.run { [weak self] in
+                    guard let self, self.headerClickAt == clickAt, self.target?.id == window,
+                          self.isWeChat, !self.desktopPanel, self.stuckOn, self.pid == frontPID,
+                          self.openChat.isEmpty, self.canCapture, CGPreflightScreenCaptureAccess(),
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
+                    self.headerClickAt = CACurrentMediaTime()
+                    self.headerUntil = self.headerClickAt + WeChatHeaderRound.limit
+                    self.headerRound = WeChatHeaderRound()
+                    self.scheduleHeaderRead(after: 0)
+                }
+            }
+        }
+    }
+
+    /// Prepare Vision only when WeChat is already running and screen access is
+    /// granted. Render our own label in memory. Never read a window to prepare.
+    func prepareWeChatReader() {
+        guard !readerPrepared, !selfTest, canCapture, ProcessInfo.processInfo.environment["TAKO_HOME"] == nil,
+              !NSRunningApplication.runningApplications(withBundleIdentifier: weChatBundle).isEmpty else { return }
+        readerPrepared = true
+        Task { @MainActor in
+            guard let label = Self.readerLabel() else { return }
+            await HeaderRecognition.shared.prepare { _ in
+                Self.recognizeHeader(label, width: 940, band: 0, known: 0, useCPU: false)
+            }
+        }
+    }
+
+    @MainActor static func readerLabel() -> CGImage? {
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1880, pixelsHigh: 124,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+        bitmap.size = CGSize(width: 940, height: 62)
+        guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        NSColor.white.setFill()
+        NSBezierPath(rect: CGRect(origin: .zero, size: bitmap.size)).fill()
+        ("Tako 微信" as NSString).draw(at: CGPoint(x: 120, y: 20),
+                                   withAttributes: [.font: NSFont.systemFont(ofSize: 16), .foregroundColor: NSColor.black])
+        return bitmap.cgImage
     }
 
     static func headerTitles(windowID: Int, width: CGFloat, previous: Int, listEnd known: CGFloat, onlyFrontPid: pid_t? = nil) async -> (band: Int, lines: [String], others: [String], listEnd: CGFloat)? {
@@ -211,19 +266,23 @@ extension Controller {
         if band == previous { return (band, [], [], known) }   // same pixels: no OCR, the caller retains its current title
 
         return await HeaderRecognition.shared.read { useCPU in
-            let request = VNRecognizeTextRequest()
-            request.recognitionLanguages = ["zh-Hans", "en-US"]
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = false
-            if useCPU { request.preferLocalCPU() }
-            do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { return nil }
-            let found = (request.results ?? []).compactMap { o -> WeChatHeaderLayout.Observation? in
-                let guesses = o.topCandidates(3).map(\.string)
-                return guesses.first.map { (o.boundingBox.minX * width, o.boundingBox.maxX * width, 1 - o.boundingBox.maxY, 1 - o.boundingBox.minY, $0, Array(guesses.dropFirst())) }
-            }
-            let title = WeChatHeaderLayout.read(found, width: width, known: known)
-            return (band, title.lines, title.others, title.listEnd)
+            recognizeHeader(image, width: width, band: band, known: known, useCPU: useCPU)
         }
+    }
+
+    nonisolated static func recognizeHeader(_ image: CGImage, width: CGFloat, band: Int, known: CGFloat, useCPU: Bool) -> HeaderCapture.Result? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        if useCPU { request.preferLocalCPU() }
+        do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { return nil }
+        let found = (request.results ?? []).compactMap { o -> WeChatHeaderLayout.Observation? in
+            let guesses = o.topCandidates(3).map(\.string)
+            return guesses.first.map { (o.boundingBox.minX * width, o.boundingBox.maxX * width, 1 - o.boundingBox.maxY, 1 - o.boundingBox.minY, $0, Array(guesses.dropFirst())) }
+        }
+        let title = WeChatHeaderLayout.read(found, width: width, known: known)
+        return (band, title.lines, title.others, title.listEnd)
     }
 
     func setWatching(_ on: Bool) {

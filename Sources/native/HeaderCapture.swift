@@ -45,49 +45,86 @@ enum WeChatHeaderLayout {
     }
 }
 
-/// After a system update Vision can spend a long time compiling its default model.
-/// Race only the first requested strip. While it is loading, read the *current*
-/// frame locally on the CPU. An expired completion can only mark the engine
-/// ready. There is no result cache here and a timeout never triggers a paste.
+/// Both Vision and its CPU path can pause during a system update. Bound the
+/// wait, not just the preferred engine. A late callback may make a reader
+/// available again, never publish pixels or a result from an expired frame.
 actor HeaderRecognition {
     static let shared = HeaderRecognition()
-    private enum State { case cold, loading, ready }
-    private var state = State.cold
-    private var first: CheckedContinuation<HeaderCapture.Result?, Never>?
-    private let grace: UInt64
-    init(grace: UInt64 = 750_000_000) { self.grace = grace }
+    typealias Read = @Sendable (Bool) async -> HeaderCapture.Result?
+    private struct Work {
+        let id: UUID
+        var reply: CheckedContinuation<HeaderCapture.Result?, Never>?
+    }
+    private var work: [Bool: Work] = [:]  // One in flight per device, even after a timeout.
+    private var started = false
+    private var missed = false
+    private var refresh: (@Sendable () async -> Void)?
+    private let grace, fallback: UInt64
 
-    var loading: Bool { state == .loading }
+    init(grace: UInt64 = 750_000_000, fallback: UInt64 = 1_150_000_000) {
+        self.grace = grace
+        self.fallback = fallback
+    }
 
-    func read(_ recognize: @escaping @Sendable (Bool) async -> HeaderCapture.Result?) async -> HeaderCapture.Result? {
+    var loading: Bool { work[false] != nil }
+
+    /// At most one preparation per launch, with the app's own label only.
+    func prepare(_ label: @escaping Read) async {
+        guard !started else { return }
+        started = true
+        _ = await attempt(false, label)
+    }
+
+    func read(_ recognize: @escaping Read) async -> HeaderCapture.Result? {
         guard !Task.isCancelled else { return nil }
-        if state != .cold { return await recognize(loading) }
-        state = .loading
-        let automatic: HeaderCapture.Result? = await withCheckedContinuation { reply in
-            first = reply
+        started = true
+        let automatic = await attempt(false, recognize)
+        guard !Task.isCancelled else { return nil }
+        if let automatic { missed = false; return automatic }
+        let local = await attempt(true, recognize)
+        guard !Task.isCancelled else { return nil }
+        missed = local == nil && !work.isEmpty
+        return local
+    }
+
+    /// The panel asks only when its entire observation round was unreadable.
+    /// Remember one request for a *fresh* capture, not a title or an image.
+    func retryWhenAvailable(_ action: @escaping @Sendable () async -> Void) async {
+        guard missed else { return }
+        if work.isEmpty {
+            missed = false
+            await action()
+        } else {
+            refresh = action
+        }
+    }
+
+    private func attempt(_ cpu: Bool, _ recognize: @escaping Read) async -> HeaderCapture.Result? {
+        guard work[cpu] == nil else { return nil }
+        let id = UUID()
+        return await withCheckedContinuation { reply in
+            work[cpu] = Work(id: id, reply: reply)
             Task.detached {
-                let result = await recognize(false)
-                await self.complete(result)
+                let result = await recognize(cpu)
+                await self.complete(cpu, result)
             }
             Task {
-                try? await Task.sleep(nanoseconds: grace)
-                resume(nil)
+                try? await Task.sleep(nanoseconds: cpu ? fallback : grace)
+                guard let current = work[cpu], current.id == id, let reply = current.reply else { return }
+                work[cpu]?.reply = nil
+                reply.resume(returning: nil)
             }
         }
-        guard !Task.isCancelled else { return nil }
-        if let automatic { return automatic }
-        return await recognize(true)
     }
 
-    private func complete(_ result: HeaderCapture.Result?) {
-        state = .ready
-        resume(result)
-    }
-
-    private func resume(_ result: HeaderCapture.Result?) {
-        let reply = first
-        first = nil
-        reply?.resume(returning: result)
+    private func complete(_ cpu: Bool, _ result: HeaderCapture.Result?) async {
+        let done = work.removeValue(forKey: cpu)
+        done?.reply?.resume(returning: result)
+        if let action = refresh {
+            missed = false
+            refresh = nil
+            await action()
+        }
     }
 }
 

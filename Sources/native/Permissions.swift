@@ -141,6 +141,7 @@ extension Controller {
             screenWhy = ""
             web.evaluateJavaScript("setCanRead(true)")
             tellPermissions()
+            if !wasGranted { prepareWeChatReader() }
             if !wasGranted && isWeChat && stuckOn { noteHeaderActivity(switching: true) }
             return
         }

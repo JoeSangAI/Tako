@@ -77,6 +77,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     var last: CFTimeInterval = 0
     var spill: CGFloat = 0
     var stopSource: DispatchSourceSignal?, collapseSource: DispatchSourceSignal?, reportSource: DispatchSourceSignal?
+    var readerPrepared = false, headerRecoveryIssued = false
     var headerBusy = false, headerDeferred = false, canCapture = false, captureAsked = false
     var screenTurn = false   // Screen Recording is the one next step (`askSwitch`): only then may the system be asked for it
     var headerRound = WeChatHeaderRound(), sentBand = 0
@@ -294,6 +295,9 @@ final class Controller: NSObject, NSApplicationDelegate {
             self?.noteArrival()
             if let other = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, other != NSRunningApplication.current { self?.lastApp = other }
             if let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == self.pid { self.sampleSkin() }
+            if (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == weChatBundle {
+                self?.prepareWeChatReader()
+            }
             let before = self?.headerClickAt
             self?.noteHeaderActivity(switching: true)   // a chat app coming forward may show another chat (a notification clicked, say)
             if let self, self.isWeChat, let before, before == self.headerClickAt,
