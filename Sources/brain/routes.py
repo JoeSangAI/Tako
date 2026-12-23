@@ -290,8 +290,9 @@ def serve(companion, token, port, agent_token=None):
                 return self.reply({**companion.open_now(), "ms": int((time.monotonic() - began) * 1000)})
             if url.path == "/attach" and body.get("username") and HAS_WECHAT:
                 chat = {"username": str(body["username"]), "name": str(body.get("name", ""))}
-                companion.submit(companion.pick(chat))
-                return self.reply({"ok": True})
+                generation = body.get("gen")
+                accepted = type(generation) is int and companion.submit(companion.pick(chat, panel_generation=generation)).result(timeout=5)
+                return self.reply({"ok": accepted})
             self.reply({"error": "bad_request"}, code=400)
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)

@@ -914,10 +914,14 @@ class Chats:
         if self.chat:
             self.saved[self.chat["username"]] = {"events": self.events, "chat": self.chat}
 
-    async def pick(self, chat):
+    async def pick(self, chat, *, panel_generation=None):
         """The owner picked a chat in the panel: it stays until a click in the chat app says otherwise, whatever the same header reads meanwhile (`_confirm`)."""
+        if panel_generation is not None and (panel_generation != self.generation or self.looking_since
+                                             or (self.window or {}).get("bundle") != WECHAT):
+            return False
         self.picked = chat["username"]
         await self.attach(chat)
+        return True
 
     async def attach(self, chat, greet_here=True):
         """Bind to one conversation. Nothing is read until the owner speaks."""

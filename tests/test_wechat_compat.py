@@ -121,6 +121,46 @@ class WeChatCompatibility(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([a.args[0] for a in count.call_args_list if a.args[0].startswith("wx.match.")],
                              ["wx.match.visible", "wx.match.unreadable", "wx.match.unreadable"])
 
+    async def test_only_the_current_panel_can_select_a_chat(self):
+        import http.client
+        import secrets
+        import routes
+
+        token = secrets.token_hex(16)
+        original = routes.ThreadingHTTPServer
+
+        def server(*args):
+            instance = original(*args)
+            self.addCleanup(instance.server_close)
+            self.addCleanup(instance.shutdown)
+            return instance
+
+        with patch.object(routes, "ThreadingHTTPServer", server):
+            port = routes.serve(self.tako, token, 0)
+
+        def choose(**fields):
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+            try:
+                body = {"username": "xiaolin", "name": "小林", **fields}
+                client.request("POST", "/attach?t=" + token, json.dumps(body))
+                return json.loads(client.getresponse().read())["ok"]
+            finally:
+                client.close()
+
+        with patch.object(routes, "HAS_WECHAT", True), patch.object(self.tako.greetings, "chat_lines_are_old", return_value=False):
+            before = self.tako.generation
+            self.assertFalse(await asyncio.to_thread(choose))
+            self.tako.looking(self.app, selection=True)
+            self.assertFalse(await asyncio.to_thread(choose, gen=before))
+            await self.tako.follow_header([], window_id="9")
+            current = self.tako.generation
+            self.assertNotEqual(before, current)
+            self.assertFalse(await asyncio.to_thread(choose, gen=before))
+            self.assertTrue(self.tako.snapshot()["unknown"])
+            self.assertTrue(await asyncio.to_thread(choose, gen=current))
+            self.assertEqual(self.tako.snapshot()["chat"], "小林")
+            self.assertFalse(await asyncio.to_thread(choose, gen=current))
+
     async def test_a_group_caption_can_name_the_panel_but_cannot_replace_a_fresh_paste_check(self):
         newer = "产品讨论组 (13)"
         self.tako.looking(self.app, seq=["panel", 2], selection=True)

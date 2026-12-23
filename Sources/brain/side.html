@@ -404,6 +404,7 @@ let closing;
 // window in front stay theirs.
 window.setOpen = function setOpen(next, how = {}) {
   if (next === opened) return;
+  if (!next) closePicker();
   opened = next;
   clearTimeout(closing);
   document.body.classList.toggle('open', next);
@@ -1086,6 +1087,7 @@ function restoreDraft(context, text, files, marks) {
   $('say').value = words; attachments = paths; points = marked; showAttached(); grow();
 }
 function show(s) {
+  if (s.looking || s.gen !== gen || s.wechat_picker === false) closePicker();
   // Transient OCR refreshes do not create a draft or move it to another chat.
   if (!s.looking) changeContext(s.key || ('window:' + s.gen));
   let switched = false;
@@ -1978,22 +1980,39 @@ window.sayFromKey = async (text, beside) => {
 };
 $('add').onclick = () => { native?.postMessage({ pickFiles: true, context: activeContext }); };
 $('fold').onclick = () => window.setOpen(false);
+let searching, searchRevision = 0;
+function closePicker() {
+  if (!$('picker').classList.contains('show')) return;
+  ++searchRevision;
+  clearTimeout(searching);
+  $('picker').classList.remove('show');
+  $('q').value = '';
+  $('hits').replaceChildren();
+}
 $('who').onclick = () => {
-  if (!document.body.classList.contains('wechat')) return;
-  $('picker').classList.toggle('show');
-  if ($('picker').classList.contains('show')) $('q').focus();
+  if (!document.body.classList.contains('wechat') || document.body.classList.contains('looking')) return;
+  if ($('picker').classList.contains('show')) return closePicker();
+  $('picker').classList.add('show');
+  $('q').focus();
 };
-let searching;
 $('q').oninput = () => {
   clearTimeout(searching);
+  $('hits').replaceChildren();
+  const rev = ++searchRevision, context = gen, q = $('q').value.trim();
+  if (!q) return;
+  const current = () => rev === searchRevision && context === gen && $('picker').classList.contains('show');
   searching = setTimeout(async () => {
-    const q = $('q').value.trim();
-    $('hits').replaceChildren();
-    if (!q) return;
-    (await api(`/chats?q=${encodeURIComponent(q)}`)).forEach((chat) => {
+    const chats = await api(`/chats?q=${encodeURIComponent(q)}`).catch(() => []);
+    if (!current() || !Array.isArray(chats)) return;
+    chats.forEach((chat) => {
       const b = document.createElement('button');
       b.textContent = chat.name;
-      b.onclick = async () => { await api('/attach', chat); $('picker').classList.remove('show'); $('q').value = ''; $('hits').replaceChildren(); };
+      b.onclick = async () => {
+        if (!current()) return;
+        closePicker();
+        await api('/attach', { username: chat.username, name: chat.name, gen: context });
+        window.tickSoon();
+      };
       $('hits').append(b);
     });
   }, 220);
@@ -2004,7 +2023,8 @@ todo.onclick = () => { hideHistory(); showTodos(!heldList.classList.contains('op
 addEventListener('pointerdown', (e) => { if (!e.target.closest('#todo, #held-list')) showTodos(false); });
 addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || !opened) return;
-  if (heldList.classList.contains('open')) showTodos(false);
+  if ($('picker').classList.contains('show')) closePicker();
+  else if (heldList.classList.contains('open')) showTodos(false);
   else if (document.body.classList.contains('history')) hideHistory(); else window.setOpen(false);
 });
 layout();
