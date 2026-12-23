@@ -53,6 +53,7 @@ extension Controller {
         if rect != current.frame {
             noteWindowMove(dx: rect.minX - current.frame.minX)
             target = (current.id, rect)
+            if rect.width != current.frame.width { headerWidthChanged() }
             noteAnswer(rect)
             moving = 20
             placeSide()
@@ -73,6 +74,8 @@ extension Controller {
 
     func windowGone() {
         let gone = target?.id
+        chatSkin = nil
+        headerResize?.cancel()
         log("window gone")
         lostID = gone
         lostBundle = bundle
@@ -126,7 +129,7 @@ extension Controller {
         appName = info[kCGWindowOwnerName as String] as? String ?? ""
         bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? appName
         neverStuck = false
-        if changed { sentBand = 0; headerUntil = 0; openChat = "" }
+        if changed { sentBand = 0; headerUntil = 0; openChat = ""; chatSkin = nil }
         placeSide()
         // Every stick is told afresh, even onto the window and title last told: meanwhile the brain may have left it for the desktop,
         // a recorded conversation or a restart, and a stick it never heard leaves the panel on that conversation and the chat open here unread.
@@ -158,7 +161,11 @@ extension Controller {
         }
         if let current = target {
             if let now = platforms.first(where: { $0.id == current.id }) {
-                if now.frame != current.frame { target = (current.id, now.frame); noteAnswer(now.frame); placeSide(); enchant.sync() }
+                if now.frame != current.frame {
+                    target = (current.id, now.frame)
+                    if now.frame.width != current.frame.width { headerWidthChanged() }
+                    noteAnswer(now.frame); placeSide(); enchant.sync()
+                }
                 keepAbove(target!, in: ordinary.compactMap { $0[kCGWindowNumber as String] as? Int })
             }
             return
@@ -197,6 +204,11 @@ extension Controller {
             // The panel left with the window (out of full screen, another Space): it comes back with it, still open.
             if sideOpen { side.orderFront(nil) }
             reportStuck(title: info[kCGWindowName as String] as? String ?? "")
+            if isWeChat {
+                sentBand = 0; headerUntil = 0; openChat = ""
+                listEnds[found.id] = nil
+                noteHeaderActivity(switching: true)
+            }
             sampleSkin()
             enchant.attach(contact: nil)
         }

@@ -121,6 +121,34 @@ class WeChatCompatibility(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([a.args[0] for a in count.call_args_list if a.args[0].startswith("wx.match.")],
                              ["wx.match.visible", "wx.match.unreadable", "wx.match.unreadable"])
 
+    async def test_a_group_caption_can_name_the_panel_but_cannot_replace_a_fresh_paste_check(self):
+        newer = "产品讨论组 (13)"
+        self.tako.looking(self.app, seq=["panel", 2], selection=True)
+        await self.tako.follow_header([newer], seq=["panel", 4], window_id="9")
+        await self.tako.follow_header([self.title], seq=["panel", 3], window_id="9")
+        self.assertEqual(self.tako.snapshot()["chat"], newer)
+        commands = []
+
+        async def native(command, **kwargs):
+            commands.append(command)
+            if command == "resolve":
+                return dict(self.window, ok=True, stuck=True)
+            if command == "bringForward":
+                return {"ok": True}
+            self.assertEqual(command, "titles")
+            return {"ok": False, "pictureUnavailable": True}
+
+        self.tako.native = native
+        result = await self.tako.fill(self.text, panel_generation=self.tako.generation)
+        self.assertFalse(result["attempted"])
+        self.assertEqual(result["stage"], "header_empty")
+        self.assertEqual(commands, ["resolve", "bringForward", "titles"])
+        self.assertFalse(self.tako.held)
+        self.tako.looking(self.app, seq=["panel", 5], selection=True)
+        await self.tako.follow_header([], seq=["panel", 6], window_id="9")
+        self.assertTrue(self.tako.snapshot()["unknown"])
+        self.assertNotEqual(self.tako.snapshot()["chat"], newer)
+
     async def test_reader_loading_recovers_only_the_current_window_without_a_handover(self):
         self.tako.looking(self.app, selection=True)
         with patch.object(self.tako.feedback, "count") as count:
@@ -395,6 +423,9 @@ class NativeCompatibility(unittest.TestCase):
         harness = r'''
 import Foundation
 import QuartzCore
+import ApplicationServices
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 @main struct Checks {
     static func main() async {
         let title = ["产品讨论组 (12)"]
@@ -421,6 +452,58 @@ import QuartzCore
         let above: WeChatHeaderLayout.Observation = (316, 427, 0, 12/62, "微信", [])
         let result = WeChatHeaderLayout.read([above, search, menu, chat], width: 758, known: 0)
         precondition(result.lines == title)
+        var icon = search; icon.text = "O 搜索"
+        var left = chat; left.text = "产品"; left.right = 348; left.others = ["产品组"]
+        var right = chat; right.text = "讨论组"; right.x = 350; right.right = 398
+        var count = chat; count.text = "(12)"; count.x = 405
+        let pieces = WeChatHeaderLayout.read([icon, right, left, count, menu], width: 758, known: 480)
+        precondition(pieces.lines == title && pieces.others.isEmpty && pieces.listEnd < left.x)
+        precondition(WeChatHeaderLayout.read([icon, count, menu], width: 758, known: 0).lines.isEmpty)
+        precondition(WeChatCaption.group(title[0]) == title[0])
+        precondition(WeChatCaption.group("产品讨论组（12）") == "产品讨论组（12）")
+        for excluded in ["微信", "微信 (3)", "WeChat (12)", "Weixin（3）", "聊天 (5)", "搜索", "(12)", "产品… (12)", "产品\n讨论组 (12)"] {
+            precondition(WeChatCaption.group(excluded) == nil)
+        }
+        let panel = CGRect(x: 0, y: 0, width: 758, height: 700)
+        let box = CGRect(x: 316, y: 19, width: 111, height: 15)
+        precondition(WeChatCaption.heading(box, in: panel))
+        precondition(!WeChatCaption.heading(box.offsetBy(dx: 0, dy: 45), in: panel))
+        precondition(!WeChatCaption.heading(box.offsetBy(dx: -300, dy: 0), in: panel))
+        // Exercise the actual pixel classifier with the dimensions of the
+        // Retina strip, including row padding, transparency and clipped corners.
+        let bitmap = CGContext(data: nil, width: 1516, height: 124, bitsPerComponent: 8, bytesPerRow: 1536 * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let all = CGRect(x: 0, y: 0, width: 1516, height: 124)
+        func rejectBlank() {
+            let empty = bitmap.makeImage()!
+            precondition(WindowPixels(empty)?.hasContent == false)
+            precondition(Skin(wechatHeader: empty) == nil)
+        }
+        bitmap.clear(all)
+        rejectBlank()
+        bitmap.setFillColor(gray: 0, alpha: 1)
+        bitmap.addPath(CGPath(roundedRect: all, cornerWidth: 20, cornerHeight: 20, transform: nil))
+        bitmap.fillPath()
+        rejectBlank()
+        bitmap.setFillColor(red: 0.03, green: 0.04, blue: 0.05, alpha: 1)
+        bitmap.fill(all)
+        bitmap.setFillColor(gray: 0.3, alpha: 1)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 1516, height: 2))
+        rejectBlank()
+        precondition(Skin(systemDark: false).paper == [255, 255, 255])
+        precondition(Skin(systemDark: true).dark)
+        for dark in [true, false] {
+            bitmap.clear(all)
+            bitmap.setFillColor(gray: dark ? 0.13 : 1, alpha: 1)
+            bitmap.fill(all.insetBy(dx: 26, dy: 0))
+            bitmap.setFillColor(gray: dark ? 1 : 0, alpha: 1)
+            bitmap.fill(CGRect(x: 632, y: 56, width: 222, height: 30))
+            let valid = bitmap.makeImage()!
+            precondition(WindowPixels(valid)?.hasContent == true)
+            let sampled = Skin(wechatHeader: valid)!
+            precondition(sampled.dark == dark && sampled.paper.min()! > 0)
+            if !dark { precondition(sampled.paper == [255, 255, 255]) }
+        }
         let a = WeChatHeaderRound.titleStamp((1, title, [], result.listEnd))
         let b = WeChatHeaderRound.titleStamp((2, title, ["小林"], result.listEnd))
         precondition(a != nil && a == b)
@@ -465,12 +548,13 @@ import QuartzCore
         precondition(WeChatDraft.ownsFocus(window: 9, focused: nil, first: 9))
         precondition(!WeChatDraft.ownsFocus(window: 9, focused: nil, first: 10))
         precondition(!WeChatDraft.ownsFocus(window: 9, focused: nil, first: nil))
-        let cached = HeaderCapture(reader: { _, width, _, _, _ in
-            (Int(width), title, [], 0)
+        let cached = HeaderCapture(reader: { _, width, _, edge, _ in
+            (Int(width), title, [], edge)
         }, front: { _ in true }, maxAge: 10)
-        let wide = await cached.read(windowID: 9, width: 800, listEnd: 0, frontPID: 1)
-        let narrow = await cached.read(windowID: 9, width: 758, listEnd: 0, frontPID: 1)
+        let wide = await cached.read(windowID: 9, width: 800, listEnd: 480, frontPID: 1)
+        let narrow = await cached.read(windowID: 9, width: 758, listEnd: 480, frontPID: 1)
         precondition(wide?.band == 800 && narrow?.band == 758)
+        precondition(wide?.listEnd == 480 && narrow?.listEnd == 0)
         actor Permission {
             var on = true
             var reads = 0
@@ -504,6 +588,17 @@ import QuartzCore
             func finish() { waiting?.resume(); waiting = nil }
             func started() -> Bool { waiting != nil }
         }
+        let beforeResize = FirstFrame()
+        let moved = HeaderCapture(reader: { _, width, _, _, _ in
+            if width == 800 { await beforeResize.delay() }
+            return (Int(width), width == 800 ? title : ["产品讨论组 (13)"], [], 0)
+        }, front: { _ in true })
+        let outdated = Task { await moved.read(windowID: 9, width: 800, listEnd: 480, frontPID: 1) }
+        while !(await beforeResize.started()) { await Task.yield() }
+        let updated = await moved.read(windowID: 9, width: 758, listEnd: 480, frontPID: 1)
+        await beforeResize.finish()
+        let stale = await outdated.value
+        precondition(stale == nil && updated?.lines == ["产品讨论组 (13)"])
         let slow = FirstFrame()
         let recognizer = HeaderRecognition(grace: 30_000_000)
         let delayed = await recognizer.read { cpu in
@@ -599,7 +694,8 @@ import QuartzCore
             script.write_text(harness)
             cache = os.environ.get("SWIFT_MODULECACHE_PATH") or str(root / "cache")
             subprocess.run(["swiftc", "-parse-as-library", "-module-cache-path", cache,
-                            "Sources/native/HeaderCapture.swift", str(script), "-o", str(binary)], cwd=scenes.ROOT, check=True)
+                            "Sources/native/HeaderCapture.swift", "Sources/native/WindowAppearance.swift",
+                            "Sources/native/WeChatCaption.swift", str(script), "-o", str(binary)], cwd=scenes.ROOT, check=True)
             subprocess.run([str(binary)], cwd=scenes.ROOT, check=True, timeout=20)
 
 

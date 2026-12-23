@@ -43,6 +43,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     var neverStuck = true, lostID: Int?, lostBundle = ""
     var cardWidth: CGFloat = 0
     var skinBusy = false, skinDirty = false, lastReported = ""
+    var chatSkin: (id: Int, pid: pid_t, at: CFTimeInterval, skin: Skin?)?
     var appearanceObservation: NSKeyValueObservation?
     var elements: [Int: [Element]] = [:]   // what could be pressed in each window, as of its last look
     var pendingReplacement: (id: String, window: Int, field: AXUIElement, before: String)?
@@ -88,8 +89,18 @@ final class Controller: NSObject, NSApplicationDelegate {
     var listEnds: [Int: CGFloat] = [:]        // per WeChat window, where its chat list ends, as of the last time its search box showed. A chat opened in a window of its own has no list,
                                               // and the main window's edge cut its whole title off as list
     var headerUntil: CFTimeInterval = 0
-    let headerCapture = HeaderCapture(reader: { id, width, previous, listEnd, pid in
-        await Controller.headerTitles(windowID: id, width: width, previous: previous, listEnd: listEnd, onlyFrontPid: pid)
+    var headerResize: DispatchWorkItem?
+    lazy var headerCapture = HeaderCapture(reader: { [weak self] id, width, previous, listEnd, pid in
+        let began = CACurrentMediaTime()
+        return await Controller.headerTitles(windowID: id, width: width, previous: previous, listEnd: listEnd, onlyFrontPid: pid) { [weak self] skin, frame in
+            guard let self, self.isWeChat, self.stuckOn, !self.desktopPanel, self.pid == pid,
+                  self.target?.id == id, self.target?.frame == frame, self.headerClickAt <= began,
+                  (self.chatSkin?.at ?? 0) <= began, self.canCapture,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            let changed = self.chatSkin?.id != id || self.chatSkin?.pid != pid || self.chatSkin?.skin != skin
+            self.chatSkin = (id, pid, began, skin)
+            if changed { self.sampleSkin() }
+        }
     }, front: { pid in
         await MainActor.run {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == pid && CGPreflightScreenCaptureAccess()
@@ -329,7 +340,11 @@ final class Controller: NSObject, NSApplicationDelegate {
             }
         }
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.sampleSkin() }
+            DispatchQueue.main.async {
+                self?.chatSkin = nil
+                self?.sampleSkin()
+                if self?.isWeChat == true { self?.noteHeaderActivity() }
+            }
         }
         pollCommands()
         entrusted.start()

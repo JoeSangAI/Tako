@@ -119,6 +119,8 @@ extension Controller {
         web?.evaluateJavaScript("setCanRead(false)")
         tellPermissions()
         if isWeChat, stuckOn, !desktopPanel, let id = target?.id {
+            chatSkin = nil
+            sampleSkin()
             headerClickAt = CACurrentMediaTime()
             headerLooking = false
             headerDue = 0

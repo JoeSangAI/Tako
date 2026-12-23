@@ -1287,11 +1287,13 @@ class Hands:
                     job.unplaced_wechat = ""
 
             reader_loading = False
+            picture_unavailable = False
 
             async def inspect():
-                nonlocal reader_loading
+                nonlocal reader_loading, picture_unavailable
                 seen = await self.native("titles", timeout=8, window=window)
                 reader_loading = seen.get("readerLoading") is True
+                picture_unavailable = seen.get("pictureUnavailable") is True
                 lines = [t for t in seen.get("lines") or [] if isinstance(t, str) and t.strip()]
                 alternatives = [t for t in seen.get("others") or [] if isinstance(t, str) and t.strip()]
                 match = bool(seen.get("ok", True) and lines and current() and
@@ -1299,6 +1301,10 @@ class Hands:
                 return lines, match
 
             lines, match = await inspect()
+            if picture_unavailable:
+                # The panel may have a system caption, but there is no
+                # independent visual proof for a paste. No search or retry.
+                return stopped("header_empty", "无法核对微信标题，未填入。")
             if reader_loading and not match:
                 return stopped("reader_loading", "系统正在准备文字识别，无法确认微信对话，未粘贴。请稍后再试。")
             if not match and current() and chat and not here and pending and not pending[1].get("go"):
@@ -1323,6 +1329,8 @@ class Hands:
                         return {"ok": False, "error": "这一步已取消。"}
                     await asyncio.sleep(delay)
                     lines, match = await inspect()
+                    if picture_unavailable:
+                        return stopped("header_empty", "无法核对微信标题，未填入。")
                     if reader_loading and not match:
                         return stopped("reader_loading", "系统正在准备文字识别，无法确认微信对话，未粘贴。请稍后再试。")
                     if match:

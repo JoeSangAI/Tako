@@ -10,7 +10,8 @@ enum WeChatHeaderLayout {
         let search = found.first { row in
             guard row.right < width * 0.6 else { return false }
             let label = row.text.filter { $0.isLetter || $0.isNumber }.lowercased()
-            return ["搜索", "搜尋", "search", "q搜索", "q搜尋", "qsearch"].contains(label)
+            let forms = ["搜索", "搜尋", "search"]
+            return forms.contains(label) || (["q", "o", "0"].contains(String(label.prefix(1))) && forms.contains(String(label.dropFirst())))
         }
         let edge = search?.right ?? (known < width ? known : 0)
         // Keep the top row only: the bottom of the strip can include part of a
@@ -29,13 +30,19 @@ enum WeChatHeaderLayout {
         let row = right.filter { ($0.top + $0.bottom) / 2 < first.bottom }.sorted { $0.x < $1.x }
         var title = [Observation]()
         for piece in row {
-            if piece.text.range(of: #"^\s*[(（]\s*\d{1,5}\s*[)）]\s*$"#, options: .regularExpression) != nil {
-                if let prior = title.last, piece.x >= prior.right - 2, piece.x - prior.right < 28 {
-                    title[title.count - 1].text += " " + piece.text
-                }
-                continue
+            let count = piece.text.range(of: #"^\s*[(（]\s*\d{1,5}\s*[)）]\s*$"#, options: .regularExpression) != nil
+            if var prior = title.last, piece.x >= prior.right - 2, piece.x - prior.right < (count ? 28 : 12),
+               prior.text.range(of: #"[(（]\s*\d+\s*[)）]\s*$"#, options: .regularExpression) == nil {
+                // Vision can split the name at a script change and the count
+                // into a third box. A fragment is never a second recipient.
+                let join = count || piece.x - prior.right >= 5 ? " " : ""
+                prior.text += join + piece.text
+                prior.right = piece.right
+                prior.others = []
+                title[title.count - 1] = prior
+            } else if !count {
+                title.append(piece)
             }
-            title.append(piece)
         }
         // The left edge of the title, when visible, is a safer boundary
         // than the end of the short placeholder inside a wide search field.
@@ -207,8 +214,9 @@ actor HeaderCapture {
     /// `notBefore`: a click at that moment may have changed the strip, so a read begun before it is no answer.
     func read(windowID: Int, width: CGFloat, listEnd: CGFloat, frontPID: pid_t, notBefore: CFTimeInterval = 0) async -> Result? {
         guard await front(frontPID) else { discard(); return nil }
-        let startedIn = revision
         let sameWindow = window == windowID && pid == frontPID && observedWidth == width
+        if !sameWindow { discard() }
+        let startedIn = revision
         if sameWindow, let cached, at >= notBefore, CACurrentMediaTime() - at < maxAge { return cached }
         if sameWindow, let inFlight, inFlightAt >= notBefore {
             let found = await inFlight.value
@@ -217,14 +225,15 @@ actor HeaderCapture {
         // No title is not proof. Give OCR a fresh try even if the pixels did not change.
         let prior = sameWindow && cached?.lines.isEmpty == false ? cached : nil
         let reader = reader, front = front
+        let resized = window == windowID && pid == frontPID && observedWidth != width
+        let boundary = resized ? 0 : prior?.listEnd ?? listEnd
         let task = Task {
-            let found = await reader(windowID, width, prior?.band ?? 0, prior?.listEnd ?? listEnd, frontPID)
+            let found = await reader(windowID, width, prior?.band ?? 0, boundary, frontPID)
             guard let found, !Task.isCancelled, await front(frontPID) else { return nil as Result? }
             if let prior, found.band == prior.band { return (found.band, prior.lines, prior.others, found.listEnd) }
             return found
         }
         let started = CACurrentMediaTime()
-        if !sameWindow { cached = nil; at = 0 }
         window = windowID; pid = frontPID; observedWidth = width; inFlight = task; inFlightAt = started
         let result = await task.value
         guard revision == startedIn else { return nil }

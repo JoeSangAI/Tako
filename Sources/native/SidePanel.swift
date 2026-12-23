@@ -334,7 +334,16 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
                 if enchant.panel.isVisible { enchant.panel.order(.above, relativeTo: side.windowNumber) }
                 gooPanel.order(.above, relativeTo: enchant.panel.isVisible ? enchant.panel.windowNumber : side.windowNumber)
                 // Opened by itself, the window it sits beside moves only once the owner's hands have been still for 3 seconds.
-                if !desktopPanel { if quietly { makeRoomWhenStill() } else { makeRoom(animated: true) }; sampleSkin() }
+                if !desktopPanel {
+                    if quietly { makeRoomWhenStill() } else { makeRoom(animated: true) }
+                    sampleSkin()
+                    // Opening the panel is another opportunity to recover a
+                    // missing header, even if the window did not need resizing.
+                    if !quietly, isWeChat, openChat.isEmpty, !headerLooking, !headerBusy {
+                        headerUntil = 0
+                        noteHeaderActivity()
+                    }
+                }
             } else {
                 if goo.mode == .open { goo.mode = .attached }
                 if !desktopPanel { moveBack() }

@@ -79,39 +79,44 @@ enum Hands {
         }
     }
 
-    /// One colour everywhere: what a screenshot of some windows comes back as, with no error.
     static func flat(_ image: CGImage) -> Bool {
-        guard let data = image.dataProvider?.data as Data?, let first = data.first else { return true }
-        // Alpha and padding repeat one value in any picture, so look at every byte but stop at the first that differs enough.
-        var other: UInt8? = nil
-        for byte in data where byte != first {
-            if let seen = other, seen != byte { return false }
-            other = byte
-        }
-        return true
+        WindowPixels(image)?.hasContent != true
     }
 
-    /// The same area through a short stream. A one-off screenshot of WeChat's main window can come back one flat colour,
-    /// at any size and in any pixel format, and nothing reports it; a display stream narrowed to these windows does show it.
-    /// BGRA because the default 4:2:0 frame cannot be made at an odd output size. The first frames show the whole display, so only a
-    /// frame newer than the narrowing counts. `area` is in the display's coordinates.
+    /// One short stream, scoped to the requested windows even during startup.
+    /// A static window may supply its only complete frame during the filter
+    /// update itself. Mark the start of the request, not its completion.
     static func streamed(display: SCDisplay, windows: [SCWindow], area: CGRect, scale: CGFloat) async -> CGImage? {
+        guard !windows.isEmpty, area.width > 0, area.height > 0, !Task.isCancelled else { return nil }
         final class Frames: NSObject, SCStreamOutput {
             let context = CIContext()
             let lock = NSLock()
-            var latest: (CGImage, CMTime)?
+            var latest: CGImage?
+            var cutoff: CMTime = .invalid
+            func begin() {
+                lock.lock()
+                latest = nil
+                cutoff = CMClockGetTime(CMClockGetHostTimeClock())
+                lock.unlock()
+            }
             func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
                 guard type == .screen, buffer.isValid,
                       let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
                       let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
                       let pixel = CMSampleBufferGetImageBuffer(buffer) else { return }
+                let timestamp = CMSampleBufferGetPresentationTimeStamp(buffer)
+                guard timestamp.isNumeric else { return }
+                lock.lock()
+                let fresh = cutoff.isValid && CMTimeCompare(timestamp, cutoff) >= 0
+                lock.unlock()
+                guard fresh else { return }
                 let picture = CIImage(cvPixelBuffer: pixel)
                 guard let image = context.createCGImage(picture, from: picture.extent) else { return }
                 lock.lock()
-                latest = (image, CMSampleBufferGetPresentationTimeStamp(buffer))
+                if CMTimeCompare(timestamp, cutoff) >= 0 { latest = image }
                 lock.unlock()
             }
-            func take() -> (CGImage, CMTime)? {
+            func take() -> CGImage? {
                 lock.lock()
                 defer { lock.unlock() }
                 let value = latest
@@ -128,20 +133,27 @@ enum Hands {
         config.capturesAudio = false
         config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
         let frames = Frames()
-        let stream = SCStream(filter: SCContentFilter(display: display, excludingApplications: [], exceptingWindows: []), configuration: config, delegate: nil)
+        func targetOnly() -> SCContentFilter { SCContentFilter(display: display, including: windows) }
+        let stream = SCStream(filter: targetOnly(), configuration: config, delegate: nil)
         do {
             try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: DispatchQueue(label: "tako.streamed"))
             try await stream.startCapture()
-            try await Task.sleep(nanoseconds: 50_000_000)
-            try await stream.updateContentFilter(SCContentFilter(display: display, including: windows))
-            let narrowed = CMClockGetTime(CMClockGetHostTimeClock())
+            try await Task.sleep(nanoseconds: 100_000_000)
             var result: CGImage?
-            for _ in 0..<20 {
-                try await Task.sleep(nanoseconds: 100_000_000)
-                if let (image, at) = frames.take(), CMTimeCompare(at, narrowed) >= 0, !flat(image) {
-                    result = image
-                    break
+            // Ask for one more complete frame after the compositor settles
+            // if the first filter refresh gave only a transition or no frame.
+            for waits in [6, 8] {
+                try Task.checkCancellation()
+                frames.begin()
+                try await stream.updateContentFilter(targetOnly())
+                for _ in 0..<waits {
+                    try await Task.sleep(nanoseconds: 75_000_000)
+                    if let image = frames.take(), image.width == config.width, image.height == config.height, !flat(image) {
+                        result = image
+                        break
+                    }
                 }
+                if result != nil { break }
             }
             try? await stream.stopCapture()
             return result
@@ -152,12 +164,16 @@ enum Hands {
     }
 
     /// A screenshot of this area of an on-screen window, by the stream when the plain one comes back flat.
-    static func seen(_ window: SCWindow, in content: SCShareableContent, source: CGRect, scale: CGFloat, plain: CGImage?) async -> CGImage? {
-        if let plain, !flat(plain) { return plain }
+    static func seen(_ window: SCWindow, in content: SCShareableContent, source: CGRect, scale: CGFloat, plain: CGImage?,
+                     requireContent: Bool = false) async -> CGImage? {
+        if let plain, plain.width == Int(source.width * scale), plain.height == Int(source.height * scale), !flat(plain) { return plain }
+        // A genuinely empty editor can be a valid before-image. A blank
+        // title strip is never evidence of a conversation or its appearance.
+        let fallback = requireContent ? nil : plain
         guard window.isOnScreen,
-              let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: window.frame.midX, y: window.frame.midY)) }) else { return plain }
+              let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: window.frame.midX, y: window.frame.midY)) }) else { return fallback }
         let area = source.offsetBy(dx: window.frame.minX - display.frame.minX, dy: window.frame.minY - display.frame.minY)
-        return await streamed(display: display, windows: [window], area: area, scale: scale) ?? plain
+        return await streamed(display: display, windows: [window], area: area, scale: scale) ?? fallback
     }
 
     /// The window as it looks with its own menus and pop-ups, which are separate windows; other apps don't get in the picture.
@@ -663,6 +679,10 @@ extension Controller {
         // The reader's second guesses too: the fill decides which chat is open the same way the panel follows it.
         if win.isWeChat, found == nil, await HeaderRecognition.shared.preparing {
             return ["ok": false, "readerLoading": true, "lines": [String](), "others": [String]()]
+        }
+        if win.isWeChat, found == nil, isFront(win),
+           WeChatCaption.windowInfo(pid: win.pid, windowID: win.id, frame: win.frame)?.hidden == true {
+            return ["ok": false, "pictureUnavailable": true, "lines": [String](), "others": [String]()]
         }
         return ["ok": found != nil, "lines": found?.lines ?? [], "others": found?.others ?? []]
     }
@@ -1391,10 +1411,27 @@ extension Controller {
 
     // MARK: the panel takes after the window
 
-    /// Reads the window's own material off its picture: paper, title bar, dark or light. Pixels stay in this function.
+    func applySkin(_ skin: Skin) {
+        goo.onDark = skin.dark
+        barHeight = skin.barHeight
+        let color: ([Int]) -> String = { "[\($0[0]),\($0[1]),\($0[2])]" }
+        web.evaluateJavaScript("setSkin({paper:\(color(skin.paper)),bar:\(color(skin.bar)),dark:\(skin.dark),barHeight:\(Int(skin.barHeight)),corner:11})")
+    }
+
     func sampleSkin() {
-        guard sideOpen, !desktopPanel else { return }
-        guard let current = target, goo.mode == .attached || goo.mode == .open, CGPreflightScreenCaptureAccess() else { return }
+        guard sideOpen, !desktopPanel, let current = target, stuckOn else { return }
+        let system = Skin(systemDark: NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        guard CGPreflightScreenCaptureAccess() else { applySkin(system); return }
+        // A single top strip supplies both WeChat's title and its appearance.
+        // Never take a second, full-chat screenshot just to colour the panel.
+        if isWeChat {
+            if let chatSkin, chatSkin.id == current.id, chatSkin.pid == pid {
+                applySkin(chatSkin.skin ?? system)
+            } else {
+                applySkin(system)
+            }
+            return
+        }
         if skinBusy { skinDirty = true; return }
         // Just resized for the panel: its picture may not have caught up yet.
         let settling = 0.5 - (CACurrentMediaTime() - ownMoveAt)
@@ -1410,74 +1447,11 @@ extension Controller {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.skinBusy = false
-                if self.skinDirty { self.skinDirty = false; self.sampleSkin() }
-                guard self.sideOpen, !self.desktopPanel, self.target?.id == id, let skin else { return }
-                self.goo.onDark = skin.dark
-                self.barHeight = skin.barHeight
-                let color: ([Int]) -> String = { "[\($0[0]),\($0[1]),\($0[2])]" }
-                self.web.evaluateJavaScript("setSkin({paper:\(color(skin.paper)),bar:\(color(skin.bar)),dark:\(skin.dark),barHeight:\(Int(skin.barHeight)),corner:11})")
+                if self.skinDirty { self.skinDirty = false; self.sampleSkin(); return }
+                guard self.sideOpen, !self.desktopPanel, self.target?.id == id, !self.isWeChat else { return }
+                guard self.target?.frame.size == size else { self.sampleSkin(); return }
+                self.applySkin(skin ?? system)
             }
         }
-    }
-}
-
-struct Skin {
-    var paper: [Int], bar: [Int], dark: Bool, barHeight: CGFloat
-
-    init?(image: CGImage, height: CGFloat) {
-        let w = image.width, h = image.height
-        guard w > 40, h > 40, let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        guard let raw = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
-        // Row 0 of the bitmap is the top of the picture: this context stores rows top-down.
-        func pixel(_ x: Int, _ y: Int) -> [Int] {
-            let at = (y * w + x) * 4
-            return [Int(raw[at]), Int(raw[at + 1]), Int(raw[at + 2])]
-        }
-        /// The commonest colour in a run of pixels, near enough.
-        func commonest(_ points: [(Int, Int)]) -> [Int] {
-            var counts: [Int: (Int, [Int])] = [:]
-            for (x, y) in points {
-                let c = pixel(x, y)
-                let key = (c[0] / 6) << 16 | (c[1] / 6) << 8 | (c[2] / 6)
-                counts[key] = ((counts[key]?.0 ?? 0) + 1, c)
-            }
-            return counts.values.max { $0.0 < $1.0 }?.1 ?? [250, 250, 250]
-        }
-        func far(_ a: [Int], _ b: [Int]) -> Bool { abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) > 15 }
-        // Only the far right of the window: that is what the panel will sit against.
-        let columns = Array(stride(from: w * 3 / 4, to: w - 8, by: max(1, w / 120)))
-        let barRow = max(4, Int(CGFloat(h) * 8 / height))
-        let top = commonest(columns.map { ($0, barRow) })
-        // The title bar ends where the row's commonest colour stops being the bar's.
-        var end = 0
-        for y in stride(from: barRow, to: min(h, Int(CGFloat(h) * 96 / height)), by: 1) {
-            if far(commonest(columns.map { ($0, y) }), top) { end = y; break }
-        }
-        let measured = CGFloat(end) * height / CGFloat(h)
-        barHeight = measured >= 30 ? min(88, measured) : 52
-        var body: [(Int, Int)] = []
-        for x in stride(from: w - 2 - w / 40, to: w - 2, by: 1) {
-            for y in stride(from: h / 5, to: h - 8, by: max(1, h / 60)) { body.append((x, y)) }
-        }
-        paper = Skin.calm(commonest(body))
-        bar = Skin.calm(top)
-        let light = (paper[0] * 299 + paper[1] * 587 + paper[2] * 114) / 1000
-        dark = light < 120
-        // Dark paper must stay readable: the panel never goes as bright as mid-grey on a dark window, or the reverse.
-        if !dark && light < 200 { paper = [244, 244, 243]; bar = paper }
-        if dark && light > 70 { paper = [38, 38, 40]; bar = paper }
-        // A bar much lighter or darker than the paper (Docker's blue) would lose the text on it.
-        let barLight = (bar[0] * 299 + bar[1] * 587 + bar[2] * 114) / 1000
-        if abs(barLight - (paper[0] * 299 + paper[1] * 587 + paper[2] * 114) / 1000) > 28 { bar = paper }
-    }
-
-    /// A panel can take a window's greys and soft tints, not its loud colours.
-    static func calm(_ c: [Int]) -> [Int] {
-        let high = c.max() ?? 0, low = c.min() ?? 0
-        guard high - low > 26 else { return c }
-        let grey = (c[0] + c[1] + c[2]) / 3
-        return c.map { grey + ($0 - grey) * 2 / 10 }
     }
 }

@@ -1113,7 +1113,13 @@ function show(s) {
   document.body.dataset.wechat = inWeChat ? 'yes' : 'no';
   document.body.classList.toggle('looking', !!s.looking);
   const appName = s.app || '聊天';
-  setText($('who'), s.looking ? '正在看…' : s.wechat_preparing ? '系统正在准备文字识别，稍后自动重读微信标题' : s.wechat_lost ? '微信记录暂时读不到，先按窗口标题识别' : s.unknown ? (pickable ? '没认出微信里开着哪段对话，点这里选' : `没认出${appName}里开着哪段对话，照常说就行`) : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
+  const heading = s.looking ? '正在看…' : s.wechat_preparing ? '正在准备文字识别…'
+    : s.unknown && pickable ? '未识别对话，点这里选'
+    : s.unknown && inWeChat ? '未识别微信对话'
+    : s.unknown ? `没认出${appName}里开着哪段对话，照常说就行`
+    : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话';
+  setText($('who'), heading);
+  $('who').title = s.wechat_lost ? '微信记录暂时读不到，先按窗口标题识别' : pickable ? '换一段对话' : heading;
   shownKey = s.looking ? '' : s.key || '';
   const ear = s.listening !== null && s.listening !== undefined;
   $('tick').classList.toggle('ear', ear);

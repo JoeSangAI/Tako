@@ -8,8 +8,8 @@ import QuartzCore
 extension Controller {
     // MARK: which conversation is open
     //
-    // WeChat exposes nothing through Accessibility, so the only thing read is the top strip of its
-    // window, on this Mac, and only the title in it leaves this function. The chat itself is never captured
+    // Read the top strip locally. A version that exposes a group heading through
+    // Accessibility can supply that heading if the strip cannot be seen. The chat itself is never captured
     // unless the owner asks it to look.
     //
     // Which chat is open has one answer, the brain's (`Chats._confirm`), for the panel, a fill's check and the promises compared here.
@@ -59,6 +59,23 @@ extension Controller {
     var pointerOnTarget: Bool {
         guard let id = target?.id else { return false }
         return NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == id
+    }
+
+    // Opening the panel can move the list divider over the new title.
+    // Let the animation finish, then look once without simulating a selection.
+    func headerWidthChanged() {
+        guard isWeChat, let current = target else { return }
+        listEnds[current.id] = nil
+        headerResize?.cancel()
+        let stamp = headerClickAt
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.target?.id == current.id, self.target?.frame.width == current.frame.width,
+                  self.isWeChat, self.stuckOn, !self.desktopPanel, self.headerClickAt == stamp else { return }
+            self.headerUntil = 0
+            self.noteHeaderActivity()
+        }
+        headerResize = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
     }
 
     func scheduleHeaderRead(after delay: Double) {
@@ -135,8 +152,15 @@ extension Controller {
         let id = current.id, width = current.frame.width, listEnd = listEnds[current.id] ?? 0, frontPID = pid
         let capture = headerCapture, began = CACurrentMediaTime(), clickAt = headerClickAt, late = headerLate
         Task.detached { [weak self] in
-            // Two confirmations must come from two frames, not two uses of the 600ms cache.
-            let titles = await capture.read(windowID: id, width: width, listEnd: listEnd, frontPID: frontPID, notBefore: max(began, clickAt))
+            // A hidden window can still have a readable title. Ask for it
+            // first, without waiting for a blank picture or a second stream.
+            // Keep these labels out of the shared capture used by fillChat.
+            let direct = WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame, hiddenOnly: true)
+            let read = direct == nil ? await capture.read(windowID: id, width: width, listEnd: listEnd,
+                                                          frontPID: frontPID, notBefore: max(began, clickAt)) : nil
+            let caption = direct ?? (read?.lines.isEmpty != false && !Task.isCancelled
+                ? WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame) : nil)
+            let titles: HeaderCapture.Result? = caption.map { (0, [$0], [], listEnd) } ?? read
             let preparing = await HeaderRecognition.shared.preparing
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -156,17 +180,24 @@ extension Controller {
                     if self.headerLooking, self.target?.id == id { self.headerLooking = false; self.tellChat(["titles": NSNull(), "left": true]) }
                     return
                 }
+                guard self.target?.frame == current.frame else { self.headerWidthChanged(); return }
+                if direct != nil, self.chatSkin?.skin != nil {
+                    self.chatSkin = (id, frontPID, began, nil)
+                    self.sampleSkin()
+                }
                 if let titles, titles.listEnd > 0 { self.listEnds[id] = titles.listEnd }
                 let band = WeChatHeaderRound.titleStamp(titles)
                 let decision = self.headerRound.observe(band: band, sent: self.sentBand, waiting: self.headerLooking,
                                                         elapsed: now - clickAt, duration: now - began)
                 if decision.send {
+                    // Local diagnostics only. Neither pixels nor any title text.
+                    let source = caption != nil ? "caption" : band != nil ? "image" : preparing ? "loading" : read == nil ? "unavailable" : "empty"
                     let rows = decision.unreadable ? [] : titles.map { $0.lines + $0.others } ?? []
                     self.sentBand = decision.unreadable ? 0 : band ?? 0
                     if decision.settled { self.headerLooking = false }
                     self.tellChat(["titles": rows, "settled": decision.settled, "windowID": String(id),
                                    "readerLoading": decision.unreadable && preparing],
-                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0)")
+                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0) source=\(source)")
                 }
                 if let delay = decision.delay { self.scheduleHeaderRead(after: delay) }
                 if decision.unreadable {
@@ -227,7 +258,8 @@ extension Controller {
         return bitmap.cgImage
     }
 
-    static func headerTitles(windowID: Int, width: CGFloat, previous: Int, listEnd known: CGFloat, onlyFrontPid: pid_t? = nil) async -> (band: Int, lines: [String], others: [String], listEnd: CGFloat)? {
+    static func headerTitles(windowID: Int, width: CGFloat, previous: Int, listEnd known: CGFloat, onlyFrontPid: pid_t? = nil,
+                             appearance: (@MainActor (Skin?, CGRect) -> Void)? = nil) async -> HeaderCapture.Result? {
         do {
             guard CGPreflightScreenCaptureAccess() else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
@@ -236,19 +268,22 @@ extension Controller {
                   window.owningApplication?.bundleIdentifier == weChatBundle,
                   onlyFrontPid == nil || window.owningApplication?.processID == onlyFrontPid else { return nil }
             // The app may have resized between the event and the capture.
-            let width = window.frame.width > 0 ? window.frame.width : width
-            guard width > 0, window.frame.height >= 62 else { return nil }
+            guard width > 0, window.frame.width == width, window.frame.height >= 62 else { return nil }
             let config = SCStreamConfiguration()
             config.sourceRect = CGRect(x: 0, y: 0, width: width, height: 62)
             config.width = Int(width * 2)
             config.height = 124
+            config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = false
             // A WeChat window closed or hidden mid-read never answers; waiting on it left every later read "busy" until a restart.
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
             let plain = await Hands.shot(SCContentFilter(desktopIndependentWindow: window), config)
             // WeChat's window can screenshot as one flat colour; the stream still shows it.
-            guard let image = await Hands.seen(window, in: content, source: config.sourceRect, scale: 2, plain: plain) else { return nil }
+            let image = await Hands.seen(window, in: content, source: config.sourceRect, scale: 2, plain: plain, requireContent: true)
+            guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
+            if let appearance { await appearance(image.flatMap { Skin(wechatHeader: $0) }, window.frame) }
+            guard let image else { return nil }
             return try await readHeaderImage(image, width: width, previous: previous, known: known)
         } catch {
             return nil
