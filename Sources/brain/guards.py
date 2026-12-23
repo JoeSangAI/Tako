@@ -64,11 +64,24 @@ def handover_health(rows, since):
             streak = streak + 1 if row.get("stage") == "hand_moving" and row.get("queued") else 0
             if streak == 3:
                 totals["repeated_waits"] = totals.get("repeated_waits", 0) + 1
-            if not any(row.get(k) for k in ("attempted", "queued", "verified", "uncertain")):
+            before = not any(row.get(k) for k in ("attempted", "queued", "verified", "uncertain"))
+            if before:
                 totals["stopped_before_paste"] = totals.get("stopped_before_paste", 0) + 1
+                elapsed = row.get("elapsed_ms")
+                if (row.get("stage") == "other" and row.get("proof") and
+                        type(elapsed) in (int, float) and elapsed >= 8000):
+                    totals["unclassified_waits"] = totals.get("unclassified_waits", 0) + 1
+            button = row.get("button") is True
+            waits = row.get("waits", 0)
+            bad_wait = button and (type(waits) is not int or not 0 <= waits <= 2)
+            if button:
+                for key, yes in (("panel_requests", True), ("panel_verified", row.get("verified")),
+                                 ("panel_prevented", before), ("waits_recovered", waits and row.get("verified"))):
+                    if yes:
+                        totals[key] = totals.get(key, 0) + 1
             totals["attempts"] += int(bool(row.get("attempted")))
             totals["unverified"] += int(bool(row.get("uncertain")))
-            if ((row.get("attempted") and row.get("queued")) or
+            if (bad_wait or (row.get("queued") and (button or row.get("attempted") or row.get("uncertain") or row.get("verified"))) or
                     (row.get("verified") and (row.get("uncertain") or not row.get("proof")))):
                 totals["violations"] += 1
         elif row.get("kind") == "scene" and row.get("app") == WECHAT:

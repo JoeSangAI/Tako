@@ -67,6 +67,7 @@ actor HeaderRecognition {
     }
 
     var loading: Bool { work[false] != nil }
+    var preparing: Bool { missed && !work.isEmpty }
 
     /// At most one preparation per launch, with the app's own label only.
     func prepare(_ label: @escaping Read) async {
@@ -230,6 +231,40 @@ actor HeaderCapture {
         // Kept as of when it began: what the window showed then, not when the reading finished.
         if window == windowID, pid == frontPID, inFlightAt == started { cached = result; at = started; inFlight = nil }
         return result
+    }
+}
+
+/// A passive hover can delay taking the pointer. It cannot change keyboard focus
+/// on its own. A press, drag, wheel, modifier or keystroke invalidates the entire
+/// operation, including a pending paste after the original composer click.
+struct WeChatInput {
+    let motionAge: TimeInterval
+    let actionAge: TimeInterval
+    let held: Bool
+
+    func interrupted(elapsed: TimeInterval) -> Bool {
+        held || !elapsed.isFinite || elapsed < 0 || !(actionAge > elapsed)
+    }
+
+    func canClick(elapsed: TimeInterval) -> Bool {
+        !interrupted(elapsed: elapsed) && motionAge >= 0.18
+    }
+
+    static func acceptsPress(age: TimeInterval) -> Bool {
+        age.isFinite && age >= 0 && age < 5
+    }
+
+    // Only a fixed compatibility family may leave the native process.
+    static func clientSeries(_ version: String?) -> String? {
+        guard let parts = version?.split(separator: ".", omittingEmptySubsequences: false),
+              parts.count >= 2, let major = Int(parts[0]), let minor = Int(parts[1]), minor >= 0 else { return nil }
+        switch (major, minor) {
+        case (3, _): return "v3"
+        case (4, 0): return "v40"
+        case (4, 1): return "v41"
+        case (4, 2): return "v42"
+        default: return major >= 4 ? "newer" : nil
+        }
     }
 }
 

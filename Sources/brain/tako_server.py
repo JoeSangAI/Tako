@@ -111,6 +111,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
         self.picked = ""        # the chat the owner last picked in the panel (`pick`): the only one a header read without a click leaves in place
         self.looking_since = 0  # a chat app said its chat may be changing, and what it reads hasn't come yet: nothing goes under the chat before
         self.visible_selection = True  # title-only sessions cannot join a different selection, even with an identical title
+        self.measuring_selection = False  # only an actual selection, never a refresh of the same view
         self.header_seq = ("", 0)  # the newest read the app sent: older ones arriving late are let go
         self.read_early = {}    # a chat app's read that came before the brain heard it was stuck there
         self.wanted_titles = None
@@ -247,6 +248,7 @@ class Companion(Chats, Turns, Hands, Lectures, Agents):
                 "greeting": (self.chat or {}).get("greeting", ""),
                 "bundle": (self.window or {}).get("bundle", ""),
                 "wechat_lost": WECHAT_LOST and window.get("bundle") == WECHAT,
+                "wechat_preparing": self.wechat_preparing(),
                 "wechat_picker": HAS_WECHAT,
                 "held_here": here,
                 "partial": partial, "steps": job.steps if job else [], "busy": busy,

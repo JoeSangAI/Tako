@@ -280,7 +280,8 @@ def serve(companion, token, port, agent_token=None):
                     work = companion.submit(companion.follow_dingtalk(body["chat"][:80], seq))
                 elif isinstance(body.get("titles"), list):
                     work = companion.submit(companion.follow_header([str(t) for t in body["titles"]][:12], seq,
-                                            body.get("settled", True) is not False, str(body.get("windowID") or "")))
+                                            body.get("settled", True) is not False, str(body.get("windowID") or ""),
+                                            reader_loading=body.get("readerLoading") is True))
                 else:
                     return self.reply({"ok": True})
                 with contextlib.suppress(Exception):

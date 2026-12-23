@@ -137,6 +137,7 @@ extension Controller {
         Task.detached { [weak self] in
             // Two confirmations must come from two frames, not two uses of the 600ms cache.
             let titles = await capture.read(windowID: id, width: width, listEnd: listEnd, frontPID: frontPID, notBefore: max(began, clickAt))
+            let preparing = await HeaderRecognition.shared.preparing
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.headerBusy = false
@@ -163,7 +164,8 @@ extension Controller {
                     let rows = decision.unreadable ? [] : titles.map { $0.lines + $0.others } ?? []
                     self.sentBand = decision.unreadable ? 0 : band ?? 0
                     if decision.settled { self.headerLooking = false }
-                    self.tellChat(["titles": rows, "settled": decision.settled, "windowID": String(id)],
+                    self.tellChat(["titles": rows, "settled": decision.settled, "windowID": String(id),
+                                   "readerLoading": decision.unreadable && preparing],
                                   timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0)")
                 }
                 if let delay = decision.delay { self.scheduleHeaderRead(after: delay) }
@@ -184,7 +186,7 @@ extension Controller {
                 await MainActor.run { [weak self] in
                     guard let self, self.headerClickAt == clickAt, self.target?.id == window,
                           self.isWeChat, !self.desktopPanel, self.stuckOn, self.pid == frontPID,
-                          self.openChat.isEmpty, self.canCapture, CGPreflightScreenCaptureAccess(),
+                          self.sentBand == 0, self.canCapture, CGPreflightScreenCaptureAccess(),
                           NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
                     self.headerClickAt = CACurrentMediaTime()
                     self.headerUntil = self.headerClickAt + WeChatHeaderRound.limit

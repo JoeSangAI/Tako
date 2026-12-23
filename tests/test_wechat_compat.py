@@ -1,5 +1,6 @@
 """Mac WeChat regressions. Reuse the isolated brain and public cases from test_turns and wechat_fill.swift."""
 import asyncio
+import json
 import os
 import pathlib
 import shutil
@@ -47,6 +48,172 @@ class WeChatCompatibility(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["targetChanged"])
         self.assertFalse(result["attempted"])
         self.assertEqual(calls, [])
+
+    async def test_panel_wait_has_a_reason_and_a_bound_even_when_the_pointer_never_settles(self):
+        # The local receipt took 9175 ms (8473 ms after the header match),
+        # reached no paste and used to lose the final reason as "other".
+        details = []
+        async def native(command, **args):
+            if command == "resolve":
+                return dict(self.window, ok=True, stuck=True)
+            if command == "bringForward":
+                return {"ok": True}
+            if command == "titles":
+                return {"ok": True, "lines": [self.title]}
+            self.assertEqual(command, "fill")
+            details.append(args)
+            return {"ok": False, "needsFront": True, "attempted": False,
+                    "why": "hand_moving", "error": "微信在前台但用户的手一直在动"}
+        self.tako.native = native
+        with patch("hands.note_metric") as note, patch.object(self.tako.feedback, "handover") as counted:
+            result = await self.tako.fill(self.text, panel_generation=self.tako.generation)
+        counted.assert_called_once()
+        self.assertEqual(counted.call_args.args[:4], ("panel", "hand_moving", "stopped", "text"))
+        self.assertEqual(counted.call_args.kwargs["waits"], 2)
+        self.assertGreaterEqual(counted.call_args.args[4], counted.call_args.kwargs["native"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result.get("stage"), "hand_moving")
+        self.assertFalse(result["attempted"])
+        self.assertFalse(result.get("needsFront"))
+        self.assertFalse(self.tako.held)
+        self.assertLessEqual(len(details), 2)
+        self.assertTrue(details[0].get("panelStarted"))
+        self.assertTrue(all(c["panelStarted"] == details[0]["panelStarted"] for c in details))
+        receipts = [c.kwargs for c in note.call_args_list if c.kwargs["kind"] == "wechat_fill"]
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["stage"], "hand_moving")
+        self.assertEqual(receipts[0]["waits"], len(details))
+        self.assertTrue(receipts[0]["proof"])
+        self.assertFalse(receipts[0]["queued"])
+        self.assertNotIn(self.text, json.dumps(receipts, ensure_ascii=False))
+        self.assertNotIn(self.title, json.dumps(receipts, ensure_ascii=False))
+
+    async def test_old_press_never_activates_another_chat_or_reads_its_title(self):
+        for wrong_id in (False, True):
+            commands = []
+            async def native(command, **kwargs):
+                commands.append(command)
+                if command == "resolve":
+                    return dict(self.window, id="10" if wrong_id else "9", ok=True, stuck=True)
+                self.assertEqual(command, "bringForward")
+                self.assertIn("panelStarted", kwargs)
+                return {"ok": False, "stage": "cancelled", "attempted": False}
+            self.tako.native = native
+            with patch.object(self.tako.feedback, "handover") as counted:
+                result = await self.tako.fill(self.text, panel_generation=self.tako.generation)
+            self.assertEqual(commands, ["resolve"] if wrong_id else ["resolve", "bringForward"])
+            self.assertFalse(result["attempted"])
+            counted.assert_called_once()
+            self.assertEqual(counted.call_args.args[1], "window" if wrong_id else "cancelled")
+
+    async def test_visible_title_is_a_match_even_without_message_access(self):
+        with patch.object(self.tako.feedback, "count") as count:
+            self.tako.looking(self.app, selection=True)
+            await self.tako.follow_header(["文件传输助手"], window_id="9")
+            self.assertTrue(self.tako.chat["unreadable"])
+            self.assertTrue(self.tako.chat["visible"])
+            self.tako.looking(self.app, selection=False)
+            await self.tako.follow_header(["文件传输助手"], window_id="9")
+            self.tako.looking(self.app, selection=True)
+            await self.tako.follow_header([], window_id="9")
+            self.tako.looking(self.app, selection=True)
+            await self.tako._confirm(None, "looking")
+            self.assertEqual([a.args[0] for a in count.call_args_list if a.args[0].startswith("wx.match.")],
+                             ["wx.match.visible", "wx.match.unreadable", "wx.match.unreadable"])
+
+    async def test_reader_loading_recovers_only_the_current_window_without_a_handover(self):
+        self.tako.looking(self.app, selection=True)
+        with patch.object(self.tako.feedback, "count") as count:
+            await self.tako.follow_header([], window_id="9", reader_loading=True)
+            self.assertTrue(self.tako.snapshot()["wechat_preparing"])
+            self.assertEqual(count.call_args.args[0], "wx.match.preparing")
+            await self.tako.follow_header([self.title], window_id="10")
+            self.assertTrue(self.tako.snapshot()["wechat_preparing"])
+            await self.tako.follow_header([self.title], window_id="9")
+            self.assertFalse(self.tako.snapshot()["wechat_preparing"])
+            self.assertEqual(self.tako.chat["name"], self.title)
+            self.assertEqual([a.args[0] for a in count.call_args_list if a.args[0].startswith("wx.match.")],
+                             ["wx.match.preparing"])
+        commands = []
+        async def native(command, **kwargs):
+            commands.append(command)
+            if command == "resolve":
+                return dict(self.window, ok=True, stuck=True)
+            if command == "bringForward":
+                return {"ok": True}
+            self.assertEqual(command, "titles")
+            return {"ok": False, "readerLoading": True}
+        self.tako.native = native
+        with patch.object(self.tako.feedback, "handover") as counted:
+            result = await self.tako.fill(self.text, panel_generation=self.tako.generation)
+        self.assertEqual(commands, ["resolve", "bringForward", "titles"])
+        self.assertFalse(result["attempted"])
+        self.assertEqual(result["stage"], "reader_loading")
+        self.assertFalse(self.tako.held)
+        counted.assert_called_once()
+        self.assertEqual(counted.call_args.args[:4], ("panel", "reader_loading", "stopped", "text"))
+
+    def test_daily_check_separates_unexplained_waits_from_success_after_a_pause(self):
+        health = __import__("guards").handover_health
+        older = dict(kind="wechat_fill", stage="other", t=1, elapsed_ms=9175, native_ms=8473,
+                     proof=True, attempted=False, queued=False, uncertain=False, verified=False)
+        recovered = dict(older, stage="verified", button=True, t=2, waits=1, elapsed_ms=743,
+                         attempted=True, verified=True, native_ms=620)
+        data = health([older, recovered], 1)
+        self.assertEqual(data["unclassified_waits"], 1)
+        self.assertEqual(data["waits_recovered"], 1)
+        self.assertEqual(data["panel_requests"], data["panel_verified"])
+        self.assertEqual(data["violations"], 0)
+        self.assertNotIn("unclassified_waits", health([older], 2))
+        for unsafe in (dict(older, queued=True, uncertain=True), dict(older, queued=True, button=True),
+                       dict(older, waits=3, button=True), dict(recovered, proof=False)):
+            self.assertEqual(health([unsafe], 1)["violations"], 1)
+
+    async def test_panel_does_not_reclick_the_editor_or_reclaim_focus(self):
+        for why, extra in (("hand_moving", {"clicked": True}), ("covered", {}),
+                           ("not_front", {}), ("sibling", {}), ("interrupted", {})):
+            calls = []
+            async def native(command, **args):
+                calls.append(command)
+                return {"ok": False, "needsFront": True, "attempted": False, "why": why, **extra}
+            self.tako.native = native
+            result = await self.tako._unless_needs_front(None, "fill", chatProof=[self.title], _current=lambda: True)
+            self.assertEqual(calls, ["fill"])
+            self.assertEqual(result.get("stage"), why)
+            self.assertFalse(result.get("needsFront"))
+            self.assertFalse(result["attempted"])
+
+    async def test_panel_revalidates_after_wait_before_even_requesting_the_second_hand(self):
+        calls = []
+        live = True
+        async def native(command, **args):
+            calls.append(command)
+            return {"ok": False, "needsFront": True, "attempted": False, "why": "hand_moving"}
+        async def switched(_):
+            nonlocal live
+            live = False
+        self.tako.native = native
+        with patch("hands.asyncio.sleep", switched):
+            result = await self.tako._unless_needs_front(None, "fill", chatProof=[self.title], _current=lambda: live)
+        self.assertEqual(calls, ["fill"])
+        self.assertEqual(result["stage"], "cancelled")
+        self.assertFalse(result.get("needsFront"))
+        self.assertFalse(result["attempted"])
+
+    async def test_background_fill_never_gets_the_owners_button_privilege(self):
+        seen = []
+        async def native(command, **args):
+            if command == "resolve":
+                return dict(self.window, ok=True, stuck=True)
+            if command == "titles":
+                return {"ok": True, "lines": [self.title]}
+            seen.append(args)
+            return {"ok": True, "attempted": True}
+        self.tako.native = native
+        result = await self.tako.fill(self.text, job=self.job)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("panelStarted", seen[0])
 
     async def test_switch_while_submitting_does_not_move_the_question_or_stop_the_next_task(self):
         generation = self.tako.generation
@@ -173,7 +340,10 @@ class WeChatCompatibility(unittest.IsolatedAsyncioTestCase):
         self.tako.native = native
         key = self.tako._fill_key(self.job, "9", self.title)
         self.tako._hold_fill(key, self.text, [], "9", None, self.job, "微信")
-        await callbacks.pop()
+        with patch.object(self.tako.feedback, "handover") as counted:
+            await callbacks.pop()
+        counted.assert_called_once()
+        self.assertEqual(counted.call_args.args[:4], ("queue", "window", "stopped", "text"))
         self.assertFalse(self.tako.held)
         self.assertEqual(__import__("guards").last_draft(messages[-1]), self.text)
 
@@ -392,6 +562,8 @@ import QuartzCore
         while !(await cpuGate.started()) { await Task.yield() }
         let skipped = await bounded.read { _ in preconditionFailure("duplicate loading task") }
         precondition(skipped == nil)
+        let preparing = await bounded.preparing
+        precondition(preparing)
         await bounded.retryWhenAvailable { preconditionFailure("superseded callback") }
         await bounded.retryWhenAvailable { await callbacks.counted() }
         await normalGate.finish()
@@ -401,6 +573,8 @@ import QuartzCore
             return (11, ["微信团队"], [], 0)
         }
         precondition(next?.band == 11 && next?.lines == ["微信团队"])
+        let available = await bounded.preparing
+        precondition(!available)
         await cpuGate.finish()
         try? await Task.sleep(nanoseconds: 60_000_000)
         let times = await callbacks.cpuCalls

@@ -161,6 +161,8 @@
   .tools button, .card-actions button, .file button { border: 0; border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; font-size: 12px; padding: 2px 10px; cursor: pointer; box-shadow: inset 0 0 0 1px var(--line); }
   .tools button.main, .card-actions button.main { background: var(--btn); color: var(--btn-ink); box-shadow: none; }
   .tools button:disabled { opacity: .55; cursor: default; }
+  .copy-reply { display: block; margin: -4px 0 6px auto; padding: 2px 6px; border: 0; border-radius: 6px; font: inherit; font-size: 12px; color: var(--muted); background: transparent; cursor: pointer; }
+  .copy-reply:hover { color: var(--ink); background: var(--card); }
   .table-wrap { position: relative; margin: 0 0 8px; }
   .table-scroll { overflow-x: auto; }
   .table-wrap table { border-collapse: collapse; font-size: 12px; width: max-content; min-width: 100%; }
@@ -171,10 +173,13 @@
   .md img { display: block; max-width: 100%; max-height: 260px; border-radius: 8px; margin: 0 0 8px; cursor: zoom-in; }
   .file { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; background: var(--card); border-radius: 10px; padding: 7px 8px 7px 10px; margin: 0 0 8px; user-select: none; }
   .file .kind { flex: none; font: 600 10px/1 ui-monospace, Menlo, monospace; color: var(--btn-ink); background: var(--btn); border-radius: 4px; padding: 3px 4px; text-transform: uppercase; }
-  .file .name { flex: 1 1 110px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+  .file button.name { display: flex; align-items: center; gap: 8px; flex: 1 1 130px; min-width: 0; background: none; padding: 0; box-shadow: none; }
+  .file .name span:last-child { overflow: hidden; text-overflow: ellipsis; }
+  .file .name:hover span:last-child { text-decoration: underline; }
   .file .actions { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto; justify-content: flex-end; }
   .file button { flex: none; padding: 2px 8px; white-space: nowrap; }
-  .file button:hover { box-shadow: inset 0 0 0 1px var(--muted); }
+  .file .actions button:hover { box-shadow: inset 0 0 0 1px var(--muted); }
+  .file .actions button.check-fill, .tools button.check-fill { color: var(--muted); background: none; box-shadow: none; cursor: default; opacity: 1; padding-inline: 4px; }
   .steps { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
   .steps summary { cursor: pointer; list-style: none; }
   .steps summary::-webkit-details-marker { display: none; }
@@ -467,10 +472,13 @@ const fileKey = (path) => path.normalize('NFC');
 const allowedLink = md.validateLink;
 md.validateLink = (url) => /^file:/i.test(url) ? isLocal(url) : allowedLink(url);
 const fileUrl = (path) => `/file?path=${encodeURIComponent(path)}&t=${encodeURIComponent(token)}`;
-const toast = (button, text) => { const was = button.textContent; button.textContent = text; setTimeout(() => { button.textContent = was; }, 1400); };
-function copyText(text, button) {
-  if (native) native.postMessage({ copy: text }); else navigator.clipboard.writeText(text);
-  toast(button, '已复制');
+async function copyText(text, button) {
+  try {
+    if (native) native.postMessage({ copy: text }); else await navigator.clipboard.writeText(text);
+    clearTimeout(button.copyTimer);
+    button.textContent = '已复制';
+    button.copyTimer = setTimeout(() => { button.textContent = '复制'; }, 1400);
+  } catch { showError('复制失败，请选中文字后手动复制。', true); }
 }
 function button(label, onclick, main) {
   const b = document.createElement('button');
@@ -480,6 +488,14 @@ function button(label, onclick, main) {
 }
 function fillButton(text, files) {
   const targetGeneration = gen;
+  const inWeChat = document.body.dataset.wechat === 'yes';
+  const check = (message, duplicate = false) => {
+    b.textContent = duplicate ? '已有内容' : '请核对输入框';
+    if (!inWeChat) { showError(message, true); return; }
+    b.classList.add('check-fill');
+    b.title = message;
+    b.setAttribute('aria-description', message);
+  };
   const b = button('填入', async () => {
     b.disabled = true; b.textContent = '填入中…';
     native?.postMessage({ pop: .5 });
@@ -487,16 +503,14 @@ function fillButton(text, files) {
       const r = await api('/fill', { text, files, gen: targetGeneration });
       if (gen !== targetGeneration) return;
       if (r.unverified || (r.attempted && !r.ok) || r.stage === 'duplicate') {
-        b.textContent = r.stage === 'duplicate' ? '已有内容' : '请核对输入框';
-        showError(r.error || '请先核对输入框，不要重复粘贴。', true);
+        check(r.error || '请先核对输入框，不要重复粘贴。', r.stage === 'duplicate');
         return;
       }
       b.textContent = r.ok ? '已填入' : '没填入';
       if (!r.ok) { showError(r.error || '没有填入', true); native?.postMessage({ oops: true }); }
     } catch {
       if (gen !== targetGeneration) return;
-      b.textContent = '请核对输入框';
-      showError('没有收到填入结果，请先核对输入框，不要重复粘贴。', true);
+      if (gen === targetGeneration) check('没有收到填入结果，请先核对输入框，不要重复粘贴。');
       return;
     }
     setTimeout(() => { b.disabled = false; b.textContent = '填入'; }, 1800);
@@ -533,14 +547,16 @@ function fileCard(path, label) {
   const kind = document.createElement('span');
   kind.className = 'kind';
   kind.textContent = (name.includes('.') ? name.split('.').pop() : 'file').slice(0, 4);
+  const open = button('', () => native?.postMessage({ openFile: path }));
+  open.className = 'name';
   const title = document.createElement('span');
-  title.className = 'name';
   title.textContent = label && label !== path ? label : name;
-  title.title = path;
-  row.append(kind, title);
+  open.title = path;
+  open.setAttribute('aria-label', '打开 ' + title.textContent);
+  open.append(kind, title);
+  row.append(open);
   const actions = document.createElement('div');
   actions.className = 'actions';
-  actions.append(button('打开', () => native?.postMessage({ openFile: path })));
   const reveal = button('在 Finder 中显示', () => native?.postMessage({ revealFile: path }));
   reveal.title = path;
   actions.append(reveal);
@@ -756,7 +772,38 @@ window.folderChosen = (path) => {
   ask.replaceChildren(text, actions);
   ask.classList.add('show');
 };
-function bubble(event) {
+// Some models answer in prose instead of marking a draft. Copy only the rendered reply,
+// never the steps, filenames, buttons or a question attached to it.
+function replyBody(event, inWeChat) {
+  const products = Array.isArray(event.products) ? event.products : [];
+  let content;
+  try { content = renderMarkdown(event.text, products); }
+  catch {
+    content = document.createElement('div');
+    content.className = 'md';
+    const plain = document.createElement('p');
+    plain.style.whiteSpace = 'pre-wrap';
+    plain.textContent = event.text;
+    content.append(plain);
+    const shown = new Set();
+    for (const path of products) {
+      if (typeof path !== 'string' || !path || shown.has(fileKey(path))) continue;
+      shown.add(fileKey(path));
+      content.append(fileCard(path));
+    }
+  }
+  if (inWeChat && !content.querySelector('.block, .table-wrap')) {
+    const parts = [...content.children].filter(el => !el.classList.contains('file') && el.textContent.trim());
+    if (parts.length) {
+      const copy = button('复制', () => copyText(parts.map(el => el.innerText.trim()).join('\n\n'), copy));
+      copy.className = 'copy-reply';
+      copy.title = '复制回复文字';
+      parts.at(-1).after(copy);
+    }
+  }
+  return content;
+}
+function bubble(event, inWeChat = false) {
   const row = document.createElement('div');
   if (event.at) row.dataset.at = event.at;
   if (event.role === 'note') { row.className = 'note'; row.textContent = event.text; return row; }
@@ -780,8 +827,7 @@ function bubble(event) {
   row.className = 'tako';
   if (event.steps?.length) row.append(stepsBlock(event.steps));
   if (event.items?.length) row.append(itemsBlock(event.items));
-  // One answer that can't be drawn must not stop the panel from showing everything after it.
-  try { row.append(renderMarkdown(event.text, event.products)); } catch { const plain = document.createElement('div'); plain.className = 'md'; plain.style.whiteSpace = 'pre-wrap'; plain.textContent = event.text; row.append(plain); }
+  row.append(replyBody(event, inWeChat));
   if (event.ask?.line) row.append(askLine(event.ask));
   return row;
 }
@@ -1063,9 +1109,11 @@ function show(s) {
   showAsking(s);
   showLadder(s);
   document.body.dataset.app = s.app || '';
+  const inWeChat = s.kind === 'wechat' || s.bundle === 'com.tencent.xinWeChat';
+  document.body.dataset.wechat = inWeChat ? 'yes' : 'no';
   document.body.classList.toggle('looking', !!s.looking);
   const appName = s.app || '聊天';
-  setText($('who'), s.looking ? '正在看…' : s.wechat_lost ? '微信记录暂时读不到，先按窗口标题识别' : s.unknown ? (pickable ? '没认出微信里开着哪段对话，点这里选' : `没认出${appName}里开着哪段对话，照常说就行`) : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
+  setText($('who'), s.looking ? '正在看…' : s.wechat_preparing ? '系统正在准备文字识别，稍后自动重读微信标题' : s.wechat_lost ? '微信记录暂时读不到，先按窗口标题识别' : s.unknown ? (pickable ? '没认出微信里开着哪段对话，点这里选' : `没认出${appName}里开着哪段对话，照常说就行`) : s.kind === 'desktop' ? 'Tako 在这里' : s.chat || '选择对话');
   shownKey = s.looking ? '' : s.key || '';
   const ear = s.listening !== null && s.listening !== undefined;
   $('tick').classList.toggle('ear', ear);
@@ -1087,7 +1135,7 @@ function show(s) {
   if (s.events?.length) {
     $('log').querySelector('.empty')?.remove();
     s.events.forEach((event) => {
-      $('log').append(bubble(event));
+      $('log').append(bubble(event, inWeChat));
       if (onDesktop && event.at) desktopOldest = Math.min(desktopOldest, event.at);
     });
     if (!catchingUp && s.events.some((event) => event.role === 'tako')) sayRing();

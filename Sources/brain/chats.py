@@ -646,6 +646,7 @@ class Chats:
             return
         if bundle == WECHAT and selection:
             self.visible_selection = True
+        self.measuring_selection = bundle == WECHAT and selection
         self.looking_since = stamp = time.monotonic()
         if self.loop:
             self.loop.call_later(LOOKING_SECONDS, lambda: self.looking_since == stamp and self._later(self._confirm(None, "looking")))
@@ -659,8 +660,16 @@ class Chats:
         or a switch read that fast, goes straight from one name to the next with nothing in between."""
         return bool(self.looking_since) and time.monotonic() - self.looking_since >= SHOW_LOOKING_SECONDS
 
-    async def _confirm(self, chat, how="header"):
+    async def _confirm(self, chat, how="header", *, preparing=False):
         """The one place the chat open in a chat app is decided. None: it could not tell, and that is the window's own conversation, said plainly and usable as ever."""
+        if (self.looking_since and self.measuring_selection and how in ("header", "looking")
+                and (self.window or {}).get("bundle") == WECHAT and getattr(self, "feedback", None)):
+            # Message history can be unavailable even with a perfectly legible title.
+            # Include a timed-out read once, without identifying the conversation.
+            outcome = "preparing" if preparing else "unreadable"
+            if chat and not chat.get("unknown"):
+                outcome = "visible" if chat.get("visible") or chat.get("unreadable") else "identified"
+            self.feedback.count("wx.match." + outcome, time.monotonic() - self.looking_since)
         was_looking, self.looking_since = bool(self.looking_since), 0
         if chat is None:
             chat = self._unknown_here()
@@ -699,12 +708,18 @@ class Chats:
         chat["unknown"] = True
         return chat
 
-    async def follow_header(self, titles, seq=None, settled=True, window_id=""):
+    def wechat_preparing(self):
+        current = self.window or {}
+        pending = getattr(self, "_reading_header", None)
+        return bool(pending and current.get("bundle") == WECHAT and str(current.get("id")) == pending[0]
+                    and (self.chat or {}).get("unknown") and time.monotonic() < pending[1])
+
+    async def follow_header(self, titles, seq=None, settled=True, window_id="", *, reader_loading=False):
         """What WeChat's header read. The newest read always wins; one still being matched is let go. A read taken while the chat was still drawing (`settled` False)
         is taken only if the names know it: a half-drawn title reads as nonsense, and that waits for the next read."""
         if not self._newest(seq):
             return
-        self.wanted_titles = (titles, settled, self.header_seq, window_id)
+        self.wanted_titles = (titles, settled, self.header_seq, window_id, reader_loading)
         if self.following:
             while self.following:  # The app is told the answer once this read is matched.
                 await asyncio.sleep(0.02)
@@ -712,7 +727,7 @@ class Chats:
         self.following = True
         try:
             while self.wanted_titles is not None:
-                (titles, settled, reading, source), self.wanted_titles = self.wanted_titles, None
+                (titles, settled, reading, source, pending), self.wanted_titles = self.wanted_titles, None
                 chat = await asyncio.to_thread(self.open_chat, titles) if titles else None
                 if self.wanted_titles is not None or self.header_seq != reading:
                     continue
@@ -722,7 +737,9 @@ class Chats:
                 self.header_titles = titles
                 if not settled and (chat is None or chat.get("unreadable")):
                     continue
-                await self._confirm(chat)
+                preparing = pending and not titles and chat is None
+                self._reading_header = (str(self.window.get("id")), time.monotonic() + 90) if preparing else None
+                await self._confirm(chat, preparing=preparing)
         finally:
             self.following = False
 

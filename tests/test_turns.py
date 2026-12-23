@@ -1992,6 +1992,10 @@ class HandingAFileToAnotherApp(Base):
         log = (self.tako.home / "metrics.jsonl").read_text()
         handovers = [json.loads(line) for line in log.splitlines() if '"kind": "wechat_fill"' in line]
         self.assertEqual(len(handovers), 1)
+        self.assertTrue(handovers[0]["resumed"] and handovers[0]["verified"])
+        waits = [json.loads(line) for line in log.splitlines() if '"kind": "wechat_wait"' in line]
+        self.assertEqual(len(waits), 1)
+        self.assertTrue(waits[0]["queued"] and not waits[0]["attempted"])
         self.assertNotIn("小林", log)
         self.assertNotIn("名单.xlsx", log)
 

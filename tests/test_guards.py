@@ -217,6 +217,13 @@ class FilesPeopleSend(unittest.TestCase):
 
 
 class PanelTiming(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs macOS WebKit")
+    def test_manual_actions_survive_an_uncertain_fill_and_a_rendering_error(self):
+        with tempfile.TemporaryDirectory(prefix="tako-reply-") as directory:
+            executable = pathlib.Path(directory) / "check"
+            subprocess.run(["swiftc", str(ROOT / "tests/panel_delivery.swift"), "-o", executable], check=True)
+            subprocess.run([executable], cwd=ROOT, timeout=40, check=True)
+
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_a_click_error_uses_elapsed_time_when_the_system_clock_changes(self):
         page = (BRAIN / "side.html").read_text()
@@ -446,6 +453,141 @@ class FeedbackLeavesOnlyFixedShapes(unittest.TestCase):
         self.tako.choose(False)
         self.tako.performance(timing, "answered")
         self.assertFalse(self.tako.stats_packet()["counts"])
+
+    def test_panel_result_is_not_a_retry_or_a_queued_completion(self):
+        record = self.tako.handover
+        record("panel", "hand_moving", "stopped", "text", 9.175, native=8.473, waits=2)
+        record("task", "not_front", "queued", "mixed", .620)
+        record("queue", "verified", "verified", "mixed", 4.0)
+        record("panel", "editor", "uncertain", "files", 1.679)
+        record("panel", "verified", "verified", "text", .743, native=.62, waits=1)
+        packet = self.tako.stats_packet()
+        self.assertTrue(receiver.valid(packet))
+        c, s = packet["counts"], packet["seconds"]
+        self.assertEqual(c["wx.panel.stopped"], 1)
+        self.assertEqual(c["wx.task.queued"], 1)
+        self.assertEqual(c["wx.queue.verified"], 1)
+        self.assertEqual(c["wx.panel.uncertain"], 1)
+        self.assertEqual(c["wx.panel.verified"], 1)
+        self.assertEqual(c["wx.wait.recovered"], 1)
+        self.assertEqual(c["wx.wait.stopped"], 1)
+        self.assertEqual(c["wx.stop.hand_moving"], 1)
+        self.assertEqual(c["wx.delay.ge8"], 1)
+        self.assertEqual(c["wx.delay.lt1"], 1)
+        self.assertAlmostEqual(s["wx.panel.stopped"], 9.18)
+        self.assertEqual(c["wx.mixed.verified"], 1)
+        self.assertNotIn("wx.stop.not_front", c)
+        self.assertNotIn("wx.stop.editor", c)
+        self.assertNotIn("wx.mixed.queued", c)
+        self.tako.choose(False)
+        record("panel", "window", "stopped", "text", 9.175)
+        self.assertFalse(self.tako.stats_packet()["counts"])
+
+    def test_handover_and_latency_counters_cannot_embed_an_identity(self):
+        private = str(ROOT / "docs/assets/icon.png")
+        self.tako.handover("panel", private, "stopped", private, .743, client=private, method=private)
+        self.tako.handover(private, private, private, private, .743)
+        timing = fb.TurnTiming(private)
+        timing.started -= 219.1
+        timing.last = timing.started
+        timing.first = 17.0
+        self.tako.performance(timing, "answered")
+        packet = self.tako.stats_packet()
+        self.assertNotIn(private, json.dumps(packet))
+        self.assertEqual(packet["counts"]["wx.stop.other"], 1)
+        self.assertEqual(packet["counts"]["ux.turn.ge180"], 1)
+        self.assertEqual(packet["counts"]["ux.first.lt30"], 1)
+        self.assertTrue(receiver.valid(packet))
+
+    def test_pending_results_do_not_cross_switch_changes(self):
+        self.tako.handover("panel", "verified", "verified", "text", .743)
+        epoch = self.tako.consent_epoch
+        def late(packet, timeout):
+            self.tako.choose(False)
+            self.tako.handover("panel", "window", "stopped", "text", 9.175)
+            self.tako.choose(True)
+            self.tako.handover("panel", "verified", "verified", "text", .743)
+        self.tako.send = late
+        self.assertTrue(self.tako.send_due())
+        self.tako.take_extract('{"stuck":["太慢"]}', epoch=epoch)
+        stats = self.tako.stats_packet()
+        self.assertFalse(self.tako.stats_due())
+        self.clock[0] += fb.DAY
+        self.assertTrue(self.tako.stats_due())
+        self.assertEqual(stats["counts"]["wx.panel.verified"], 1)
+        self.assertNotIn("wx.panel.stopped", stats["counts"])
+        self.assertFalse(stats["tags"])
+        self.tako.choose(False)
+        stored = json.loads(self.tako.path.read_text())
+        self.assertTrue(all(stored[key] == {} for key in ("counts", "seconds", "errors", "tags")))
+
+    def test_receiver_reports_only_measured_groups_and_keeps_older_versions_separate(self):
+        import contextlib
+        import io
+        self.tako.handover("panel", "hand_moving", "stopped", "text", 9.175, native=8.473, waits=2,
+                           client="v42", method="clicked")
+        self.tako.handover("task", "not_front", "queued", "mixed", .62)
+        self.tako.handover("queue", "verified", "verified", "mixed", 4.0, client="v42", method="focused")
+        self.tako.handover("panel", "focus", "uncertain", "files", 1.679)
+        self.tako.count("wx.match.preparing", 2.5)
+        self.tako.count("setup.failed.login.network")
+        packet = self.tako.stats_packet()
+        self.assertTrue(receiver.valid(packet))
+        self.assertEqual(packet["counts"]["wx.v42.stopped"], 1)
+        self.assertEqual(packet["counts"]["wx.check.focus"], 1)
+        path = pathlib.Path(self.folder.name) / "feedback.db"
+        self.assertTrue(receiver.store(path, packet))
+        legacy = {**packet, "version": "0.2.7", "counts": {"wechat.fill.verified": 1}, "seconds": {}}
+        self.assertTrue(receiver.store(path, legacy))
+        before = path.read_bytes()
+        with contextlib.redirect_stdout(io.StringIO()) as report:
+            receiver.summary(path, 1)
+        self.assertEqual(path.read_bytes(), before)
+        lines = report.getvalue()
+        self.assertIn("微信面板填入　共 2 次", lines)
+        self.assertIn("任务首次填入　共 1 次，已排队", lines)
+        self.assertIn("微信排队结束　共 1 次，已核实", lines)
+        self.assertIn("微信待核对原因　焦点变化 1 次", lines)
+        self.assertIn("识别准备中", lines)
+        self.assertIn("平均 8.47 秒", lines)
+        self.assertIn("登录网络", lines)
+        self.assertIn("微信 4.2", lines)
+        self.assertNotIn("微信 4.1", lines)
+        self.assertNotIn("首段回复", lines)
+        self.assertEqual(receiver.experience_lines(legacy["counts"], {}, {}), [])
+
+    def test_only_published_experience_dimensions_can_reach_the_receiver(self):
+        for stage in fb.FILL_STAGES:
+            for outcome in ("stopped", "uncertain"):
+                self.tako.handover("panel", stage, outcome, "text", .743, client="v42", method="clicked")
+        self.assertTrue(receiver.valid(self.tako.stats_packet()))
+        base = {**self.tako.stats_packet(), "counts": {}, "seconds": {}}
+        for key, tab in (("counts", {"wx.stop.微信团队": 1}), ("counts", {"wx.panel.queued": 1}),
+                         ("counts", {"wx.4.2.1": 1}), ("counts", {"ux.turn.377": 1}),
+                         ("counts", {"ux.first.lt3": .743}), ("errors", {"wx.task.verified": 1}),
+                         ("seconds", {"wx.panel.stopped": 9.175}), ("seconds", {"wx.stop.other": 1})):
+            self.assertFalse(receiver.valid({**base, key: tab}))
+
+    def test_large_reports_fit_the_existing_receiver_and_preserve_unsent_counters(self):
+        # Expand the real task taxonomy across the receiver's key and byte budgets.
+        self.tako.send = lambda packet, timeout: self.sent.append(packet)
+        tags = self.tako.state["tags"]
+        tags.update({f"{a}|{t}|{r}": 1 for a in fb.APPS for t in fb.TASKS for r in fb.RESULTS})
+        expected = dict(tags)
+        self.tako.handover("panel", "verified", "verified", "text", .743)
+        arrived = {}
+        while self.tako.stats_due():
+            self.assertLess(len(self.sent), 10)
+            self.assertTrue(self.tako.send_due())
+            packet = self.sent[-1]
+            self.assertTrue(receiver.valid(packet))
+            self.assertLessEqual(len(json.dumps(packet, ensure_ascii=False).encode()), receiver.MAX_BODY)
+            self.assertFalse(set(packet["tags"]) & set(arrived))
+            arrived.update(packet["tags"])
+            self.assertFalse(self.tako.stats_due())
+            self.clock[0] += fb.DAY
+        self.assertEqual(arrived, expected)
+        self.assertTrue(any("wx.panel.verified" in p["counts"] for p in self.sent))
 
     def test_what_has_a_shape_never_leaves(self):
         text = fb.scrub("Alex 让我把 /Users/" "alex/客户方案.pptx 发到 a.b@example.com，电话 138 0013 8000，见 https://x.cn/a?id=1，~/Desktop/报价 也丢了，wxid_abc123", ("Alex",))

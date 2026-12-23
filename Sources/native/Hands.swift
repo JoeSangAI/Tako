@@ -428,7 +428,7 @@ extension Controller {
         let window = command["window"] as? String ?? (command["window"] as? Int).map(String.init)
         guard let win = await resolve(window) else {
             if name == "fill", command["chatProof"] != nil {
-                return ["ok": false, "targetChanged": true, "error": "原微信窗口已关闭，未粘贴。"]
+                return ["ok": false, "stage": "window", "attempted": false, "targetChanged": true, "error": "原微信窗口已关闭，未粘贴。"]
             }
             return ["ok": false, "error": window.map { "没找到窗口“\($0)”，它可能没打开" } ?? "TAKO 现在没有粘在窗口上"]
         }
@@ -462,11 +462,25 @@ extension Controller {
             let proof = command["chatProof"] as? [String] ?? []
             if win.isWeChat || command["chatProof"] != nil {
                 guard win.isWeChat, !proof.isEmpty, window == String(win.id) else {
-                    return ["ok": false, "targetChanged": true, "error": "微信目标窗口或标题未确认，未粘贴。"]
+                    return ["ok": false, "stage": "window", "attempted": false, "targetChanged": true, "error": "微信目标窗口或标题未确认，未粘贴。"]
                 }
             }
-            return await fill(win, text: command["text"] as? String ?? "", files: command["files"] as? [String] ?? [],
-                              proof: proof, commandID: command["id"] as? String ?? "")
+            let panelStarted = command["panelStarted"] as? Double
+            if let panelStarted {
+                guard win.isWeChat, win.id == target?.id, !proof.isEmpty,
+                      WeChatInput.acceptsPress(age: CACurrentMediaTime() - panelStarted) else {
+                    return ["ok": false, "stage": "cancelled", "attempted": false, "targetChanged": true,
+                            "error": "这次填入已过期，未粘贴。请确认原聊天后再试。"]
+                }
+            }
+            var result = await fill(win, text: command["text"] as? String ?? "", files: command["files"] as? [String] ?? [],
+                                    proof: proof, commandID: command["id"] as? String ?? "", panelStarted: panelStarted)
+            if win.isWeChat, let app = NSRunningApplication(processIdentifier: win.pid),
+               app.bundleIdentifier == weChatBundle, let url = app.bundleURL,
+               let series = WeChatInput.clientSeries(Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) {
+                result["clientSeries"] = series
+            }
+            return result
         case "point": return await point(win, at: command["text"] as? String ?? "")
         case "script": return await script(command["script"] as? String ?? "", to: command["bundle"] as? String, within: command["within"] as? Double ?? 80)
         case "closeFileChooser": return closeFileChooser(win)
@@ -486,6 +500,22 @@ extension Controller {
         case "borrowFront": return await borrowFront(win, bundle: command["bundle"] as? String ?? "", still: command["still"] as? Double ?? 5)
         case "bringForward":
             // Only ever for a button the owner pressed: everything else works without being in front.
+            if let started = command["panelStarted"] as? Double {
+                let age = CACurrentMediaTime() - started
+                guard win.isWeChat, win.id == target?.id, window == String(win.id),
+                      WeChatInput.acceptsPress(age: age) else {
+                    return ["ok": false, "stage": "cancelled", "attempted": false,
+                            "error": "原窗口已变化或这次填入已过期，未粘贴。"]
+                }
+                guard !weChatInput().interrupted(elapsed: age) else {
+                    return ["ok": false, "stage": "interrupted", "attempted": false,
+                            "error": "检测到新的操作，未切换窗口或粘贴。"]
+                }
+                if isFront(win), let wait = waitingOnSibling(win) {
+                    return ["ok": false, "stage": "sibling", "attempted": false,
+                            "error": wait["error"] ?? "当前是另一个微信窗口，未粘贴。"]
+                }
+            }
             NSRunningApplication(processIdentifier: win.pid)?.activate()
             if let window = axWindow(pid: win.pid, frame: win.frame, id: win.id) { AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -631,6 +661,9 @@ extension Controller {
             found = await Controller.headerTitles(windowID: win.id, width: win.frame.width, previous: 0, listEnd: edge)
         }
         // The reader's second guesses too: the fill decides which chat is open the same way the panel follows it.
+        if win.isWeChat, found == nil, await HeaderRecognition.shared.preparing {
+            return ["ok": false, "readerLoading": true, "lines": [String](), "others": [String]()]
+        }
         return ["ok": found != nil, "lines": found?.lines ?? [], "others": found?.others ?? []]
     }
 
@@ -669,9 +702,23 @@ extension Controller {
         }
         guard !WeChatDraft.ownsFocus(window: win.id, focused: id > 0 ? Int(id) : nil, first: firstWindow()) else { return nil }
         var wait = waitForFront(win)
-        wait["why"] = "not_front"
+        wait["why"] = "sibling"
+        wait["attempted"] = false
         wait["error"] = "当前在另一个微信窗口，等原窗口回到前台。"
         return wait
+    }
+
+    /// Only idle times, never key values or pointer coordinates. Hardware events
+    /// distinguish the owner's actions from the single click made by this hand.
+    @MainActor
+    private func weChatInput() -> WeChatInput {
+        let actions: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .rightMouseDown, .rightMouseDragged,
+                                     .otherMouseDown, .otherMouseDragged, .scrollWheel, .keyDown, .flagsChanged]
+        let actionAge = actions.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0
+        let held = NSEvent.pressedMouseButtons != 0 ||
+            !NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        return WeChatInput(motionAge: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved),
+                           actionAge: actionAge, held: held)
     }
 
     /// Real clicks and keys cannot be addressed to a window. Check the original window,
@@ -746,10 +793,7 @@ extension Controller {
             if AXUIElementCopyAttributeValue(hit, kAXSubroleAttribute as CFString, &value) == .success,
                ["AXSearchField", "AXSecureTextField"].contains(value as? String ?? "") { return false }
         }
-        let elapsed = CACurrentMediaTime() - began
-        let events: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .scrollWheel, .keyDown, .flagsChanged]
-        return isFront(win) && NSEvent.pressedMouseButtons == 0 && NSEvent.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty &&
-            events.allSatisfy { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > elapsed }
+        return isFront(win) && !weChatInput().interrupted(elapsed: CACurrentMediaTime() - began)
     }
 
     /// On builds exposing a text editor, its own attachment objects can still
@@ -784,19 +828,33 @@ extension Controller {
     }
 
     @MainActor
-    private func fillChat(_ win: Win, draft initial: WeChatDraft, commandID: String) async -> [String: Any] {
+    private func fillChat(_ win: Win, draft initial: WeChatDraft, commandID: String,
+                          panelStarted: CFTimeInterval? = nil) async -> [String: Any] {
         var draft = initial
         let frame = win.frame, edge = listEnds[win.id] ?? 0
         guard let spot = WeChatDraft.spot(in: frame, listEnd: edge),
               !draft.proof.isEmpty, !SendGuard.weChatSendCorner(true, x: spot.x - frame.minX, y: spot.y - frame.minY,
-                                                               width: frame.width, height: frame.height) else { return draft.result(targetChanged: true) }
+                                                               width: frame.width, height: frame.height) else {
+            return ["ok": false, "stage": "window", "attempted": false, "targetChanged": true,
+                    "error": "未确认微信输入区域，未粘贴。请展开聊天窗口。"]
+        }
         guard (!draft.files.isEmpty || !draft.text.isEmpty),
               Set(draft.filenames).count == draft.files.count,
               draft.files.allSatisfy({ $0.hasPrefix("/") && FileManager.default.isReadableFile(atPath: $0) }) else {
-            return ["ok": false, "error": "内容为空、文件重复或不可读，未粘贴。"]
+            return ["ok": false, "stage": "payload", "attempted": false, "error": "内容为空、文件重复或不可读，未粘贴。"]
         }
-        let began = CACurrentMediaTime()
+        let began = panelStarted ?? CACurrentMediaTime()
+        var clicked = false, usedFocus = false
+        func receipt(verified: Bool = false, targetChanged: Bool = false) -> [String: Any] {
+            var result = draft.result(verified: verified, targetChanged: targetChanged)
+            if clicked || usedFocus { result["editorPath"] = clicked ? "clicked" : "focused" }
+            return result
+        }
         func ready(_ focused: Bool) -> Bool { chatReady(win, at: spot, since: began, focused: focused) }
+        func freshPress() -> Bool {
+            panelStarted == nil || draft.filesAttempted || draft.textAttempted ||
+                WeChatInput.acceptsPress(age: CACurrentMediaTime() - began)
+        }
         func sameChat() async -> Bool {
             guard isFront(win), let header = await headerCapture.read(windowID: win.id, width: frame.width, listEnd: edge,
                                                 frontPID: win.pid, notBefore: CACurrentMediaTime()) else { return false }
@@ -824,42 +882,48 @@ extension Controller {
             return lines
         }
 
-        // Nothing pasted yet, the same window where it was and the same chat in it: only the owner's hand moved. That is a
-        // moment to wait for (`needsFront`, hand_moving), not a changed target and not a failure.
-        func onlyTheHand() async -> [String: Any]? {
-            guard !draft.filesAttempted, !draft.textAttempted, isFront(win),
-                  let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(win.id)) as? [[String: Any]],
-                  let raw = list.first?[kCGWindowBounds as String] as? NSDictionary, CGRect(dictionaryRepresentation: raw) == frame,
-                  await sameChat() else { return nil }
-            let elapsed = CACurrentMediaTime() - began
-            let events: [CGEventType] = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .scrollWheel, .keyDown, .flagsChanged]
-            guard NSEvent.pressedMouseButtons != 0 || events.contains(where: { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) <= elapsed }) else { return nil }
-            var waiting = waitForFront(win)
-            waiting["why"] = "hand_moving"
-            return waiting
-        }
         func stopped(_ stage: String, _ message: String) -> [String: Any] {
-            var reply = draft.result(targetChanged: true)
+            var reply = receipt(targetChanged: true)
+            reply["clicked"] = clicked
             reply["stage"] = stage
             if !draft.textAttempted && !draft.filesAttempted { reply["error"] = message }
             return reply
         }
+        // A physical gesture invalidates this request. Only passive hover before
+        // the first click can be retried. A second focus click is never safe.
+        func interrupted() -> [String: Any]? {
+            guard weChatInput().interrupted(elapsed: CACurrentMediaTime() - began) else { return nil }
+            return stopped("interrupted", "检测到新的操作，未粘贴。请确认聊天后再试。")
+        }
         guard await sameChat() else { return stopped("header", "没能再次确认微信对话，未粘贴。请核对聊天对象。") }
-        guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口未就绪或被遮挡，未粘贴。请检查弹窗。") }
+        guard ready(false) else { return interrupted() ?? stopped("window", "微信窗口未就绪或被遮挡，未粘贴。请检查弹窗。") }
         guard await fillCurrent(commandID) else { return stopped("header", "原任务或微信对话已变化，未粘贴。") }
-        guard ready(false) else { return await onlyTheHand() ?? stopped("window", "微信窗口状态变化，未粘贴。") }
+        guard ready(false) else { return interrupted() ?? stopped("window", "微信窗口状态变化，未粘贴。") }
         // If the real composer already owns the keyboard, keep the pointer and cursor in place.
         // A custom view, a search box or a selection is not a proven insertion point.
         let focusedEditor = ready(true) && composer(win, at: spot, files: []) != nil && hasInsertionPoint(win)
+        usedFocus = focusedEditor
         if !focusedEditor {
+            if !freshPress() {
+                return stopped("cancelled", "这次填入已过期，未粘贴。")
+            }
+            guard ready(false) else { return interrupted() ?? stopped("window", "微信窗口状态变化，未粘贴。") }
+            guard weChatInput().canClick(elapsed: CACurrentMediaTime() - began) else {
+                if let stop = interrupted() { return stop }
+                var waiting = waitForFront(win)
+                waiting["why"] = "hand_moving"
+                waiting["attempted"] = false
+                return waiting
+            }
             let home = cursor()
+            clicked = true
             click(at: spot, composer: true)
             if hypot(cursor().x - spot.x, cursor().y - spot.y) <= 6 { CGWarpMouseCursorPosition(home) }
         }
         // One click only. Allow focus to leave the panel without a second click or paste.
         var snapshot: [String]?
         for delay: UInt64 in [focusedEditor ? 0 : 150_000_000, 140_000_000, 280_000_000, 380_000_000] {
-            do { try await Task.sleep(nanoseconds: delay) } catch { return draft.result() }
+            do { try await Task.sleep(nanoseconds: delay) } catch { return stopped("cancelled", "这次填入已取消。") }
             guard isFront(win), !cardsShown, !Task.isCancelled else { break }
             if ready(true) {
                 snapshot = await editor(blank: true)
@@ -869,7 +933,7 @@ extension Controller {
             // only while the original target is still safe, never click twice.
             guard side.isKeyWindow || ready(false) else { break }
         }
-        guard let before = snapshot else { return await onlyTheHand() ?? stopped("editor", "未确认微信输入框，未粘贴。请点一下输入框再试。") }
+        guard let before = snapshot else { return interrupted() ?? stopped("editor", "未确认微信输入框，未粘贴。请点一下输入框再试。") }
         guard !draft.alreadyPresent(in: before) else {
             return ["ok": false, "stage": "duplicate", "error": "输入框里已有相同内容，未重复粘贴或发送。"]
         }
@@ -879,27 +943,35 @@ extension Controller {
         for files in [true, false] {
             if files ? draft.files.isEmpty : draft.text.isEmpty { continue }
             guard await sameChat() else { return stopped("header", "微信对话核对不一致，未粘贴。") }
-            guard ready(true) else { return await onlyTheHand() ?? stopped("focus", "微信输入框已失去焦点，未粘贴。") }
+            guard ready(true) else { return interrupted() ?? stopped("focus", "微信输入框已失去焦点，未粘贴。") }
             guard await fillCurrent(commandID) else { return stopped("header", "原任务或微信对话已变化，未粘贴。") }
+            guard freshPress() else { return stopped("cancelled", "这次填入已过期，未粘贴。") }
             let checked = CACurrentMediaTime()
             guard await paste(files ? "" : draft.text, files: files ? draft.files : [], whileSafe: {
-                ready(true) && CACurrentMediaTime() - checked < 1
-            }) else { return draft.result(targetChanged: !ready(true)) }
+                ready(true) && freshPress() && CACurrentMediaTime() - checked < 1
+            }) else {
+                if let stop = interrupted() { return stop }
+                if !freshPress() { return stopped("cancelled", "这次填入已过期，未粘贴。") }
+                if !ready(true) { return stopped("focus", "微信输入框已失去焦点，未粘贴。") }
+                return stopped("clipboard", "剪贴板刚有变化，未粘贴。请核对后再试。")
+            }
             if files { draft.filesAttempted = true } else { draft.textAttempted = true }
             // Large attachments render asynchronously. Re-read only; never paste again.
             var verified: [String]?
             for delay: UInt64 in [0, 320_000_000, 700_000_000] {
                 if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-                guard ready(true) else { return draft.result(targetChanged: true) }
+                guard ready(true) else { return interrupted() ?? stopped("focus", "微信输入框已失去焦点。") }
                 if let after = await editor(), draft.verified(before: before, after: after, withFiles: withFiles) {
                     verified = after
                     break
                 }
             }
-            guard let verified, await sameChat(), ready(true) else { return draft.result() }
+            guard let verified else { return receipt() }
+            guard await sameChat() else { return stopped("header", "微信对话已变化。") }
+            guard ready(true) else { return interrupted() ?? stopped("focus", "微信输入框已失去焦点。") }
             if files { withFiles = verified }
         }
-        return draft.result(verified: true)
+        return receipt(verified: true)
     }
 
     /// Never overwrite selected text on the fast path.
@@ -922,8 +994,9 @@ extension Controller {
 
     /// Into the window's input, the cursor left there; nothing is sent.
     @MainActor
-    func fill(_ win: Win, text: String, files: [String], proof: [String], commandID: String) async -> [String: Any] {
-        guard trusted else { return ["ok": false, "error": "没有辅助功能权限，填不进去"] }
+    func fill(_ win: Win, text: String, files: [String], proof: [String], commandID: String,
+              panelStarted: CFTimeInterval? = nil) async -> [String: Any] {
+        guard trusted else { return ["ok": false, "stage": "permission", "attempted": false, "error": "没有辅助功能权限，填不进去"] }
         guard !blockedOwners.contains(win.app) else { return ["ok": false, "error": "这个应用不能操作"] }
         // A paste into a terminal can run what is pasted; these tools go step by step through operate_window, where the owner approves each one.
         guard !askFirstBundles.contains(win.bundle) else { return ["ok": false, "refused": true, "error": "\(win.app) 里不直接填，要用 operate_window 一步步来，用户 会逐步批准"] }
@@ -951,7 +1024,7 @@ extension Controller {
             if here { goo.fumble() }
             return ["ok": false, "error": "这个窗口的光标不在输入框里，先点一下输入框"]
         }
-        await letTheOwnerFinishTyping(in: win)
+        if panelStarted == nil { await letTheOwnerFinishTyping(in: win) }
         var receipt: [String: Any]?
         var inserted = false
         if !win.isWeChat, files.isEmpty { inserted = await insertBehindTheOwner(text, in: win) }
@@ -962,7 +1035,21 @@ extension Controller {
             return ["ok": false, "error": "这个窗口的光标不在输入框里，没有填。先用 operate_window 点一下输入框，再填一次"]
         }
         if !inserted {
-            guard await ownerSettles(on: win) else {
+            if let panelStarted {
+                // A tap on the panel is a one-time request. Unlike a background
+                // task, it need not wait for a full second without any hover.
+                guard here, win.isWeChat, isFront(win), !coveredByItsOwn(win) else {
+                    goo.reachGoal = nil
+                    var waiting = waitForFront(win)
+                    waiting["attempted"] = false
+                    return waiting
+                }
+                guard !weChatInput().interrupted(elapsed: CACurrentMediaTime() - panelStarted) else {
+                    goo.reachGoal = nil
+                    return ["ok": false, "stage": "interrupted", "attempted": false,
+                            "error": "检测到新的操作，未粘贴。请确认聊天后再试。"]
+                }
+            } else if await !ownerSettles(on: win) {
                 goo.reachGoal = nil
                 return waitForFront(win)
             }
@@ -973,7 +1060,7 @@ extension Controller {
             await withRealPointer(restoreCursor: !win.isWeChat) {
                 if win.isWeChat {
                     let draft = WeChatDraft(proof: proof, files: files, text: text)
-                    receipt = await fillChat(win, draft: draft, commandID: commandID)
+                    receipt = await fillChat(win, draft: draft, commandID: commandID, panelStarted: panelStarted)
                 } else {
                     try? await Task.sleep(nanoseconds: 260_000_000)
                     if await !paste(text, files: files) { receipt = ["ok": false, "error": "无法写入剪贴板，未粘贴。"] }

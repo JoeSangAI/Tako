@@ -869,12 +869,16 @@ class Turns:
 
     async def _extract_feedback(self):
         """Only the owner's own panel words, on a throwaway thread with no tools. Only the fixed words in what comes back are kept."""
+        epoch = self.feedback.consent_epoch
+        if not self.feedback.extract_due():
+            return
         try:
             answer = await self._reader(fb.EXTRACT_PROMPT, self.feedback.take_words(), effort="low", kind="feedback")
         except Exception as exc:
-            self.feedback.error("extract", exc)
+            if epoch == self.feedback.consent_epoch:
+                self.feedback.error("extract", exc)
             return
-        self.feedback.take_extract(answer)
+        self.feedback.take_extract(answer, epoch=epoch)
 
     async def feedback_forever(self):
         """Numbers go out at most once a day: after the first hour, after a job, or on quitting, whichever comes first."""

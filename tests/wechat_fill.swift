@@ -5,6 +5,24 @@ import CoreGraphics
 @main
 struct TestWeChatDraft {
     static func main() {
+        // Repeated hover samples from a Mac with a custom WeChat editor.
+        let hover = WeChatInput(motionAge: 0.724, actionAge: 2.224, held: false)
+        precondition(hover.canClick(elapsed: 0.702))
+        let crossing = WeChatInput(motionAge: 0.04, actionAge: 2.224, held: false)
+        precondition(!crossing.canClick(elapsed: 0.702))
+        precondition(!crossing.interrupted(elapsed: 0.702))
+        for age in [0, 0.16, 0.702] {
+            let change = WeChatInput(motionAge: 1, actionAge: age, held: false)
+            precondition(change.interrupted(elapsed: 0.702) && !change.canClick(elapsed: 0.702))
+        }
+        precondition(WeChatInput(motionAge: 1, actionAge: 8, held: true).interrupted(elapsed: 0.702))
+        precondition(!WeChatInput.acceptsPress(age: 8.473))
+        precondition(!WeChatInput.acceptsPress(age: -.infinity))
+        precondition(WeChatInput.acceptsPress(age: 0.702))
+        precondition(WeChatInput.clientSeries("4.2.1") == "v42")
+        precondition(WeChatInput.clientSeries("4.0.6") == "v40")
+        precondition(WeChatInput.clientSeries(nil) == nil)
+        precondition(WeChatInput.clientSeries("微信") == nil)
         for flags: CGEventFlags in [.maskCommand, [.maskCommand, .maskShift], [.maskControl, .maskCommand, .maskAlternate]] {
             precondition(WeChatDraft.isPaste(key: "v", command: flags.contains(.maskCommand)))
         }

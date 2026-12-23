@@ -2,7 +2,9 @@
 
 Everything leaves through send(), and only in the shapes checked here. On unless switched off, and off means off: nothing is counted, extracted or sent.
 """
+import functools
 import json
+import math
 import os
 import re
 import secrets
@@ -13,6 +15,31 @@ import urllib.request
 from pathlib import Path
 
 DAY = 86400
+# Both limits are enforced by the existing write-only receiver.
+MAX_STATS_BYTES = 16_000
+MAX_KEYS = 200
+FILL_STAGES = frozenset((
+    "header", "header_missing", "header_empty", "header_mismatch", "window", "editor", "focus",
+    "not_front", "covered", "sibling", "hand_moving", "interrupted", "cancelled", "duplicate",
+    "permission", "clipboard", "selection", "payload", "timeout", "expired", "reader_loading", "verified", "uncertain", "other",
+))
+
+
+def _band(value, limits):
+    for upper in limits:
+        if value < upper:
+            return "lt" + str(upper)
+    return "ge" + str(limits[-1])
+
+
+def _locked(method):
+    """Protect short state changes, not network requests or model work."""
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return call
+
 HERE = Path(__file__).resolve().parent
 # Write-only, with no key: nothing here can read anything back. Isolated test runs send nowhere unless told to.
 URL = os.environ.get("TAKO_FEEDBACK_URL", "" if os.environ.get("TAKO_HOME") else "https://8.140.200.18/tako-feedback/v1/report")
@@ -147,6 +174,8 @@ class Feedback:
     def __init__(self, runtime, version, macos, url=URL, crash_folder=Path.home() / "Library/Logs/DiagnosticReports", now=time.time):
         self.path, self.version, self.macos, self.url, self.crash_folder, self.now = Path(runtime) / "feedback.json", version, macos, url, crash_folder, now
         self.sending = threading.Lock()  # The hourly look, a job ending and quitting can all reach for the same numbers.
+        self.lock = threading.RLock()
+        self.consent_epoch = 0
         self.words = []  # (app, the owner's words, whether the turn failed); memory only, gone once read
         self.state = {"consent": None, "counts": {}, "seconds": {}, "errors": {}, "tags": {}, "crashes": [], "last_send": 0, "last_extract": 0}
         try:
@@ -160,6 +189,7 @@ class Feedback:
     def active(self):
         return bool(self.url) and self.version != "dev" and self.state["consent"] != "off"
 
+    @_locked
     def save(self):
         temporary = self.path.with_name(f".{self.path.name}.{secrets.token_hex(4)}")
         try:
@@ -171,10 +201,12 @@ class Feedback:
             temporary.unlink(missing_ok=True)
 
     # ---- the one switch ----
+    @_locked
     def choose(self, on):
         """Off forgets what was waiting, so turning it off really leaves nothing behind."""
         self.state["consent"] = "on" if on else "off"
         if not on:
+            self.consent_epoch += 1
             self.words = []
             self.state.update(counts={}, seconds={}, errors={}, tags={})
         self.save()
@@ -184,12 +216,46 @@ class Feedback:
 
     # ---- numbers ----
     def count(self, name, seconds=None):
+        self._add(((name, seconds),))
+
+    @_locked
+    def _add(self, entries):
         if not self.active:
             return
-        self.state["counts"][name] = self.state["counts"].get(name, 0) + 1
-        if seconds is not None:
-            self.state["seconds"][name] = round(self.state["seconds"].get(name, 0) + seconds, 1)
+        counts, seconds = self.state["counts"], self.state["seconds"]
+        for name, value in entries:
+            counts[name] = counts.get(name, 0) + 1
+            if value is not None and math.isfinite(value):
+                seconds[name] = round(seconds.get(name, 0) + min(86400, max(0, value)), 2)
         self.save()
+
+    def handover(self, source, stage, outcome, shape, elapsed, *, native=None, waits=0, client=None, method=None):
+        """One request or one queue exit. No ids, payload, title, filename or individual timeline."""
+        if not self.active or source not in ("panel", "task", "queue"):
+            return
+        if outcome not in ("verified", "uncertain", "stopped", "duplicate", "cancelled", "queued"):
+            return
+        if outcome == "queued" and source != "task":
+            return
+        stage = stage if stage in FILL_STAGES and stage not in ("verified", "duplicate", "cancelled") else "other"
+        entries = [(f"wx.{source}.{outcome}", elapsed)]
+        if outcome == "stopped":
+            entries.append(("wx.stop." + stage, None))
+        if outcome in ("verified", "uncertain", "stopped"):
+            for label, known in ((shape, ("text", "files", "mixed")),
+                                 (client, ("v3", "v40", "v41", "v42", "newer")),
+                                 (method, ("focused", "clicked"))):
+                if label in known:
+                    entries.append((f"wx.{label}.{outcome}", None))
+        if outcome == "uncertain":
+            entries.append(("wx.check." + stage, None))
+        if source == "panel":
+            entries.append(("wx.delay." + _band(elapsed, (1, 3, 8)), None))
+            if native is not None:
+                entries.extend((("wx.phase.before", max(0, elapsed - native)), ("wx.phase.native", native)))
+            if waits:
+                entries.append(("wx.wait." + ("recovered" if outcome == "verified" else "stopped" if outcome == "stopped" else "other"), None))
+        self._add(entries)
 
     def performance(self, timing, outcome):
         if not self.active or timing is None:
@@ -197,17 +263,13 @@ class Feedback:
         values = list(timing.fields())
         group = "slow" if values[0][1] >= 60 else "normal"
         outcome = outcome if outcome in ("stopped", "failed", "empty", "pending", "answered") else "other"
-        # The receiver has a fixed vocabulary budget. Leave space for legacy counters.
-        counts, seconds = self.state["counts"], self.state["seconds"]
-        for field, value in [*values, (outcome, None), (timing.route, None)]:
-            name = f"perf.{group}.{field}"
-            if name not in counts and len(counts) >= 175:
-                continue
-            counts[name] = counts.get(name, 0) + 1
-            if value is not None:
-                seconds[name] = round(seconds.get(name, 0) + min(86400, max(0, value)), 2)
-        self.save()
+        entries = [(f"perf.{group}.{field}", value) for field, value in
+                   [*values, (outcome, None), (timing.route, None)]]
+        entries.append(("ux.turn." + _band(values[0][1], (10, 30, 60, 180)), None))
+        entries.append(("ux.first." + ("missing" if timing.first is None else _band(timing.first, (3, 10, 30))), None))
+        self._add(entries)
 
+    @_locked
     def error(self, where, exc):
         if not self.active:
             return
@@ -217,36 +279,68 @@ class Feedback:
 
     def note_crashes(self):
         """Each report counts once."""
-        if not self.active:
-            return
-        known = set(self.state["crashes"])
-        for name, line in crash_lines(self.crash_folder).items():
-            if name not in known:
-                self.state["errors"][line] = self.state["errors"].get(line, 0) + 1
-                known.add(name)
-        self.state["crashes"] = sorted(known)[-50:]
-        self.save()
+        with self.lock:
+            if not self.active:
+                return
+            epoch = self.consent_epoch
+        reports = crash_lines(self.crash_folder)
+        with self.lock:
+            if not self.active or epoch != self.consent_epoch:
+                return
+            known = set(self.state["crashes"])
+            for name, line in reports.items():
+                if name not in known:
+                    self.state["errors"][line] = self.state["errors"].get(line, 0) + 1
+                    known.add(name)
+            self.state["crashes"] = sorted(known)[-50:]
+            self.save()
 
     def stats_due(self):
         return self.active and self.now() - self.state["last_send"] >= DAY and any(self.state[key] for key in ("counts", "errors", "tags"))
 
+    @_locked
     def stats_packet(self):
-        return {"type": "stats", "version": self.version, "macos": self.macos,
-                **{key: dict(self.state[key]) for key in ("counts", "seconds", "errors", "tags")}}
+        """Never split a duration from its denominator. Oversized tails stay local
+        until a later day; a busy install must not wedge all future delivery."""
+        keys = ("counts", "seconds", "errors", "tags")
+        head = {"type": "stats", "version": self.version, "macos": self.macos}
+        full = {**head, **{key: dict(self.state[key]) for key in keys}}
+        if (all(len(full[k]) <= MAX_KEYS for k in keys) and
+                len(json.dumps(full, ensure_ascii=False).encode()) <= MAX_STATS_BYTES):
+            return full
+        packet = {**head, **{k: {} for k in keys}}
+        budget = MAX_STATS_BYTES - len(json.dumps(packet, ensure_ascii=False).encode())
+        for key in ("counts", "errors", "tags"):
+            for name, value in full[key].items():
+                if len(packet[key]) == MAX_KEYS:
+                    break
+                pair = [(key, value)]
+                if key == "counts" and name in full["seconds"]:
+                    pair.append(("seconds", full["seconds"][name]))
+                size = sum(len(json.dumps({name: number}, ensure_ascii=False).encode()) - (0 if packet[k] else 2)
+                           for k, number in pair)
+                if size > budget:
+                    break
+                for k, number in pair:
+                    packet[k][name] = number
+                budget -= size
+        return packet
 
+    @_locked
     def sent_stats(self, packet):
         """Only what went out is forgotten: anything counted while it was on its way stays for next time."""
         for key in ("counts", "seconds", "errors", "tags"):
             for name, value in packet[key].items():
                 left = round(self.state[key].get(name, 0) - value, 2)
-                if left > 0:
-                    self.state[key][name] = left
+                if left > 0 or key == "seconds" and name in self.state["counts"]:
+                    self.state[key][name] = max(0, left)
                 else:
                     self.state[key].pop(name, None)
         self.state["last_send"] = self.now()
         self.save()
 
     # ---- what they wanted Tako to do ----
+    @_locked
     def heard(self, app, text, failed=False):
         if self.active and (text or failed):
             self.words = [*self.words, (re.sub(r"[\r\n|]", " ", str(app or ""))[:40], str(text)[:300], failed)][-50:]
@@ -257,6 +351,7 @@ class Feedback:
             return False
         return len(self.words) >= 5 or any(failed or TROUBLE.search(text) for _, text, failed in self.words)
 
+    @_locked
     def take_words(self):
         """The text the throwaway thread reads. Taking them forgets them."""
         words, self.words = self.words, []
@@ -264,8 +359,9 @@ class Feedback:
         self.save()
         return "\n".join(f"[{app or '未知应用'}{'｜这一轮失败了' if failed else ''}] {said}" for app, said, failed in words)
 
-    def take_extract(self, answer):
-        if not self.active:
+    @_locked
+    def take_extract(self, answer, epoch=None):
+        if not self.active or epoch is not None and epoch != self.consent_epoch:
             return
         for tag in parse_extract(answer):
             self.state["tags"][tag] = self.state["tags"].get(tag, 0) + 1
@@ -275,14 +371,22 @@ class Feedback:
         """At most once a day. Never as Tako starts, when it has nothing to say yet but that it started: the first numbers wait for
         the first job, the first hour or quitting, so a day of trying it out reaches the author even if Tako is never opened again."""
         with self.sending:
-            if not self.stats_due():
-                return False
-            packet = self.stats_packet()
+            with self.lock:
+                if not self.stats_due():
+                    return False
+                epoch, packet = self.consent_epoch, self.stats_packet()
             try:
                 self.send(packet, timeout)
             except (OSError, ValueError):  # Offline: the numbers wait for the next chance.
                 return False
-            self.sent_stats(packet)
+            with self.lock:
+                if epoch == self.consent_epoch:
+                    self.sent_stats(packet)
+                else:
+                    # This batch left before the switch changed. Keep the daily
+                    # limit, but never subtract from a fresh opt-in's counters.
+                    self.state["last_send"] = self.now()
+                    self.save()
             return True
 
     def say_packet(self, kind, text):
