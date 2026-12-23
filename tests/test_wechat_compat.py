@@ -507,6 +507,16 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
         let panel = CGRect(x: 0, y: 0, width: 758, height: 700)
         let box = CGRect(x: 316, y: 19, width: 111, height: 15)
         precondition(WeChatCaption.heading(box, in: panel))
+        // A member count is often exposed as a very short label of its own.
+        let suffix = CGRect(x: 430, y: 19, width: 21, height: 15)
+        precondition(WeChatCaption.heading(suffix, in: panel))
+        precondition(!WeChatCaption.heading(suffix.offsetBy(dx: 0, dy: 45), in: panel))
+        precondition(WeChatCaption.label(value: "", title: nil, description: "产品讨论组 (12)") == "产品讨论组 (12)")
+        precondition(WeChatCaption.label(value: "产品讨论组 (13)", title: "产品讨论组 (12)", description: nil) == nil)
+        precondition(WeChatCaption.label(value: "产品讨论组", title: nil, description: "文本") == "产品讨论组")
+        precondition(WeChatCaption.label(value: nil, title: nil, description: "微信 (3)") == nil)
+        precondition(WeChatCaption.label(value: nil, title: "", description: "通讯录") == nil)
+        precondition(WeChatCaption.label(value: "(8)", title: nil, description: nil) == "(8)")
         precondition(!WeChatCaption.heading(box.offsetBy(dx: 0, dy: 45), in: panel))
         precondition(!WeChatCaption.heading(box.offsetBy(dx: -300, dy: 0), in: panel))
         // Exercise the actual pixel classifier with the dimensions of the
@@ -532,6 +542,19 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
         rejectBlank()
         precondition(Skin(systemDark: false).paper == [255, 255, 255])
         precondition(Skin(systemDark: true).dark)
+        // The same material across the strip can vary in opacity. Do not
+        // confuse premultiplication with ink, or discard text on glass.
+        bitmap.clear(all)
+        for (index, opacity) in [0.68, 0.82, 0.98].enumerated() {
+            bitmap.setFillColor(gray: 1, alpha: CGFloat(opacity))
+            bitmap.fill(CGRect(x: index * 506, y: 0, width: 506, height: 124))
+        }
+        rejectBlank()
+        bitmap.setFillColor(gray: 0, alpha: 1)
+        bitmap.fill(CGRect(x: 632, y: 56, width: 222, height: 30))
+        let glass = bitmap.makeImage()!
+        precondition(WindowPixels(glass)?.hasContent == true)
+        precondition(Skin(wechatHeader: glass)?.paper == [255, 255, 255])
         for dark in [true, false] {
             bitmap.clear(all)
             bitmap.setFillColor(gray: dark ? 0.13 : 1, alpha: 1)

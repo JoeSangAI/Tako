@@ -192,12 +192,19 @@ extension Controller {
                 if decision.send {
                     // Local diagnostics only. Neither pixels nor any title text.
                     let source = caption != nil ? "caption" : band != nil ? "image" : preparing ? "loading" : read == nil ? "unavailable" : "empty"
+                    let sharing: String
+                    if decision.unreadable,
+                       let info = WeChatCaption.windowInfo(pid: frontPID, windowID: id, frame: current.frame) {
+                        sharing = info.hidden ? " sharing=hidden" : " sharing=available"
+                    } else {
+                        sharing = ""
+                    }
                     let rows = decision.unreadable ? [] : titles.map { $0.lines + $0.others } ?? []
                     self.sentBand = decision.unreadable ? 0 : band ?? 0
                     if decision.settled { self.headerLooking = false }
                     self.tellChat(["titles": rows, "settled": decision.settled, "windowID": String(id),
                                    "readerLoading": decision.unreadable && preparing],
-                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0) source=\(source)")
+                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0) source=\(source)\(sharing)")
                 }
                 if let delay = decision.delay { self.scheduleHeaderRead(after: delay) }
                 if decision.unreadable {
@@ -274,6 +281,8 @@ extension Controller {
             config.width = Int(width * 2)
             config.height = 124
             config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.ignoreShadowsSingleWindow = true
+            if #available(macOS 14.2, *) { config.includeChildWindows = false }
             config.showsCursor = false
             // A WeChat window closed or hidden mid-read never answers; waiting on it left every later read "busy" until a restart.
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }

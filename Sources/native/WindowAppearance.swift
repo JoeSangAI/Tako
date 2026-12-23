@@ -21,21 +21,31 @@ struct WindowPixels {
         ys = dy..<(h - dy)
     }
 
+    // Core Graphics stores premultiplied RGB. On a translucent title bar
+    // compare the actual shade, not the amount of opacity. Ignore the
+    // transparent margins and very faint shadows entirely.
+    private func color(_ data: UnsafePointer<UInt8>, _ index: Int) -> (Int, Int, Int)? {
+        let alpha = Int(data[index + 3])
+        guard alpha >= 128 else { return nil }
+        if alpha == 255 { return (Int(data[index]), Int(data[index + 1]), Int(data[index + 2])) }
+        func channel(_ i: Int) -> Int { min(255, (Int(data[i]) * 255 + alpha / 2) / alpha) }
+        return (channel(index), channel(index + 1), channel(index + 2))
+    }
+
     var hasContent: Bool {
         guard let data = bitmap.data?.assumingMemoryBound(to: UInt8.self) else { return false }
-        var opaque = 0, different = 0, sample = -1
+        var visible = 0, different = 0
+        var sample: (Int, Int, Int)?
         for y in ys {
             for x in xs {
-                let i = (y * bitmap.width + x) * 4
-                guard data[i + 3] >= 248 else { continue }
-                opaque += 1
-                if sample < 0 { sample = i; continue }
-                if abs(Int(data[i]) - Int(data[sample])) > 12 ||
-                    abs(Int(data[i+1]) - Int(data[sample+1])) > 12 ||
-                    abs(Int(data[i+2]) - Int(data[sample+2])) > 12 { different += 1 }
+                guard let pixel = color(data, (y * bitmap.width + x) * 4) else { continue }
+                visible += 1
+                guard let first = sample else { sample = pixel; continue }
+                if abs(pixel.0 - first.0) > 12 || abs(pixel.1 - first.1) > 12 ||
+                    abs(pixel.2 - first.2) > 12 { different += 1 }
             }
         }
-        return opaque * 3 >= xs.count * ys.count * 2 && different >= 4
+        return visible * 3 >= xs.count * ys.count * 2 && different >= 4 && visible - different >= 4
     }
 
     // The right half of the title strip is over the conversation, away
@@ -47,9 +57,7 @@ struct WindowPixels {
         let columns = (bitmap.width * 3 / 5)..<(bitmap.width * 9 / 10)
         for y in ys {
             for x in columns {
-                let i = (y * bitmap.width + x) * 4
-                guard data[i + 3] >= 248 else { continue }
-                let r = Int(data[i]), g = Int(data[i+1]), b = Int(data[i+2])
+                guard let (r, g, b) = color(data, (y * bitmap.width + x) * 4) else { continue }
                 guard max(r, g, b) - min(r, g, b) < 32 else { continue }
                 let k = (r + g + b) / 12
                 shades[k] += 1

@@ -18,8 +18,25 @@ enum WeChatCaption {
     }
 
     static func heading(_ box: CGRect, in window: CGRect) -> Bool {
-        window.contains(box) && box.width >= 30 && box.height >= 9 && box.height <= 40 &&
+        // A single-digit count and a one-character name can both be
+        // narrower than a toolbar button. Neither one is a title on its own.
+        window.contains(box) && box.width >= 8 && box.height >= 9 && box.height <= 40 &&
             box.minX >= window.minX + 52 && box.minY >= window.minY + 3 && box.maxY <= window.minY + 51
+    }
+
+    /// Clients expose a title as the value of a static label, the title of a
+    /// control or just its accessible label. A description is only evidence
+    /// when it is a complete group heading, never a fragment or a tooltip.
+    static func label(value: String?, title: String?, description: String?) -> String? {
+        let texts = [value, title].compactMap { $0?.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard texts.allSatisfy({ $0.count <= 180 && $0.rangeOfCharacter(from: .controlCharacters) == nil }),
+              Set(texts).count <= 1 else { return nil }
+        let named = group(description)
+        if let text = texts.first {
+            if let named, named != text { return nil }
+            return text
+        }
+        return named
     }
 
     static func windowInfo(pid: pid_t, windowID: Int, frame: CGRect) -> (group: String?, hidden: Bool)? {
@@ -77,8 +94,21 @@ enum WeChatCaption {
                   AXValueGetValue(extent as! AXValue, .cgSize, &size) else { return nil }
             return CGRect(origin: point, size: size)
         }
-        // Stop at lists, scroll views and editable controls. For a label,
-        // check the rectangle and the exact window before asking for text.
+        // Don't probe a list, scroll view or editable control. Check the
+        // rectangle and the exact window before asking a heading for text.
+        var seen = [AXUIElement]()
+        func inspect(_ element: AXUIElement, role: String) {
+            guard ["AXStaticText", "AXHeading", "AXButton"].contains(role),
+                  !seen.contains(where: { CFEqual($0, element) }),
+                  let box = bounds(element), heading(box, in: frame),
+                  let owner = attr(element, kAXWindowAttribute), CFEqual(owner, window) else { return }
+            seen.append(element)
+            let value = role == "AXStaticText" ? attr(element, kAXValueAttribute) as? String : nil
+            guard let text = label(value: value, title: attr(element, kAXTitleAttribute) as? String,
+                                   description: attr(element, kAXDescriptionAttribute) as? String) else { return }
+            labels.append((box.minX - frame.minX, box.maxX - frame.minX, (box.minY - frame.minY) / 62,
+                           (box.maxY - frame.minY) / 62, text, []))
+        }
         var budget = 48
         func visit(_ parent: AXUIElement, depth: Int) {
             guard depth <= 4, budget > 0, CACurrentMediaTime() < until else { return }
@@ -93,16 +123,40 @@ enum WeChatCaption {
                     if let box = bounds(element), strip.intersects(box) { visit(element, depth: depth + 1) }
                     continue
                 }
-                guard ["AXStaticText", "AXHeading", "AXButton"].contains(role),
-                      let box = bounds(element), heading(box, in: frame),
-                      let owner = attr(element, kAXWindowAttribute), CFEqual(owner, window) else { continue }
-                let value = attr(element, role == "AXStaticText" ? kAXValueAttribute : kAXTitleAttribute) as? String
-                guard let text = value, text.count <= 180 else { continue }
-                labels.append((box.minX - frame.minX, box.maxX - frame.minX, (box.minY - frame.minY) / 62,
-                               (box.maxY - frame.minY) / 62, text, []))
+                inspect(element, role: role)
             }
         }
         visit(window, depth: 0)
+        // Some toolkits identify the title through AXTitleUIElement without
+        // listing it as a child. Others expose the label under the title bar
+        // only on a point query. This is read-only and scoped to this app.
+        if let raw = attr(window, kAXTitleUIElementAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID() {
+            let element = raw as! AXUIElement
+            if let role = attr(element, kAXRoleAttribute) as? String { inspect(element, role: role) }
+        }
+        func inTitleBar(_ element: AXUIElement) -> Bool {
+            var node = element
+            for _ in 0..<8 {
+                guard CACurrentMediaTime() < until, let raw = attr(node, kAXParentAttribute),
+                      CFGetTypeID(raw) == AXUIElementGetTypeID() else { return false }
+                node = raw as! AXUIElement
+                if CFEqual(node, window) { return true }
+                guard let role = attr(node, kAXRoleAttribute) as? String,
+                      ["AXGroup", "AXSplitGroup", "AXToolbar"].contains(role) else { return false }
+            }
+            return false
+        }
+        if labels.isEmpty && budget > 0 {
+            for fraction: CGFloat in [0.5, 0.4, 0.6, 0.3, 0.7, 0.2] {
+                guard CACurrentMediaTime() < until else { return nil }
+                var raw: AXUIElement?
+                guard AXUIElementCopyElementAtPosition(app, Float(strip.minX + strip.width * fraction),
+                                                       Float(strip.midY), &raw) == .success,
+                      let element = raw, let role = attr(element, kAXRoleAttribute) as? String,
+                      inTitleBar(element) else { continue }
+                inspect(element, role: role)
+            }
+        }
         let rows = WeChatHeaderLayout.read(labels, width: frame.width, known: 0)
         let names = Set(rows.lines.compactMap(group))
         return budget > 0 && CACurrentMediaTime() < until && names.count == 1 ? names.first : nil

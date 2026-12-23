@@ -83,11 +83,15 @@ enum Hands {
         WindowPixels(image)?.hasContent != true
     }
 
-    /// One short stream, scoped to the requested windows even during startup.
-    /// A static window may supply its only complete frame during the filter
-    /// update itself. Mark the start of the request, not its completion.
-    static func streamed(display: SCDisplay, windows: [SCWindow], area: CGRect, scale: CGFloat) async -> CGImage? {
+    /// Scoped to the requested windows even during startup. Some compositors
+    /// supply the only complete frame of a static title as the stream starts.
+    static func streamed(display: SCDisplay, windows: [SCWindow], area: CGRect, scale: CGFloat,
+                         independent: Bool = false, titleOnly: Bool = false) async -> CGImage? {
         guard !windows.isEmpty, area.width > 0, area.height > 0, !Task.isCancelled else { return nil }
+        if independent {
+            guard titleOnly, windows.count == 1, area.origin == .zero, area.height <= 62,
+                  area.width <= windows[0].frame.width, area.height <= windows[0].frame.height else { return nil }
+        }
         final class Frames: NSObject, SCStreamOutput {
             let context = CIContext()
             let lock = NSLock()
@@ -131,21 +135,33 @@ enum Hands {
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = false
         config.capturesAudio = false
+        if titleOnly {
+            config.ignoreShadowsSingleWindow = true
+            config.ignoreShadowsDisplay = true
+            if #available(macOS 14.2, *) { config.includeChildWindows = false }
+        }
         config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
         let frames = Frames()
-        func targetOnly() -> SCContentFilter { SCContentFilter(display: display, including: windows) }
+        func targetOnly() -> SCContentFilter {
+            if independent { return SCContentFilter(desktopIndependentWindow: windows[0]) }
+            return SCContentFilter(display: display, including: windows)
+        }
         let stream = SCStream(filter: targetOnly(), configuration: config, delegate: nil)
         do {
             try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: DispatchQueue(label: "tako.streamed"))
+            if titleOnly { frames.begin() }
             try await stream.startCapture()
-            try await Task.sleep(nanoseconds: 100_000_000)
+            if !titleOnly { try await Task.sleep(nanoseconds: 100_000_000) }
             var result: CGImage?
-            // Ask for one more complete frame after the compositor settles
-            // if the first filter refresh gave only a transition or no frame.
-            for waits in [6, 8] {
+            // The first title frame is already target-only. If no usable
+            // frame arrives, refresh once with exactly the same filter.
+            for attempt in 0..<2 {
                 try Task.checkCancellation()
-                frames.begin()
-                try await stream.updateContentFilter(targetOnly())
+                if !titleOnly || attempt > 0 {
+                    frames.begin()
+                    try await stream.updateContentFilter(targetOnly())
+                }
+                let waits = titleOnly ? 3 : (attempt == 0 ? 6 : 8)
                 for _ in 0..<waits {
                     try await Task.sleep(nanoseconds: 75_000_000)
                     if let image = frames.take(), image.width == config.width, image.height == config.height, !flat(image) {
@@ -173,6 +189,17 @@ enum Hands {
         guard window.isOnScreen,
               let display = content.displays.first(where: { $0.frame.contains(CGPoint(x: window.frame.midX, y: window.frame.midY)) }) else { return fallback }
         let area = source.offsetBy(dx: window.frame.minX - display.frame.minX, dy: window.frame.minY - display.frame.minY)
+        if requireContent, source.origin == .zero, source.height <= 62 {
+            // A single-window stream uses local coordinates, including when
+            // the title bar straddles two displays. Only use this alternative
+            // for a shareable window, with the same crop as the one-shot.
+            if let pid = window.owningApplication?.processID,
+               WeChatCaption.windowInfo(pid: pid, windowID: Int(window.windowID), frame: window.frame)?.hidden == false,
+               let image = await streamed(display: display, windows: [window], area: source, scale: scale,
+                                          independent: true, titleOnly: true) { return image }
+            guard !Task.isCancelled else { return nil }
+            return await streamed(display: display, windows: [window], area: area, scale: scale, titleOnly: true)
+        }
         return await streamed(display: display, windows: [window], area: area, scale: scale) ?? fallback
     }
 
