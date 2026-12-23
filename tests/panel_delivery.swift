@@ -13,6 +13,57 @@ func part(_ start: String, _ end: String) -> Substring {
     return slice[..<slice.range(of: end)!.lowerBound]
 }
 let test = """
+{
+  const $ = id => document.getElementById(id);
+  document.body.classList.add('wechat');
+  document.body.innerHTML = '<button id="who"></button><div id="picker"><input id="q"><div id="hits"></div></div>';
+  \(part("const mixRGB =", "let closing;"))
+  const white = [255,255,255], dark = [33,33,33];
+  for (const paper of [dark,white]) {
+    window.setSkin({paper, bar:paper, dark:paper===dark, barHeight:52, corner:11});
+    if (document.documentElement.style.getPropertyValue('--paper') !== css(paper)) return false;
+  }
+  const inWeChat = true, pickable = true, appName = '微信';
+  const setText = (el, value) => { el.textContent = value; };
+  function title(s) {
+    \(part("const heading = s.looking", "shownKey = s.looking"))
+    return $('who').textContent;
+  }
+  const group = '产品讨论组 (12)';
+  if (title({wechat_lost:true,chat:group}) !== group || title({unknown:true,chat:group}).includes(group)) return false;
+
+  let gen = 1;
+  const queries = [], picks = [];
+  const api = async (path, body) => {
+    if (path === '/attach') { picks.push(body); return {ok:true}; }
+    if (!path.startsWith('/chats?q=')) throw Error(path);
+    return new Promise(resolve => queries.push(resolve));
+  };
+  window.tickSoon = () => {};
+  \(part("let searching, searchRevision", "// 待办 in the header"))
+  const idle = () => new Promise(done => setTimeout(done, 20));
+  async function search(name) {
+    const n = queries.length;
+    $('q').value = name; $('q').oninput();
+    for (let i=0; i<100 && queries.length===n; ++i) await idle();
+    if (queries.length!==n+1) throw Error('missing query');
+  }
+  $('who').click();
+  await search('小林'); await search('阿花');
+  queries[1]([{username:'ahua',name:'阿花'}]); await idle();
+  queries[0]([{username:'xiaolin',name:'小林'}]); await idle();
+  if ($('hits').textContent !== '阿花') return false;
+  const old = $('hits').firstChild;
+  ++gen; closePicker(); old.click();
+  if (picks.length || $('q').value || $('hits').childElementCount) return false;
+  $('who').click();
+  await search('阿花');
+  queries[2]([{username:'ahua',name:'阿花'}]); await idle();
+  const now = $('hits').firstChild;
+  now.click(); now.click(); await idle();
+  if (picks.length!==1 || picks[0].gen!==gen || picks[0].username!=='ahua') return false;
+  document.body.replaceChildren();
+}
 const gen = 1, calls = [], native = {postMessage: m => calls.push(m)};
 const api = async () => ({ok:false, unverified:true}), showError = () => {};
 document.body.dataset.app = '微信';
