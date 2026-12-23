@@ -63,19 +63,9 @@ enum Hands {
     }
 
     /// ScreenCaptureKit never answers for a minimized window or a hidden app's, and the whole tool call would wait for it.
-    static func shot(_ filter: SCContentFilter, _ config: SCStreamConfiguration) async -> CGImage? {
-        await withCheckedContinuation { (done: CheckedContinuation<CGImage?, Never>) in
-            let lock = NSLock()
-            var answered = false
-            let answer: (CGImage?) -> Void = { image in
-                lock.lock()
-                defer { lock.unlock() }
-                guard !answered else { return }
-                answered = true
-                done.resume(returning: image)
-            }
+    static func shot(_ filter: SCContentFilter, _ config: SCStreamConfiguration, timeout: TimeInterval = 3) async -> CGImage? {
+        await CaptureReply.within(timeout) { answer in
             SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, _ in answer(image) }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { answer(nil) }
         }
     }
 
@@ -83,8 +73,9 @@ enum Hands {
         WindowPixels(image)?.hasContent != true
     }
 
-    /// Scoped to the requested windows even during startup. Some compositors
-    /// supply the only complete frame of a static title as the stream starts.
+    /// A static, single-window stream may only draw once. The display-based
+    /// fallback instead needs a real filter change, as in 0.3.7. Start it
+    /// with an empty allowlist, then select only the requested window.
     static func streamed(display: SCDisplay, windows: [SCWindow], area: CGRect, scale: CGFloat,
                          independent: Bool = false, titleOnly: Bool = false) async -> CGImage? {
         guard !windows.isEmpty, area.width > 0, area.height > 0, !Task.isCancelled else { return nil }
@@ -103,21 +94,26 @@ enum Hands {
                 cutoff = CMClockGetTime(CMClockGetHostTimeClock())
                 lock.unlock()
             }
+            func end() {
+                lock.lock()
+                latest = nil
+                cutoff = .invalid
+                lock.unlock()
+            }
             func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
                 guard type == .screen, buffer.isValid,
                       let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-                      let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
-                      let pixel = CMSampleBufferGetImageBuffer(buffer) else { return }
+                      let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete else { return }
                 let timestamp = CMSampleBufferGetPresentationTimeStamp(buffer)
                 guard timestamp.isNumeric else { return }
                 lock.lock()
                 let fresh = cutoff.isValid && CMTimeCompare(timestamp, cutoff) >= 0
                 lock.unlock()
-                guard fresh else { return }
+                guard fresh, let pixel = CMSampleBufferGetImageBuffer(buffer) else { return }
                 let picture = CIImage(cvPixelBuffer: pixel)
                 guard let image = context.createCGImage(picture, from: picture.extent) else { return }
                 lock.lock()
-                if CMTimeCompare(timestamp, cutoff) >= 0 { latest = image }
+                if cutoff.isNumeric && CMTimeCompare(timestamp, cutoff) >= 0 { latest = image }
                 lock.unlock()
             }
             func take() -> CGImage? {
@@ -146,35 +142,57 @@ enum Hands {
             if independent { return SCContentFilter(desktopIndependentWindow: windows[0]) }
             return SCContentFilter(display: display, including: windows)
         }
-        let stream = SCStream(filter: targetOnly(), configuration: config, delegate: nil)
+        let switchToTitle = titleOnly && !independent
+        let initial = switchToTitle
+            ? SCContentFilter(display: display, including: [SCRunningApplication](), exceptingWindows: [])
+            : targetOnly()
+        let stream = SCStream(filter: initial, configuration: config, delegate: nil)
+        let deadline = CACurrentMediaTime() + (titleOnly ? 1.15 : 3.5)
+        func selectTarget() async -> Bool {
+            let changed: Bool? = await CaptureReply.within(deadline - CACurrentMediaTime()) { done in
+                stream.updateContentFilter(targetOnly()) { error in done(error == nil) }
+            }
+            return changed == true && !Task.isCancelled
+        }
         do {
             try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: DispatchQueue(label: "tako.streamed"))
-            if titleOnly { frames.begin() }
-            try await stream.startCapture()
-            if !titleOnly { try await Task.sleep(nanoseconds: 100_000_000) }
-            var result: CGImage?
-            // The first title frame is already target-only. If no usable
-            // frame arrives, refresh once with exactly the same filter.
+            defer {
+                frames.end()
+                stream.stopCapture(completionHandler: { _ in })
+            }
+            if independent { frames.begin() }
+            let started: Bool? = await CaptureReply.within(deadline - CACurrentMediaTime()) { done in
+                stream.startCapture { error in done(error == nil) }
+            }
+            guard started == true, !Task.isCancelled else { return nil }
+            if switchToTitle {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                // Ignore all startup frames, including those queued before the
+                // system confirmed the switch. Never sample the desktop.
+                guard await selectTarget() else { return nil }
+                frames.begin()
+            } else if !titleOnly {
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
             for attempt in 0..<2 {
                 try Task.checkCancellation()
                 if !titleOnly || attempt > 0 {
+                    // A slow compositor may still be changing filters. Drop
+                    // the transition and ask for a fresh target-only frame.
                     frames.begin()
-                    try await stream.updateContentFilter(targetOnly())
+                    guard await selectTarget() else { return nil }
                 }
                 let waits = titleOnly ? 3 : (attempt == 0 ? 6 : 8)
                 for _ in 0..<waits {
                     try await Task.sleep(nanoseconds: 75_000_000)
+                    guard CACurrentMediaTime() <= deadline else { return nil }
                     if let image = frames.take(), image.width == config.width, image.height == config.height, !flat(image) {
-                        result = image
-                        break
+                        return image
                     }
                 }
-                if result != nil { break }
             }
-            try? await stream.stopCapture()
-            return result
+            return nil
         } catch {
-            try? await stream.stopCapture()
             return nil
         }
     }

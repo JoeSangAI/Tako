@@ -91,7 +91,7 @@ extension Controller {
     }
 
     /// Tells the brain which chat a chat app shows, numbered so a late answer never overrides a newer one. The reply carries the brain's answer:
-    /// kept for the promises compared here, and the panel redrawn at once. The timing line holds only milliseconds.
+    /// kept for the promises compared here, and the panel redrawn at once. No title or chat identifier is logged.
     func tellChat(_ body: [String: Any], timing: String = "") {
         headerSeq += 1
         let seq = headerSeq, window = target?.id
@@ -108,7 +108,11 @@ extension Controller {
                     self.entrusted.wake()
                 }
                 let brainMs = answer["ms"] as? Int ?? -1
-                if !timing.isEmpty { self.log("\(timing) brain=\(brainMs)ms total=\(Int((CACurrentMediaTime() - sent) * 1000))ms") }
+                if !timing.isEmpty {
+                    let confirmed = answer["looking"] as? Bool == false && (answer["chat"] as? String)?.isEmpty == false
+                    let state = body["titles"] == nil ? "" : " confirmed=\(confirmed ? 1 : 0)"
+                    self.log("\(timing) brain=\(brainMs)ms total=\(Int((CACurrentMediaTime() - sent) * 1000))ms\(state)")
+                }
             }
         }
     }
@@ -155,12 +159,14 @@ extension Controller {
             // A hidden window can still have a readable title. Ask for it
             // first, without waiting for a blank picture or a second stream.
             // Keep these labels out of the shared capture used by fillChat.
-            let direct = WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame, hiddenOnly: true)
+            var status = WeChatCaption.State.unavailable
+            let direct = WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame, hiddenOnly: true) { status = $0 }
             let read = direct == nil ? await capture.read(windowID: id, width: width, listEnd: listEnd,
                                                           frontPID: frontPID, notBefore: max(began, clickAt)) : nil
             let caption = direct ?? (read?.lines.isEmpty != false && !Task.isCancelled
-                ? WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame) : nil)
+                ? WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame) { status = $0 } : nil)
             let titles: HeaderCapture.Result? = caption.map { (0, [$0], [], listEnd) } ?? read
+            let systemTitle = status
             let preparing = await HeaderRecognition.shared.preparing
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -202,9 +208,10 @@ extension Controller {
                     let rows = decision.unreadable ? [] : titles.map { $0.lines + $0.others } ?? []
                     self.sentBand = decision.unreadable ? 0 : band ?? 0
                     if decision.settled { self.headerLooking = false }
+                    let group = !decision.unreadable && titles?.lines.first.flatMap(WeChatCaption.group) != nil
                     self.tellChat(["titles": rows, "settled": decision.settled, "windowID": String(id),
                                    "readerLoading": decision.unreadable && preparing],
-                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0) source=\(source)\(sharing)")
+                                  timing: "chat wechat since-click=\(Int((began - clickAt) * 1000))ms wait=\(late)ms read=\(Int((now - began) * 1000))ms settled=\(decision.settled ? 1 : 0) source=\(source)\(sharing) ax=\(systemTitle.rawValue) group=\(group ? 1 : 0)")
                 }
                 if let delay = decision.delay { self.scheduleHeaderRead(after: delay) }
                 if decision.unreadable {
@@ -270,8 +277,11 @@ extension Controller {
         do {
             guard CGPreflightScreenCaptureAccess() else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let window = content.windows.first(where: { Int($0.windowID) == windowID }),
+            let available: SCShareableContent? = await CaptureReply.within(0.65) { done in
+                SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, _ in done(content) }
+            }
+            guard let content = available, !Task.isCancelled,
+                  let window = content.windows.first(where: { Int($0.windowID) == windowID }),
                   window.owningApplication?.bundleIdentifier == weChatBundle,
                   onlyFrontPid == nil || window.owningApplication?.processID == onlyFrontPid else { return nil }
             // The app may have resized between the event and the capture.
@@ -286,7 +296,9 @@ extension Controller {
             config.showsCursor = false
             // A WeChat window closed or hidden mid-read never answers; waiting on it left every later read "busy" until a restart.
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
-            let plain = await Hands.shot(SCContentFilter(desktopIndependentWindow: window), config)
+            let plain = await Hands.shot(SCContentFilter(desktopIndependentWindow: window), config, timeout: 0.45)
+            guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return nil }
+            if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
             // WeChat's window can screenshot as one flat colour; the stream still shows it.
             let image = await Hands.seen(window, in: content, source: config.sourceRect, scale: 2, plain: plain, requireContent: true)
             guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return nil }

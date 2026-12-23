@@ -1,6 +1,28 @@
 import Foundation
 import QuartzCore
 
+/// A closing window can strand a ScreenCaptureKit callback. Resolve the
+/// waiter once, so the next selection never depends on that old window.
+enum CaptureReply {
+    static func within<Value>(_ seconds: TimeInterval,
+                              _ request: (@escaping (Value?) -> Void) -> Void) async -> Value? {
+        guard seconds > 0, !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var pending: CheckedContinuation<Value?, Never>? = continuation
+            let finish: (Value?) -> Void = { value in
+                lock.lock()
+                let reply = pending
+                pending = nil
+                lock.unlock()
+                reply?.resume(returning: value)
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { finish(nil) }
+            request(finish)
+        }
+    }
+}
+
 /// Follow the controls that are present. A detached conversation has no list.
 /// In some layouts the count is a second observation and the menu is three dots.
 enum WeChatHeaderLayout {

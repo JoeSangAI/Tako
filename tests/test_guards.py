@@ -883,7 +883,21 @@ class WorkbenchTakesOnlyOwnersWords(unittest.TestCase):
         # ScreenCaptureKit never answers for a minimized or hidden window: every picture for the model goes through the one with a limit.
         live = hands[hands.index("static func captureLive"):hands.index("/// Text and where it is")]
         self.assertNotIn("SCScreenshotManager", live)
-        self.assertIn("asyncAfter(deadline: .now() + 3)", hands[hands.index("static func shot"):hands.index("static func captureLive")])
+        shot = hands[hands.index("static func shot"):hands.index("static func flat")]
+        self.assertIn("timeout: TimeInterval = 3", shot)
+        self.assertIn("await CaptureReply.within(timeout)", shot)
+        deadline = (ROOT / "Sources/native/HeaderCapture.swift").read_text().split("enum CaptureReply {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("asyncAfter(deadline: .now() + seconds) { finish(nil) }", deadline)
+        stream = hands[hands.index("static func streamed"):hands.index("static func seen")]
+        self.assertNotIn("excludingApplications:", stream)
+        self.assertNotIn("excludingWindows:", stream)
+        self.assertIn("including: [SCRunningApplication](), exceptingWindows: []", stream)
+        self.assertIn("SCContentFilter(display: display, including: windows)", stream)
+        self.assertLess(stream.index("guard fresh"), stream.index("CMSampleBufferGetImageBuffer"))
+        transition = stream.split("if switchToTitle {", 1)[1].split("} else", 1)[0]
+        self.assertLess(transition.index("guard await selectTarget()"), transition.index("frames.begin()"))
+        self.assertIn("config.capturesAudio = false", stream)
+        self.assertEqual(stream.count("CaptureReply.within(deadline - CACurrentMediaTime())"), 2)
         # The owner counts as back on a window only when no window of the same app lies over it: the pointer would land on that one.
         self.assertIn("!coveredByItsOwn(win)", operate[operate.index("func ownerIsAway"):operate.index("func waitForFront")])
         look = operate[operate.index("func look(_ win"):operate.index("// MARK: acting")]

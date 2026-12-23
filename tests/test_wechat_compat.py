@@ -507,6 +507,13 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
         let panel = CGRect(x: 0, y: 0, width: 758, height: 700)
         let box = CGRect(x: 316, y: 19, width: 111, height: 15)
         precondition(WeChatCaption.heading(box, in: panel))
+        // The control holding the title can span all 52 pt of the bar.
+        let fullBar = CGRect(x: 316, y: 0, width: 148, height: 52)
+        precondition(WeChatCaption.heading(fullBar, in: panel))
+        precondition(WeChatCaption.heading(fullBar.offsetBy(dx: 0, dy: 1), in: panel))
+        precondition(WeChatCaption.heading(CGRect(x: 301, y: 0, width: 146, height: 54), in: panel))
+        precondition(!WeChatCaption.heading(fullBar.offsetBy(dx: 0, dy: 3), in: panel))
+        precondition(!WeChatCaption.heading(fullBar.offsetBy(dx: -314, dy: 0), in: panel))
         // A member count is often exposed as a very short label of its own.
         let suffix = CGRect(x: 430, y: 19, width: 21, height: 15)
         precondition(WeChatCaption.heading(suffix, in: panel))
@@ -662,6 +669,19 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
         await beforeResize.finish()
         let stale = await outdated.value
         precondition(stale == nil && updated?.lines == ["产品讨论组 (13)"])
+        // Closing a window can strand a ScreenCaptureKit callback. A late
+        // answer must neither resume it twice nor win the next selection.
+        var closed: ((String?) -> Void)?
+        let expiredWindow: String? = await CaptureReply.within(0.02) { closed = $0 }
+        precondition(expiredWindow == nil)
+        let reopened: String? = await CaptureReply.within(1) { done in
+            closed?(title[0])
+            done("产品讨论组 (13)")
+            done(title[0])
+        }
+        precondition(reopened == "产品讨论组 (13)")
+        let unavailable: String? = await CaptureReply.within(0) { _ in preconditionFailure() }
+        precondition(unavailable == nil)
         let slow = FirstFrame()
         let recognizer = HeaderRecognition(grace: 30_000_000)
         let delayed = await recognizer.read { cpu in
