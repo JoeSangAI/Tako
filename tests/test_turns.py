@@ -533,7 +533,7 @@ class AnotherAgent(Base):
         for path in ("/decide", "/stop", "/ask"):
             request = urllib.request.Request(f"{self.tako.base}{path}?t={door['token']}", data=b'{"id": "x", "accepted": true, "text": "x"}', method="POST")
             with self.assertRaises(urllib.error.HTTPError) as refused:
-                urllib.request.urlopen(request, timeout=5)
+                self.tako.local.open(request, timeout=5)
             self.assertEqual(refused.exception.code, 403)
 
     def test_a_card_waits_for_the_owners_own_tap(self):
