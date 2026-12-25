@@ -4,11 +4,11 @@
 
 <h1 align="center">Tako · 黏人智能体</h1>
 <p align="center"><strong>你在哪个窗口做事，AI 就到哪个窗口帮忙。</strong><br>双击小章鱼，说「帮我回一下」。</p>
-<p align="center"><a href="https://github.com/JoeSangAI/Tako/releases/latest/download/Tako.zip"><strong>下载 Mac 最新版（ZIP）</strong></a>　 · 　<a href="https://joesang.me/tako/#install">安装指南</a>　 · 　<a href="https://github.com/JoeSangAI/Tako/releases/latest">更新说明</a>　 · 　<a href="https://joesang.me/tako/">产品官网</a>　 · 　<a href="docs/CONFIG.md">使用指南</a></p>
+<p align="center"><a href="https://github.com/JoeSangAI/Tako/releases/latest/download/Tako.zip"><strong>下载 Mac 最新版（ZIP）</strong></a>　 · 　<a href="https://github.com/JoeSangAI/Tako/releases/tag/windows-preview-2026-12-25"><strong>下载 Windows 预览版</strong></a>　 · 　<a href="https://joesang.me/tako/#install">Mac 安装指南</a>　 · 　<a href="https://github.com/JoeSangAI/Tako/releases/latest">Mac 更新说明</a>　 · 　<a href="https://joesang.me/tako/">产品官网</a>　 · 　<a href="docs/CONFIG.md">使用指南</a></p>
 
 [![播放 Tako 介绍片：黏在哪里，哪里就有了智能。](docs/assets/tako-film.jpg)](https://www.bilibili.com/video/BV1Ez4i6iE8H/)
 
-<p align="center"><sub>Apple 芯片 · macOS 14+ · 开源内测 · 真实任务需连接自己的 AI</sub></p>
+<p align="center"><sub>Mac 版需 Apple 芯片和 macOS 14+ · Windows 11 预览版提供 x64 与 ARM64 包 · 开源内测 · 真实任务需连接自己的 AI</sub></p>
 
 > 六组动图使用 Tako 0.3.21 的原生章鱼和交互面板。对话和结果为预写示例，外部窗口与操作由代码重现。
 
