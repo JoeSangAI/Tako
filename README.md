@@ -4,7 +4,9 @@
 
 <h1 align="center">Tako</h1>
 
-本分支提供 Windows 预览版。下载后请完整解压对应架构的压缩包，双击 `Tako.exe`。千问办公接入、测试范围和构建步骤见 [Windows 说明](docs/WINDOWS.md)。下方 Mac 安装方式仅适用于 macOS。
+[下载 Windows 11 预览版（x64 / ARM64）](https://github.com/JoeSangAI/Tako/releases/tag/windows-preview-2026-12-25)
+
+下载后请完整解压对应架构的压缩包，双击 `Tako.exe`。千问办公接入、测试范围和构建步骤见 [Windows 说明](docs/WINDOWS.md)。下方 Mac 安装方式仅适用于 macOS。
 
 <h3 align="center">黏在哪里，哪里就有了智能。</h3>
 

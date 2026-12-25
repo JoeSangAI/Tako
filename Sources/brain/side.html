@@ -201,6 +201,7 @@
   #err.show { display: block; }
   /* the box the owner talks in: what they attached, what they say, then + and send */
   form { flex: none; margin: 2px 10px 10px; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); box-shadow: 0 1px 5px rgba(0, 0, 0, .07); transition: border-color .15s; }
+  #f { cursor: text; }
   form:focus-within { border-color: var(--muted); }
   #attached { display: none; flex-wrap: wrap; gap: 6px; padding: 8px 8px 0; max-height: 156px; overflow-y: auto; }
   #attached.show { display: flex; }
@@ -218,7 +219,7 @@
   #attached { padding-left: 10px; }
   .tile button { position: absolute; top: 3px; right: 3px; width: 18px; height: 18px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: var(--btn); color: var(--btn-ink); cursor: pointer; opacity: 0; transition: opacity .12s; }
   .tile:hover button, .tile button:focus-visible { opacity: 1; }
-  #say { width: 100%; padding: 10px 12px 3px; border: 0; outline: 0; font: inherit; background: transparent; color: inherit; user-select: text; resize: none; max-height: 132px; line-height: 1.45; display: block; }
+  #say { width: 100%; min-height: 40px; padding: 10px 12px 8px; border: 0; outline: 0; font: inherit; background: transparent; color: inherit; caret-color: var(--ink); user-select: text; resize: none; max-height: 132px; line-height: 1.45; display: block; }
   #say::placeholder { color: var(--muted); }
   #picker input:focus { outline: 2px solid var(--btn); outline-offset: -1px; }
   .compose { display: flex; align-items: center; justify-content: space-between; padding: 4px 7px 7px; }
@@ -334,6 +335,7 @@ window.setOpen = function setOpen(next) {
   native?.postMessage({ open: next, wanted: width });
   if (next) {
     tryTurn += 1;
+    grow();
     $('say').focus({ preventScroll: true });
     $('log').scrollTop = $('log').scrollHeight;
   } else {
@@ -1467,11 +1469,25 @@ window.addFiles = async (paths, intended = activeContext) => {
   native?.postMessage({ pop: .7 });
 };
 window.setDropping = (on) => document.body.classList.toggle('dropping', on);
+// A context change can restore a draft while the card is display:none.
+// Measure only when visible, and reflow wrapped lines when the card changes width.
+let measuredWidth = 0;
 function grow() {
   const say = $('say');
+  measuredWidth = say.clientWidth;
   say.style.height = 'auto';
-  say.style.height = `${Math.min(132, say.scrollHeight + 2)}px`;
+  if (measuredWidth && say.value) say.style.height = `${say.scrollHeight}px`;
 }
+new ResizeObserver(() => {
+  if ($('say').clientWidth !== measuredWidth) grow();
+}).observe($('say'));
+// Only the blank space around the controls belongs to the editor. Let WebKit
+// place the caret and select text normally on presses inside the textarea.
+$('f').addEventListener('mousedown', (e) => {
+  if (e.button !== 0 || !e.target.matches('#f, .compose, #attached')) return;
+  e.preventDefault();
+  $('say').focus({ preventScroll: true });
+});
 $('say').addEventListener('input', () => { grow(); updateSend(); });
 $('say').addEventListener('keydown', (e) => {
   // Enter that finishes a Chinese word in the input method must not send.

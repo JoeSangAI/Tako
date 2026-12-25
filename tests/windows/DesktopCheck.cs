@@ -36,6 +36,77 @@ internal sealed partial class CompanionWindow {
         };
         app.Run(panel);return code;
     }
+    // In-process WebView2 input on the isolated test panel only. No OS mouse,
+    // clipboard or key injection. Use the real WPF window's width and Hide/Show.
+    async Task CheckComposer(Dictionary<string,bool> checks) {
+        async Task<bool> Is(string expression) => await web.ExecuteScriptAsync(expression)=="true";
+        async Task WaitForHidden() {
+            // WebView2 throttles timers after WPF hides the panel. Wait for the
+            // closing animation to release layout before changing the context.
+            var elapsed=Stopwatch.StartNew();
+            while(elapsed.Elapsed < TimeSpan.FromSeconds(5)) {
+                if(!IsVisible && await Is("!opened && boxTest.clientWidth===0"))return;
+                await Task.Delay(60);
+            }
+            throw new TimeoutException("The panel never finished closing.");
+        }
+        async Task Click(string selector) {
+            var point=await web.ExecuteScriptAsync("(()=>{const r=document.querySelector('"+selector+"').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()");
+            var xy=JsonSerializer.Deserialize<double[]>(point)!;
+            foreach(var type in new[]{"mousePressed","mouseReleased"})
+                await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
+                    JsonSerializer.Serialize(new{type,x=xy[0],y=xy[1],button="left",clickCount=1}));
+        }
+        Width=350;
+        await Task.Delay(250);
+        await web.ExecuteScriptAsync("""
+            clearTimeout(stateTimer); clearTimeout(setupTimer);
+            window.boxTest = document.getElementById('say');
+            window.fitsTest = () => boxTest.clientHeight >= 40 &&
+                boxTest.scrollHeight <= boxTest.clientHeight && boxTest.scrollTop === 0;
+            window.draftTest = boxTest.placeholder.repeat(10);
+            window.typeTest = text => { boxTest.value=text;boxTest.dispatchEvent(new Event('input')); };
+            window.submitsTest = 0;
+            document.getElementById('f').addEventListener('submit',e=>{
+                e.preventDefault(); e.stopImmediatePropagation(); ++submitsTest;
+            },true);
+            setOpen(false);
+            """);
+        await WaitForHidden();
+        checks["hidden"]=!IsVisible && await Is("boxTest.clientWidth===0");
+        await web.ExecuteScriptAsync("changeContext(document.title); changeContext(boxTest.placeholder)");
+        ShowPanel();
+        await Task.Delay(350);
+        checks["firstLine"]=await Is("fitsTest() && document.activeElement===boxTest");
+        await web.ExecuteScriptAsync("boxTest.blur()");
+        await Click(".compose");
+        checks["toolbarFocus"]=await Is("document.activeElement===boxTest && fitsTest()");
+        await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.insertText",
+            JsonSerializer.Serialize(new{text=Title}));
+        checks["typedAtCaret"]=await Is("boxTest.value===document.title && boxTest.selectionStart===boxTest.value.length");
+        await web.ExecuteScriptAsync("typeTest('');boxTest.blur()");
+        await Click("#say");
+        checks["textFocus"]=await Is("document.activeElement===boxTest && fitsTest()");
+        Width=350;
+        await Task.Delay(220);
+        await web.ExecuteScriptAsync("typeTest(draftTest);window.shortWidthHeight=boxTest.clientHeight;boxTest.setSelectionRange(1,3)");
+        checks["wrapped"]=await Is("fitsTest() && shortWidthHeight>40");
+        Width=700;
+        await Task.Delay(350);
+        checks["reflow"]=await Is("fitsTest() && boxTest.clientHeight<shortWidthHeight");
+        checks["selection"]=await Is("boxTest.selectionStart===1 && boxTest.selectionEnd===3");
+        await web.ExecuteScriptAsync("setOpen(false)");
+        await WaitForHidden();
+        await web.ExecuteScriptAsync("changeContext(document.title);changeContext(boxTest.placeholder)");
+        ShowPanel();
+        await Task.Delay(350);
+        checks["restored"]=await Is("fitsTest() && boxTest.value===draftTest");
+        await web.ExecuteScriptAsync("typeTest(draftTest.repeat(8))");
+        checks["heightLimit"]=await Is("boxTest.clientHeight===132 && boxTest.scrollHeight>132");
+        await web.ExecuteScriptAsync("typeTest('');boxTest.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true}))");
+        checks["cleared"]=await Is("fitsTest() && boxTest.clientHeight===40");
+        checks["noSubmit"]=await Is("submitsTest===0");
+    }
     async Task DesktopCheck(string output,Dictionary<string,bool> checks) {
         if(goo==null)throw new InvalidOperationException("No companion");
         checks["hotkeyRegistered"]=shortcut;
@@ -45,6 +116,7 @@ internal sealed partial class CompanionWindow {
         checks["preview"]=(preview["image"]?.ToString().Length??0)>500;
         var expired=JsonSerializer.SerializeToNode(await RunNative(new JsonObject{["command"]="fill",["expires"]=1.0}))!;
         checks["expiredRejected"]=expired["error"]?.ToString().Contains("过期")==true;
+        if(File.Exists(Path.Combine(output,"only-composer"))){await CheckComposer(checks);return;}
         if(File.Exists(Path.Combine(output,"only-assistant"))){await CheckAssistant(output,checks);return;}
         if(File.Exists(Path.Combine(output,"only-tabs"))){await CheckTabs(output,checks,picture);return;}
         if(File.Exists(Path.Combine(output,"only-page"))){await CheckPage(output,checks);return;}
