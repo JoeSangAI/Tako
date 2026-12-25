@@ -86,6 +86,14 @@ class DesktopInstallContract(unittest.TestCase):
         self.assertNotIn('$DIST/Tako.app', release)
         self.assertIn("check_release_paths.py", release)
 
+    def test_github_download_is_ready_before_latest_moves(self):
+        release = (ROOT / "scripts/release.sh").read_text()
+        before, after = release.split('gh release edit "$TAG" --draft=false --latest')
+        self.assertIn("releases/latest/download/Tako.zip", (ROOT / "README.md").read_text())
+        self.assertIn('for asset in Tako.zip Tako-update.zip latest.json', before)
+        self.assertLess(before.index('upload "$DIST/$asset"'), before.index('has "$DIST/$asset"'))
+        self.assertIn('gh api "repos/$REPO/releases/latest"', after)
+
 
 class Greetings(unittest.TestCase):
     def fresh(self):
@@ -217,6 +225,13 @@ class FilesPeopleSend(unittest.TestCase):
 
 
 class PanelTiming(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs macOS WebKit")
+    def test_first_click_and_wrapped_draft_after_a_hidden_context_change(self):
+        with tempfile.TemporaryDirectory(prefix="tako-composer-") as directory:
+            executable = pathlib.Path(directory) / "check"
+            subprocess.run(["swiftc", str(ROOT / "tests/panel_composer.swift"), "-o", executable], check=True)
+            subprocess.run([executable], cwd=ROOT, timeout=40, check=True)
+
     @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs macOS WebKit")
     def test_manual_actions_survive_an_uncertain_fill_and_a_rendering_error(self):
         with tempfile.TemporaryDirectory(prefix="tako-reply-") as directory:

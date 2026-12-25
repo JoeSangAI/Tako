@@ -4,7 +4,7 @@
 
 <h1 align="center">Tako · 黏人智能体</h1>
 <p align="center"><strong>你在哪个窗口做事，AI 就到哪个窗口帮忙。</strong><br>双击小章鱼，说「帮我回一下」。</p>
-<p align="center"><a href="https://joesang.me/tako/#install"><strong>安装到 Mac →</strong></a>　 · 　<a href="https://joesang.me/tako/">产品官网</a>　 · 　<a href="docs/CONFIG.md">使用指南</a></p>
+<p align="center"><a href="https://github.com/JoeSangAI/Tako/releases/latest/download/Tako.zip"><strong>下载 Mac 最新版（ZIP）</strong></a>　 · 　<a href="https://joesang.me/tako/#install">安装指南</a>　 · 　<a href="https://github.com/JoeSangAI/Tako/releases/latest">更新说明</a>　 · 　<a href="https://joesang.me/tako/">产品官网</a>　 · 　<a href="docs/CONFIG.md">使用指南</a></p>
 
 [![播放 Tako 介绍片：黏在哪里，哪里就有了智能。](docs/assets/tako-film.jpg)](https://www.bilibili.com/video/BV1Ez4i6iE8H/)
 

@@ -74,10 +74,8 @@ PY
     echo "built Tako $VERSION: $(du -h "$DIST/Tako.zip" | cut -f1), update $(du -h "$DIST/Tako-update.zip" | cut -f1)"
     ;;
   publish)
-    # A slow uplink can stall uploads to GitHub (HTTP 408), especially for the full app archive.
-    # A relay with a fast uplink makes all of it take seconds; without one, the 1 MB update that installed copies fetch goes public first
-    # and the whole app follows with retries.
-    # Until it lands, latest.json sends new installs and a changed Python to the previous whole app, which then offers this update.
+    # The README points to releases/latest/download/Tako.zip. Keep the previous
+    # release current until this draft has all three matching assets.
     # Safe to run again: it picks up where it stopped.
     "$ROOT/.build/python/bin/python3" -IB "$ROOT/scripts/check_release_paths.py" "$DIST"
     COMMIT="$(git -C "$ROOT" rev-parse "$2")"
@@ -129,33 +127,25 @@ PY
       RELEASE_ID="$(gh api "repos/$REPO/releases?per_page=20" --jq ".[] | select(.name==\"Tako $VERSION\") | .id" | head -1)"
     fi
     [ -n "$RELEASE_ID" ] || { echo "could not create the release" >&2; exit 1; }
-    FIRST="$(mktemp -d)"
-    trap 'rm -rf "$FIRST"' EXIT
-    if [ "$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq .draft)" = "true" ]; then
-      # The previous whole app stands in for this one until it is up, if it has the same Python: then it takes this update straight after.
-      if gh release download --repo "$REPO" --pattern latest.json --dir "$FIRST/previous" >/dev/null 2>&1 &&
-        "$ROOT/.build/python/bin/python3" - "$DIST/latest.json" "$FIRST/previous/latest.json" "$FIRST/latest.json" <<'PY'
-import json, sys
-mine, previous = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-if (previous.get("patch") or {}).get("python") != mine["patch"]["python"]:
-    sys.exit(1)
-mine["zip"], mine["sha256"] = previous["zip"], previous["sha256"]
-json.dump(mine, open(sys.argv[3], "w"), ensure_ascii=False, indent=1)
-PY
-      then :
-      else
-        upload "$DIST/Tako.zip" || exit 1   # nothing earlier can stand in: the whole app has to be there first
-        cp "$DIST/latest.json" "$FIRST/latest.json"
-      fi
-      upload "$DIST/Tako-update.zip" || exit 1
-      has "$FIRST/latest.json" || upload "$FIRST/latest.json" || exit 1
+    draft="$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq .draft)"
+    for asset in Tako.zip Tako-update.zip latest.json; do
+      upload "$DIST/$asset" || exit 1
+    done
+    # Recheck all three together before moving Latest. A retry must not promote
+    # a stale draft if another version landed during a slow upload.
+    for asset in Tako.zip Tako-update.zip latest.json; do
+      has "$DIST/$asset" || { echo "missing or mismatched asset: $asset" >&2; exit 1; }
+    done
+    [ "$(git -C "$ROOT" ls-remote origin refs/heads/main | cut -f1)" = "$COMMIT" ] || exit 1
+    if [ "$draft" = true ]; then
+      [ "$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq .target_commitish)" = "$COMMIT" ] || exit 1
       gh release edit "$TAG" --draft=false --latest --repo "$REPO" >/dev/null
-      say "Tako $VERSION is out: installed copies get the update now"
-      tell "Tako $VERSION 已发布，装过的人会收到提示。"
     fi
-    upload "$DIST/Tako.zip" || { tell "Tako $VERSION 的完整安装包没传上，新装的人暂时拿到上一版。重跑 scripts/release.sh publish $COMMIT"; exit 1; }
-    upload "$DIST/latest.json" || exit 1
-    say "Tako $VERSION complete: the whole app is up too"
+    [ "$(gh api "repos/$REPO/releases/latest" --jq .id)" = "$RELEASE_ID" ] || {
+      echo "GitHub Latest does not point to $TAG" >&2; exit 1;
+    }
+    say "Tako $VERSION complete: GitHub Latest has the full app, update and manifest"
+    tell "Tako $VERSION 已发布，GitHub 安装包和自动更新均已就绪。"
     "$0" mirror || tell "Tako $VERSION 没放到国内镜像上。重跑 scripts/release.sh mirror"
     ;;
   mirror)
