@@ -176,12 +176,23 @@ struct WeChatHeaderRound {
         return read.lines.hashValue
     }
 
-    mutating func observe(band: Int?, sent: Int, waiting: Bool, elapsed: CFTimeInterval, duration: CFTimeInterval) -> Decision {
+    mutating func observe(band: Int?, sent: Int, waiting: Bool, elapsed: CFTimeInterval, duration: CFTimeInterval,
+                          noSource: Bool = false, captionOnly: Bool = false) -> Decision {
         if duration >= Self.limit && !retried {
             retried = true
             return (false, false, false, 0)
         }
         guard let band, duration < Self.limit else {
+            // Leave the ordinary redraw window and any provisional reading
+            // alone. Never carry this decision into the next selection.
+            // Let the title control settle after a switch. No previous
+            // chat survives a missing heading, even when pictures are off.
+            if captionOnly && band == nil && elapsed >= 0.5 {
+                return (waiting || pending, true, true, nil)
+            }
+            if band == nil, noSource, previous == nil, !pending, duration >= 0.5, duration < Self.limit {
+                return (waiting, true, true, nil)
+            }
             previous = nil
             if elapsed < Self.limit { return (false, false, false, 0.2) }
             return (waiting || pending, true, true, nil)
@@ -207,6 +218,34 @@ struct WeChatHeaderRound {
             tail = 1.7 - elapsed
         }
         return (send, true, false, tail)
+    }
+}
+
+/// Shared by the two automatic observers only. Window sharing can be off
+/// while a title still renders. Count actual missing frames, never an empty
+/// OCR result. No pixels, captions or conversation identifiers are retained.
+struct WeChatPicturePolicy {
+    private struct Key: Hashable { let pid: pid_t; let window: Int }
+    private var failures: [Key: Int] = [:]
+
+    mutating func permits(pid: pid_t, window: Int, hidden: Bool) -> Bool {
+        let key = Key(pid: pid, window: window)
+        if !hidden { failures[key] = nil }
+        return failures[key, default: 0] < 2
+    }
+
+    mutating func record(pid: pid_t, window: Int, hidden: Bool, missing: Bool) {
+        let key = Key(pid: pid, window: window)
+        if hidden && missing {
+            failures[key] = min(2, failures[key, default: 0] + 1)
+        } else {
+            failures[key] = nil
+        }
+    }
+
+    mutating func retry(pid: pid_t, window: Int) {
+        let key = Key(pid: pid, window: window)
+        if failures[key] == 2 { failures[key] = 1 }
     }
 }
 

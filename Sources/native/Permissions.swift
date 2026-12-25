@@ -129,6 +129,7 @@ extension Controller {
             openChat = ""
             tellChat(["titles": [String](), "settled": true, "windowID": String(id)])
         }
+        headerPictures = WeChatPicturePolicy()
         Task { await headerCapture.discard() }
     }
 

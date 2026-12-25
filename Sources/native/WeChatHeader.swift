@@ -129,6 +129,12 @@ extension Controller {
                  timing: "chat dingtalk since-click=\(Int((began - headerClickAt) * 1000))ms read=\(Int((CACurrentMediaTime() - began) * 1000))ms reads=\(dingTalkReads)")
     }
 
+    /// Never gate a requested read or the fresh proof required before paste.
+    @MainActor func automaticPicture(pid: pid_t, window: Int, frame: CGRect) -> Bool {
+        guard let info = WeChatCaption.windowInfo(pid: pid, windowID: window, frame: frame) else { return false }
+        return headerPictures.permits(pid: pid, window: window, hidden: info.hidden)
+    }
+
     /// `title`: the time has come to look at an ordinary window's title again (every couple of seconds while stuck on).
     func readHeaderIfDue(title: Bool) {
         guard !desktopPanel else { return }
@@ -161,9 +167,12 @@ extension Controller {
             // Keep these labels out of the shared capture used by fillChat.
             var status = WeChatCaption.State.unavailable
             let direct = WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame, hiddenOnly: true) { status = $0 }
-            let read = direct == nil ? await capture.read(windowID: id, width: width, listEnd: listEnd,
+            let before = status
+            let picture = await self?.automaticPicture(pid: frontPID, window: id, frame: current.frame) == true
+            let read = direct == nil && picture ? await capture.read(windowID: id, width: width, listEnd: listEnd,
                                                           frontPID: frontPID, notBefore: max(began, clickAt)) : nil
-            let caption = direct ?? (read?.lines.isEmpty != false && !Task.isCancelled
+            if picture && direct == nil && read?.lines.isEmpty != false { status = .unavailable }
+            let caption = direct ?? (picture && read?.lines.isEmpty != false && !Task.isCancelled
                 ? WeChatCaption.read(pid: frontPID, windowID: id, frame: current.frame) { status = $0 } : nil)
             let titles: HeaderCapture.Result? = caption.map { (0, [$0], [], listEnd) } ?? read
             let systemTitle = status
@@ -187,20 +196,25 @@ extension Controller {
                     return
                 }
                 guard self.target?.frame == current.frame else { self.headerWidthChanged(); return }
-                if direct != nil, self.chatSkin?.skin != nil {
-                    self.chatSkin = (id, frontPID, began, nil)
+                let fresh = self.chatSkin.flatMap { sample in
+                    sample.id == id && sample.pid == frontPID && sample.at >= began ? sample : nil
+                }
+                if read == nil, fresh == nil, self.chatSkin?.skin != nil {
+                    self.chatSkin = nil
                     self.sampleSkin()
                 }
                 if let titles, titles.listEnd > 0 { self.listEnds[id] = titles.listEnd }
                 let band = WeChatHeaderRound.titleStamp(titles)
+                let info = band == nil ? WeChatCaption.windowInfo(pid: frontPID, windowID: id, frame: current.frame) : nil
+                let noSource = WeChatCaption.noTitleSource(before: before, after: systemTitle, hidden: info?.hidden == true,
+                                                          missingFrame: fresh?.missingFrame == true, preparing: preparing)
                 let decision = self.headerRound.observe(band: band, sent: self.sentBand, waiting: self.headerLooking,
-                                                        elapsed: now - clickAt, duration: now - began)
+                                                        elapsed: now - clickAt, duration: now - began, noSource: noSource, captionOnly: !picture)
                 if decision.send {
                     // Local diagnostics only. Neither pixels nor any title text.
-                    let source = caption != nil ? "caption" : band != nil ? "image" : preparing ? "loading" : read == nil ? "unavailable" : "empty"
+                    let source = caption != nil ? "caption" : band != nil ? "image" : !picture ? "captionOnly" : preparing ? "loading" : read == nil ? "unavailable" : "empty"
                     let sharing: String
-                    if decision.unreadable,
-                       let info = WeChatCaption.windowInfo(pid: frontPID, windowID: id, frame: current.frame) {
+                    if decision.unreadable, let info {
                         sharing = info.hidden ? " sharing=hidden" : " sharing=available"
                     } else {
                         sharing = ""
@@ -273,7 +287,7 @@ extension Controller {
     }
 
     static func headerTitles(windowID: Int, width: CGFloat, previous: Int, listEnd known: CGFloat, onlyFrontPid: pid_t? = nil,
-                             appearance: (@MainActor (Skin?, CGRect) -> Void)? = nil) async -> HeaderCapture.Result? {
+                             appearance: (@MainActor (Skin?, CGRect, Bool) -> Void)? = nil) async -> HeaderCapture.Result? {
         do {
             guard CGPreflightScreenCaptureAccess() else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
@@ -303,7 +317,7 @@ extension Controller {
             let image = await Hands.seen(window, in: content, source: config.sourceRect, scale: 2, plain: plain, requireContent: true)
             guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return nil }
             if let pid = onlyFrontPid, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { return nil }
-            if let appearance { await appearance(image.flatMap { Skin(wechatHeader: $0) }, window.frame) }
+            if let appearance { await appearance(image.flatMap { Skin(wechatHeader: $0) }, window.frame, image == nil) }
             guard let image else { return nil }
             return try await readHeaderImage(image, width: width, previous: previous, known: known)
         } catch {

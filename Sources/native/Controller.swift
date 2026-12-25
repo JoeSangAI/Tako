@@ -43,7 +43,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     var neverStuck = true, lostID: Int?, lostBundle = ""
     var cardWidth: CGFloat = 0
     var skinBusy = false, skinDirty = false, lastReported = ""
-    var chatSkin: (id: Int, pid: pid_t, at: CFTimeInterval, skin: Skin?)?
+    var chatSkin: (id: Int, pid: pid_t, at: CFTimeInterval, skin: Skin?, missingFrame: Bool)?
     var appearanceObservation: NSKeyValueObservation?
     var elements: [Int: [Element]] = [:]   // what could be pressed in each window, as of its last look
     var pendingReplacement: (id: String, window: Int, field: AXUIElement, before: String)?
@@ -90,15 +90,22 @@ final class Controller: NSObject, NSApplicationDelegate {
                                               // and the main window's edge cut its whole title off as list
     var headerUntil: CFTimeInterval = 0
     var headerResize: DispatchWorkItem?
+    var headerPictures = WeChatPicturePolicy()
     lazy var headerCapture = HeaderCapture(reader: { [weak self] id, width, previous, listEnd, pid in
         let began = CACurrentMediaTime()
-        return await Controller.headerTitles(windowID: id, width: width, previous: previous, listEnd: listEnd, onlyFrontPid: pid) { [weak self] skin, frame in
-            guard let self, self.isWeChat, self.stuckOn, !self.desktopPanel, self.pid == pid,
+        return await Controller.headerTitles(windowID: id, width: width, previous: previous, listEnd: listEnd, onlyFrontPid: pid) { [weak self] skin, frame, missingFrame in
+            guard let self else { return }
+            // Record once per completed frame, even if a subsequent click
+            // superseded its text. An explicit successful check recovers OCR.
+            if let info = WeChatCaption.windowInfo(pid: pid, windowID: id, frame: frame) {
+                self.headerPictures.record(pid: pid, window: id, hidden: info.hidden, missing: missingFrame)
+            }
+            guard self.isWeChat, self.stuckOn, !self.desktopPanel, self.pid == pid,
                   self.target?.id == id, self.target?.frame == frame, self.headerClickAt <= began,
                   (self.chatSkin?.at ?? 0) <= began, self.canCapture,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             let changed = self.chatSkin?.id != id || self.chatSkin?.pid != pid || self.chatSkin?.skin != skin
-            self.chatSkin = (id, pid, began, skin)
+            self.chatSkin = (id, pid, began, skin, missingFrame)
             if changed { self.sampleSkin() }
         }
     }, front: { pid in

@@ -583,6 +583,63 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
         precondition(start.send && !start.settled && (start.delay ?? 1) < 0.12)
         let end = round.observe(band: b, sent: a!, waiting: true, elapsed: 0.806, duration: 0.105)
         precondition(end.send && end.settled && end.delay == nil)
+        // On this Mac two reads finished without a picture, and the window
+        // exposed only system buttons. A selection doesn't need to spend the
+        // entire OCR deadline in that state. Never cache it for another event.
+        func missing(_ before: WeChatCaption.State, _ after: WeChatCaption.State,
+                     hidden: Bool = true, blank: Bool = true, loading: Bool = false) -> Bool {
+            WeChatCaption.noTitleSource(before: before, after: after, hidden: hidden,
+                                         missingFrame: blank, preparing: loading)
+        }
+        let noTitleSource = missing(.noHeading, .noHeading)
+        precondition(noTitleSource && missing(.noControls, .noControls))
+        precondition(!missing(.noHeading, .heading) && !missing(.noControls, .noHeading))
+        precondition(!missing(.noHeading, .noHeading, hidden: false))
+        precondition(!missing(.noHeading, .noHeading, blank: false))
+        precondition(!missing(.noHeading, .noHeading, loading: true))
+        for state: WeChatCaption.State in [.unavailable, .noWindow, .incomplete, .ambiguous, .heading] {
+            precondition(!missing(state, state))
+        }
+        // Repeated protected-window failures on this Mac: 51 stream starts
+        // with no title. A real frame, even without OCR text, restores reads.
+        var pictures = WeChatPicturePolicy()
+        var starts = 0
+        for _ in 0..<51 {
+            if pictures.permits(pid: 2, window: 9, hidden: true) {
+                starts += 1
+                pictures.record(pid: 2, window: 9, hidden: true, missing: true)
+            }
+        }
+        precondition(starts == 2)
+        precondition(pictures.permits(pid: 2, window: 10, hidden: true))
+        precondition(pictures.permits(pid: 3, window: 9, hidden: true))
+        precondition(!pictures.permits(pid: 2, window: 9, hidden: true))
+        pictures.retry(pid: 2, window: 9)
+        precondition(pictures.permits(pid: 2, window: 9, hidden: true))
+        pictures.record(pid: 2, window: 9, hidden: true, missing: true)
+        precondition(!pictures.permits(pid: 2, window: 9, hidden: true))
+        pictures.record(pid: 2, window: 9, hidden: true, missing: false)
+        pictures.record(pid: 2, window: 9, hidden: true, missing: true)
+        precondition(pictures.permits(pid: 2, window: 9, hidden: true))
+        pictures.record(pid: 2, window: 9, hidden: true, missing: true)
+        precondition(pictures.permits(pid: 2, window: 9, hidden: false))
+        precondition(pictures.permits(pid: 2, window: 9, hidden: true))
+        var hidden = WeChatHeaderRound(selection: true)
+        let stop = hidden.observe(band: nil, sent: a!, waiting: true, elapsed: 0.806, duration: 0.679, noSource: noTitleSource)
+        precondition(stop.send && stop.unreadable && stop.settled && stop.delay == nil)
+        var transient = WeChatHeaderRound(selection: true)
+        let tryAgain = transient.observe(band: nil, sent: a!, waiting: true, elapsed: 0.806, duration: 0.679)
+        precondition(!tryAgain.send && !tryAgain.settled && tryAgain.delay != nil)
+        let returned = transient.observe(band: a, sent: 0, waiting: true, elapsed: 1.11, duration: 0.105)
+        precondition(returned.send && !returned.settled && !returned.unreadable)
+        let confirm = transient.observe(band: b, sent: a!, waiting: true, elapsed: 1.31, duration: 0.105)
+        precondition(confirm.send && confirm.settled && !confirm.unreadable)
+        var repaint = WeChatHeaderRound(selection: true)
+        let tooEarly = repaint.observe(band: nil, sent: 0, waiting: true, elapsed: 0.396, duration: 0.059, noSource: true)
+        precondition(!tooEarly.settled && tooEarly.delay != nil)
+        _ = repaint.observe(band: a, sent: 0, waiting: true, elapsed: 0.806, duration: 0.105)
+        let interrupted = repaint.observe(band: nil, sent: a!, waiting: true, elapsed: 1.76, duration: 0.679, noSource: true)
+        precondition(!interrupted.settled && interrupted.delay != nil)
         var redraw = WeChatHeaderRound()
         _ = redraw.observe(band: a, sent: a!, waiting: true, elapsed: 0.126, duration: 0.061)
         let old = redraw.observe(band: b, sent: a!, waiting: true, elapsed: 0.396, duration: 0.059)

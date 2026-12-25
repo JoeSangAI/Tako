@@ -269,7 +269,15 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
         chatScans -= 1
         Task { [weak self] in
             guard let self else { return }
-            let found = await self.host.headerCapture.read(windowID: window, width: frame.width, listEnd: listEnd, frontPID: app.processIdentifier, notBefore: notBefore)
+            let picture = await self.host.automaticPicture(pid: app.processIdentifier, window: window, frame: frame)
+            let found: HeaderCapture.Result?
+            if picture {
+                found = await self.host.headerCapture.read(windowID: window, width: frame.width, listEnd: listEnd, frontPID: app.processIdentifier, notBefore: notBefore)
+            } else {
+                // Only a fresh, unambiguous heading on this exact window.
+                let heading = WeChatCaption.read(pid: app.processIdentifier, windowID: window, frame: frame, hiddenOnly: true)
+                found = heading.map { ($0.hashValue, [$0], [], listEnd) }
+            }
             await MainActor.run {
                 guard self.chatGeneration == generation, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
                       self.holdsChatPlace, !self.quiet, !self.stuckChatApp else {
@@ -281,7 +289,7 @@ final class Entrusted: NSObject, UNUserNotificationCenterDelegate {
                     self.chatStable = found.band == previous ? self.chatStable + 1 : 0
                     if self.chatStable >= 2 { self.chatScans = 0 }
                     self.chatBand = found.band; self.chatListEnd = found.listEnd > 0 ? found.listEnd : self.chatListEnd
-                    if found.band != previous { self.chatName = found.lines.first ?? "" }
+                    if !picture || found.band != previous { self.chatName = found.lines.first ?? "" }
                 } else { self.chatBand = 0; self.chatName = "" }
                 self.tick(front: front, chat: self.chatName)
             }

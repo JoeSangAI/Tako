@@ -8,6 +8,14 @@ enum WeChatCaption {
     // Diagnostics stay on the Mac and contain no title, identifier or text.
     enum State: String { case unavailable, noWindow, noControls, noHeading, incomplete, ambiguous, heading }
 
+    // No result on its own is inconclusive. Only a hidden window with a
+    // completed, empty picture and two matching checks can finish early.
+    static func noTitleSource(before: State, after: State, hidden: Bool,
+                              missingFrame: Bool, preparing: Bool) -> Bool {
+        hidden && missingFrame && !preparing && before == after &&
+            (before == .noHeading || before == .noControls)
+    }
+
     static func group(_ value: String?) -> String? {
         guard let value, value.count <= 180,
               value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }

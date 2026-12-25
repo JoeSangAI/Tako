@@ -339,6 +339,9 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
                     sampleSkin()
                     // Opening the panel is another opportunity to recover a
                     // missing header, even if the window did not need resizing.
+                    if !quietly, isWeChat, openChat.isEmpty, let id = target?.id {
+                        headerPictures.retry(pid: pid, window: id)
+                    }
                     if !quietly, isWeChat, openChat.isEmpty, !headerLooking, !headerBusy {
                         headerUntil = 0
                         noteHeaderActivity()
