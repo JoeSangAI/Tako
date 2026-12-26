@@ -468,6 +468,16 @@ import ApplicationServices
 func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
 @main struct Checks {
     static func main() async {
+        // A nonactivating panel can be key while the host is still frontmost.
+        for code: Int64 in [36, 48, 76, 125, 126, 49, 53, 0] {
+            precondition(ChatHeaderInput.key(code, panelKey: true, weChat: true) == .ignore)
+            precondition(ChatHeaderInput.key(code, panelKey: true, weChat: false) == .ignore)
+            let routed = ChatHeaderInput.key(code, panelKey: false, weChat: true)
+            precondition(routed == ([36, 48, 76, 125, 126].contains(code) ? .selection : .refresh))
+        }
+        precondition(ChatHeaderInput.pointer(onPanel: true, onTarget: false, primary: false) == .ignore)
+        precondition(ChatHeaderInput.pointer(onPanel: false, onTarget: true, primary: true) == .selection)
+        precondition(ChatHeaderInput.pointer(onPanel: false, onTarget: true, primary: false) == .refresh)
         let title = ["产品讨论组 (12)"]
         let text = "周三下午两点开产品评审，每人准备一页纸。"
         let first = String(text.prefix(6)), rest = String(text.dropFirst(6))

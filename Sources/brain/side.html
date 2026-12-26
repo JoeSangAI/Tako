@@ -405,7 +405,7 @@ let closing;
 // window in front stay theirs.
 window.setOpen = function setOpen(next, how = {}) {
   if (next === opened) return;
-  if (!next) closePicker();
+  if (!next) { leaveEditor(); closePicker(); }
   opened = next;
   clearTimeout(closing);
   document.body.classList.toggle('open', next);
@@ -1059,7 +1059,47 @@ let shownKey = '';
 let doingSince = null, desktopOldest = Infinity, desktopLoading = false, desktopDone = false, onDesktop = false;
 // Drafts stay in memory, scoped to the conversation whose panel the owner typed in.
 const unsent = new Map();
-let activeContext = null;
+let activeContext = null, composing = false, heldSwitch = false, editorInput = false;
+function isCandidateKey(e) {
+  return composing || e.isComposing || e.keyCode === 229;
+}
+// A header read may finish after typing started. Keep the live textarea
+// (including marked text) intact. Never apply its contents to the new key.
+function holdEditor(s) {
+  const editor = $('say');
+  const changing = !s.looking && activeContext !== null && activeContext !== (s.key || ('window:' + s.gen));
+  // A nonactivating panel can receive text without owning document focus.
+  const editing = composing || ((editorInput || document.hasFocus()) && document.activeElement === editor &&
+    (editor.value.length || attachments.length || points.length));
+  if (opened && editing && s.looking && (heldSwitch || s.gen !== gen)) {
+    document.body.classList.add('looking');
+    updateSend();
+    return true;
+  }
+  if (opened && changing && editing) {
+    if (!heldSwitch) {
+      heldSwitch = true;
+      native?.postMessage({ editingSwitch: true });
+      document.body.classList.add('looking');
+      setText($('who'), '对话已变化，草稿保留在原对话');
+      updateSend();
+    }
+    return true;
+  }
+  if (!s.looking) heldSwitch = false;
+  return false;
+}
+function refreshHeldEditor() {
+  if (heldSwitch) window.tickSoon?.();
+}
+function leaveEditor() {
+  editorInput = composing = false;
+  refreshHeldEditor();
+}
+$('say').addEventListener('compositionstart', () => { editorInput = composing = true; });
+$('say').addEventListener('compositionend', () => { composing = false; refreshHeldEditor(); });
+$('say').addEventListener('blur', leaveEditor);
+window.addEventListener('blur', leaveEditor);
 function rememberDraft(context, text, files, marks) {
   unsent.delete(context);
   if (text || files.length || marks.length) unsent.set(context, {text, files: [...files], marks: [...marks]});
@@ -1089,6 +1129,7 @@ function restoreDraft(context, text, files, marks) {
   $('say').value = words; attachments = paths; points = marked; showAttached(); grow();
 }
 function show(s) {
+  if (holdEditor(s)) return;
   if (s.looking || s.gen !== gen || s.wechat_picker === false) closePicker();
   // Transient OCR refreshes do not create a draft or move it to another chat.
   if (!s.looking) changeContext(s.key || ('window:' + s.gen));
@@ -1911,10 +1952,10 @@ $('f').addEventListener('mousedown', (e) => {
   e.preventDefault();
   $('say').focus({ preventScroll: true });
 });
-$('say').addEventListener('input', () => { grow(); updateSend(); });
+$('say').addEventListener('input', () => { editorInput = true; grow(); updateSend(); });
 $('say').addEventListener('keydown', (e) => {
   // Enter that finishes a Chinese word in the input method must not send.
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+  if (e.key === 'Enter' && !e.shiftKey && !isCandidateKey(e)) {
     e.preventDefault();
     $('f').requestSubmit();
   }
@@ -1936,7 +1977,7 @@ $('say').addEventListener('paste', (e) => {
 });
 $('f').onsubmit = async (e) => {
   e.preventDefault();
-  if (gen === null || document.body.classList.contains('looking')) {
+  if (composing || heldSwitch || gen === null || document.body.classList.contains('looking')) {
     window.tickSoon?.();
     return;
   }
@@ -2038,7 +2079,7 @@ function showTodos(on) { heldList.classList.toggle('open', on); todo.setAttribut
 todo.onclick = () => { hideHistory(); showTodos(!heldList.classList.contains('open')); };
 addEventListener('pointerdown', (e) => { if (!e.target.closest('#todo, #held-list')) showTodos(false); });
 addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || !opened) return;
+  if (e.key !== 'Escape' || !opened || isCandidateKey(e)) return;
   if ($('picker').classList.contains('show')) closePicker();
   else if (heldList.classList.contains('open')) showTodos(false);
   else if (document.body.classList.contains('history')) hideHistory(); else window.setOpen(false);

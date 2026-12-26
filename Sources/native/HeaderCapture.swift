@@ -1,6 +1,22 @@
 import Foundation
 import QuartzCore
 
+/// A nonactivating panel borrows the keyboard without changing the
+/// frontmost application. Only the recipient can navigate a chat list.
+enum ChatHeaderInput {
+    case ignore, refresh, selection
+
+    static func key(_ code: Int64, panelKey: Bool, weChat: Bool) -> Self {
+        guard !panelKey else { return .ignore }
+        return weChat && [36, 48, 76, 125, 126].contains(code) ? .selection : .refresh
+    }
+
+    static func pointer(onPanel: Bool, onTarget: Bool, primary: Bool) -> Self {
+        guard !onPanel else { return .ignore }
+        return primary && onTarget ? .selection : .refresh
+    }
+}
+
 /// A closing window can strand a ScreenCaptureKit callback. Resolve the
 /// waiter once, so the next selection never depends on that old window.
 enum CaptureReply {

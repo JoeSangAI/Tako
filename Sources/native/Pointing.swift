@@ -75,6 +75,19 @@ extension Controller {
         return openWindows().first { $0.frame.contains(at) }?.id == target?.id
     }
 
+    // Both the event tap and the frame loop see a click. Filter both ends
+    // against the actual top window, including a panel over a narrow host.
+    func noteChatPointer(primary: Bool, scroll: Bool = false) {
+        guard sideOpen || (primary && target != nil) else {
+            noteHeaderActivity(by: scroll ? .scroll : .switching)
+            return
+        }
+        let hit = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        let route = ChatHeaderInput.pointer(onPanel: sideOpen && hit == side.windowNumber,
+                                            onTarget: hit == target?.id, primary: primary)
+        if route != .ignore { noteHeaderActivity(switching: route == .selection, by: scroll ? .scroll : .switching) }
+    }
+
     func onPointer(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(event)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -86,11 +99,8 @@ extension Controller {
         if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type) { noteArrival() }
         if type == .flagsChanged || type == .leftMouseDown { wakeLoop("tap") }   // ⌃ pointing shows its ink on the next frame
         // A press on the chat app's own window may open another chat; typing or scrolling there may too (a search), but only a press says so at once.
-        if [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(type) {
-            let navigation = isWeChat && type == .keyDown &&
-                [36, 48, 76, 125, 126].contains(event.getIntegerValueField(.keyboardEventKeycode))
-            noteHeaderActivity(switching: (type == .leftMouseDown && pointerOnTarget) || navigation,
-                               by: type == .scrollWheel ? .scroll : type == .keyDown ? .quiet : .switching)
+        if [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(type) {
+            noteChatPointer(primary: type == .leftMouseDown, scroll: type == .scrollWheel)
         }
         if [.leftMouseDown, .leftMouseDragged, .rightMouseDown, .rightMouseDragged, .otherMouseDown, .otherMouseDragged, .scrollWheel].contains(type) { speaking.pointerActivity() }
         if [.leftMouseDown, .rightMouseDown].contains(type) { speaking.pressed(at: at) }   // a press elsewhere puts an answer away
@@ -100,6 +110,9 @@ extension Controller {
             return pass
         case .keyDown:
             if speaking.keyDown(event) { return nil }
+            let route = ChatHeaderInput.key(event.getIntegerValueField(.keyboardEventKeycode),
+                                            panelKey: side.isKeyWindow || speaking.animating, weChat: isWeChat)
+            if route != .ignore { noteHeaderActivity(switching: route == .selection, by: .quiet) }
             return pass
         case .scrollWheel:
             // The page moved under the rings: they no longer mark anything, but what they found stays in the panel.

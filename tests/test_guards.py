@@ -2354,7 +2354,12 @@ print((50 + 40 + 3 * 2) * 2, 1 + 0 + 6)
         self.assertIn("self.dingTalkLooks.due(look)", note)
         asked = [name for name, code in ((f.stem, f.read_text()) for f in NATIVE.glob("*.swift")) if "DingTalk.openChat(" in code or "DingTalk.read(" in code]
         self.assertEqual(sorted(asked), ["Entrusted", "Hands", "WeChatHeader"])
-        self.assertIn("type == .scrollWheel ? .scroll : type == .keyDown ? .quiet : .switching", native("Pointing"))
+        pointing = native("Pointing")
+        self.assertIn("noteChatPointer(primary: type == .leftMouseDown, scroll: type == .scrollWheel)", pointing)
+        self.assertIn("if route != .ignore { noteHeaderActivity(switching: route == .selection, by: scroll ? .scroll : .switching)", pointing)
+        self.assertIn("panelKey: side.isKeyWindow", pointing)
+        self.assertIn("if route != .ignore { noteHeaderActivity(switching: route == .selection, by: .quiet)", pointing)
+        self.assertIn("if !pressed { noteChatPointer(primary: true) }", native("Controller"))
 
     # Source reminder: this inspects code structure and does not by itself prove runtime behavior.
     def test_dingtalk_is_read_through_accessibility_only(self):

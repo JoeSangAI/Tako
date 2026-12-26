@@ -437,7 +437,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         if pressed != wasPressed {
             wasPressed = pressed
             stackUntil = CACurrentMediaTime() + 0.5
-            if !pressed { noteHeaderActivity(switching: pointerOnTarget, by: .switching) }   // some lists open a chat on release: read from then, not from the press
+            if !pressed { noteChatPointer(primary: true) }   // some lists open a chat on release: read from then, not from the press
         }
         // The window it is on: every frame while something is pressed or moving, a few times a second otherwise, once a second at a slow pace.
         if pressed || moving > 0 || goo.mode == .grabbed || now - lastRefresh >= (slow ? 1 : 0.1) { lastRefresh = now; refresh() }

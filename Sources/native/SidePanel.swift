@@ -238,6 +238,7 @@ extension Controller: WKScriptMessageHandler, WKNavigationDelegate {
         if let rect = body["region"] as? [Double], rect.count == 4 {
             region = NSRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
         }
+        if body["editingSwitch"] as? Bool == true { log("panel edit: deferred context change") }
         if let value = body["dragging"] as? Bool { dragging = value }
         // The desktop panel's header held: where the pointer holds it, for `movePanel` on each frame until let go.
         if body["moveStart"] != nil, desktopPanel, sideOpen {

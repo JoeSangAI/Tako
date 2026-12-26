@@ -58,7 +58,10 @@ js("editor.value = editor.placeholder.repeat(10); editor.dispatchEvent(new Event
 check("fits()")
 let narrow = js("editor.clientHeight") as! Int
 js("editor.setSelectionRange(1,3); setWidth(712)")
-wait(0.15)
+for _ in 0..<80 {
+    if js("editor.clientHeight < \(narrow) && fits()") as? Bool == true { break }
+    wait(0.025)
+}
 check("fits() && editor.clientHeight < \(narrow) && editor.selectionStart === 1 && editor.selectionEnd === 3")
 js("editor.blur(); setOpen(false)")
 wait(0.3)
@@ -69,3 +72,42 @@ js("editor.value = ''; editor.dispatchEvent(new Event('input')); editor.blur()")
 check("document.activeElement !== editor")
 press("#say")
 check("document.activeElement === editor && fits()")
+
+// The case from the panel: a Chinese candidate is active when a late
+// header arrives. Return and Escape belong to the input method.
+js("""
+    const start = document.title, other = editor.placeholder;
+    changeContext(start);
+    const draftText = editor.placeholder;
+    editor.value = draftText;
+    editor.dispatchEvent(new Event('input'));
+    editor.setSelectionRange(1, 2);
+    editor.dispatchEvent(new CompositionEvent('compositionstart'));
+    const candidateKey = key => editor.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true, isComposing:true}));
+    candidateKey('Escape');
+""")
+check("opened && editor.value === draftText")
+js("""
+    candidateKey('Enter');
+    const current = {gen:1, key:start, chat:start, kind:'wechat', events:[]};
+    const switched = {...current, gen:2, key:other, chat:other};
+    show(current);
+    for (let i=0; i<4; ++i) show(switched);
+""")
+check("opened && editor.value === draftText && activeContext === start && editor.selectionStart === 1 && editor.selectionEnd === 2")
+check("$('send').disabled")
+js("show(current); editor.dispatchEvent(new CompositionEvent('compositionend'));")
+check("activeContext === start && editor.value === draftText && !$('send').disabled")
+// While the panel has the editor but the host owns app focus, ordinary
+// input after candidate selection must also survive a late result.
+js("""
+    editor.dispatchEvent(new Event('input'));
+    editor.setSelectionRange(1, 2);
+    show(switched);
+""")
+check("opened && editor.value === draftText && editor.selectionStart === 1 && editor.selectionEnd === 2 && activeContext === start && $('send').disabled")
+js("editor.blur(); show(switched)")
+check("activeContext === other && editor.value === ''")
+js("show({...current, gen:3})")
+check("activeContext === start && editor.value === draftText")
+print("PASS editor focus, IME, late header, separate drafts and return")
