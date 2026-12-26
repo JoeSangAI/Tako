@@ -3924,7 +3924,8 @@ for p in [CGPoint(x: -500, y: 300), CGPoint(x: 1400, y: 300), CGPoint(x: 300, y:
         header = page.split("<header>", 1)[1].split("</header>", 1)[0]
         self.assertIn('id="fold"', header)
         self.assertIn("$('fold').onclick = () => window.setOpen(false)", page)
-        self.assertIn("if (e.key !== 'Escape' || !opened) return;", page)
+        self.assertIn("if (e.key !== 'Escape' || !opened || isCandidateKey(e)) return;", page)
+        self.assertIn("else window.setOpen(false);", page)
         # Covered by another app's window, a double click brings it back up instead of closing it.
         self.assertIn("host.desktopPanelCovered()", native("Goo").split("    func openOrClose() {", 1)[1].split("    func poked()", 1)[0])
         # Open again on the desktop, it is the conversation it showed, not asked for again.

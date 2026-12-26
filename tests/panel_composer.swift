@@ -110,4 +110,8 @@ js("editor.blur(); show(switched)")
 check("activeContext === other && editor.value === ''")
 js("show({...current, gen:3})")
 check("activeContext === start && editor.value === draftText")
+// Once selection is over, Escape must still fold the panel without losing the draft.
+press("#say")
+js("editor.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));")
+check("!opened && editor.value === draftText")
 print("PASS editor focus, IME, late header, separate drafts and return")
