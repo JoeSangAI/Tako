@@ -335,7 +335,7 @@
     <textarea id="say" rows="1" placeholder="跟 Tako 说…" aria-label="跟 Tako 说"></textarea>
     <div class="compose">
       <button id="add" type="button" title="添加文件或图片，也可以直接拖进来" aria-label="添加文件或图片"><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round"/></svg></button>
-      <button id="send" disabled aria-label="发送"><svg class="go" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.5M3.75 7.75 8 3.5l4.25 4.25" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="stop" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor"/></svg></button>
+      <button id="send" type="button" disabled aria-label="发送"><svg class="go" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.5M3.75 7.75 8 3.5l4.25 4.25" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="stop" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.8" fill="currentColor"/></svg></button>
     </div>
   </form>
 </section>
@@ -1975,13 +1975,24 @@ $('say').addEventListener('paste', (e) => {
     reader.readAsDataURL(file);
   });
 });
+// Return, voice input and other form submissions can only send. Only
+// activating the visible stop control can interrupt the current job.
+$('send').onclick = async (e) => {
+  if (!e.currentTarget.classList.contains('stopping')) {
+    $('f').requestSubmit();
+    return;
+  }
+  // A second click on Send can land on Stop after the panel updates.
+  if (e.detail > 1 || !busy || composing || heldSwitch || gen === null ||
+      document.body.classList.contains('looking') || $('say').value.trim() || attachments.length || points.length) return;
+  await api('/stop', {gen});
+};
 $('f').onsubmit = async (e) => {
   e.preventDefault();
   if (composing || heldSwitch || gen === null || document.body.classList.contains('looking')) {
     window.tickSoon?.();
     return;
   }
-  if (busy && !$('say').value.trim() && !attachments.length && !points.length) { await api('/stop', {gen}); return; }
   const text = $('say').value.trim();
   if (!text && !attachments.length && !points.length) return;
   if (textOnly && (attachments.length || points.length)) { textOnlyNotice(); return; }

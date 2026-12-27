@@ -115,3 +115,35 @@ press("#say")
 js("editor.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}));")
 check("!opened && editor.value === draftText")
 print("PASS editor focus, IME, late header, separate drafts and return")
+
+// Exercise the actual form without letting this WebView reach a running server.
+js("""
+    const requests = [];
+    window.fetch = (url, options) => {
+        const path = url.split('?')[0];
+        if (path === '/ask' || path === '/stop') requests.push([path, JSON.parse(options.body)]);
+        return new Promise(() => {});
+    };
+    const enter = () => editor.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}));
+    setOpen(true);
+    enter();
+    const running = {...current, gen:3, busy:true, status:'thinking'};
+    show(running);
+""")
+wait(0.42)
+check("requests.length === 1 && requests[0][0] === '/ask' && requests[0][1].text === draftText && editor.value === ''")
+js("enter()")
+print("Routes after Return:", js("requests.map(r => r[0]).join(', ')"))
+check("requests.length === 1 && $('send').title === '停止'")
+js("editor.value = '  '; editor.dispatchEvent(new Event('input')); enter(); $('f').requestSubmit()")
+check("requests.length === 1")
+js("editor.value = draftText; editor.dispatchEvent(new Event('input')); enter()")
+check("requests.length === 2 && requests[1][0] === '/ask'")
+js("show(running); editor.value = draftText; editor.dispatchEvent(new Event('input'))")
+press("#send")
+check("requests.length === 3 && requests[2][0] === '/ask'")
+js("show(running); $('send').dispatchEvent(new MouseEvent('click', {detail:2, bubbles:true, cancelable:true}))")
+check("requests.length === 3")
+press("#send")
+check("requests.length === 4 && requests[3][0] === '/stop' && requests[3][1].gen === running.gen")
+print("PASS empty Return, whitespace, form submission, follow-up, explicit send and stop")
